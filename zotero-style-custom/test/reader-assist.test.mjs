@@ -17,6 +17,10 @@ I18N.load(Strings.en);I18N.use('en-US');
 
 const realSetTimeout=globalThis.setTimeout.bind(globalThis),realClearTimeout=globalThis.clearTimeout.bind(globalThis);
 const settle=async(n=8)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
+const inputOf=f=>f.panel().querySelector('.sc-ra-input');
+/* Typing fires input, as a reader's typing does: Send is disabled while the box is empty, so a test that only
+   assigned textContent would be pressing a dead button. */
+const typeText=(f,text)=>{const n=inputOf(f);n.textContent=text;n.dispatchEvent(new f.win.Event('input',{bubbles:true}));};
 const sent=(text,page,y=100)=>({text,page,rects:[[72,y,300,12]]});
 const para=(page,...texts)=>({sentences:texts.map((t,i)=>sent(t,page,100+i*16))});
 /* A small paper in the extraction module's shape: pages from 0, rectangles [x, y, w, h]. */
@@ -211,8 +215,8 @@ test('"메모에 넣기" appends the summary to the memo through the memo write 
 
 test('a question goes out with the excerpts, the page on screen and the summary; the streamed answer fills in and its page links work',async()=>{
  const f=fixture();await f.open();
- const input=f.panel().querySelector('.sc-ra-input');
- input.textContent='How were libraries screened?';
+ const input=inputOf(f);
+ typeText(f,'How were libraries screened?');
  f.aiReplies.push(options=>{
   const listeners={};const xhr={readyState:3,responseText:'',getResponseHeader:()=> 'text/event-stream',addEventListener:(n,fn)=>(listeners[n]||=[]).push(fn)};
   options.requestObserver(xhr);
@@ -238,7 +242,7 @@ test('a question goes out with the excerpts, the page on screen and the summary;
 test('the whole conversation is kept (the AI sees only the last turns), saved per paper, restored in a new session, and can be cleared',async()=>{
  const io=memoryIO();
  const f=fixture({io});await f.open();
- for(let i=0;i<12;i++){f.aiReplies.push('Answer '+i);f.panel().querySelector('.sc-ra-input').textContent='Question '+i;f.press(f.byText('Send'));await settle(15);}
+ for(let i=0;i<12;i++){f.aiReplies.push('Answer '+i);typeText(f,'Question '+i);f.press(f.byText('Send'));await settle(15);}
  const bubbles=f.panel().querySelectorAll('.sc-ra-msg');assert.equal(bubbles.length,24,'nothing asked earlier is deleted');
  assert.match(bubbles[0].textContent,/Question 0/);
  const last=f.requests.filter(r=>r.body).at(-1).body.messages;
@@ -254,10 +258,10 @@ test('the whole conversation is kept (the AI sees only the last turns), saved pe
 test('a failed question puts the text back and leaves no half message',async()=>{
  const f=fixture();await f.open();
  f.aiReplies.push(()=>({status:500,response:{}}));
- f.panel().querySelector('.sc-ra-input').textContent='Will this fail?';f.press(f.byText('Send'));await settle(20);
+ typeText(f,'Will this fail?');f.press(f.byText('Send'));await settle(20);
  assert.equal(f.panel().querySelectorAll('.sc-ra-msg').length,0);
  assert.equal(f.panel().querySelector('.sc-ra-input').textContent,'Will this fail?');
- assert.match(f.panel().querySelector('.sc-ra-chat .sc-ra-note:last-child').textContent,/500|AI/);
+ assert.match(f.panel().querySelector('.sc-ra-chat .sc-ra-note').textContent,/500|AI/);
  f.stop();
 });
 
@@ -313,7 +317,7 @@ test('losing focus mid-word does not arm a clear that eats the next question',as
  const input=f.panel().querySelector('.sc-ra-input');
  const fire=(type,props)=>{const e=new f.win.Event(type,{bubbles:true,cancelable:true});Object.assign(e,props||{});input.dispatchEvent(e);return e;};
  fire('compositionstart');input.textContent='쓰다 말';fire('blur');
- input.textContent='제대로 된 질문';
+ typeText(f,'제대로 된 질문');
  f.press(f.byText('Send'));await settle(20);
  fire('compositionend',{data:'질문'});
  await settle(10);
@@ -766,7 +770,7 @@ test('Stop in the chat cancels that question only; a summary running beside it f
  f.aiReplies.push(options=>new Promise(r=>{finish.summary=()=>r({status:200,response:{choices:[{message:{content:'## Summary\nDone.'}}]}});options.cancellerReceiver(()=>{finish.summaryCancelled=true;});}));
  f.aiReplies.push(options=>new Promise(r=>{options.cancellerReceiver(()=>{finish.chatCancelled=true;r({status:0,response:null});});}));
  f.press(f.byText('Make summary'));await settle(10);
- f.panel().querySelector('.sc-ra-input').textContent='Anything?';f.press(f.byText('Send'));await settle(10);
+ typeText(f,'Anything?');f.press(f.byText('Send'));await settle(10);
  f.press(f.byText('Stop'));await settle(10);
  assert.equal(finish.chatCancelled,true);assert.notEqual(finish.summaryCancelled,true,'the summary was not touched');
  finish.summary();await settle(20);
@@ -978,9 +982,6 @@ function typeKey(f,node,key,props={}){
  node.dispatchEvent(e);
  return {native,prevented:e.defaultPrevented};
 }
-const inputOf=f=>f.panel().querySelector('.sc-ra-input');
-const typeText=(f,text)=>{inputOf(f).textContent=text;};
-
 test('typing in the chat box is typing: r, l, arrows and Space never reach Zotero\'s shortcuts (its real isTextBox and capture order)',async()=>{
  const f=fixture();await f.open();
  const input=inputOf(f);
@@ -1340,9 +1341,9 @@ test('which account answered: the bridge\'s Claude or, when Claude could not, Ch
  f.press(f.byText('Make summary'));await settle(20);
  const note=f.panel().querySelector('.sc-ra-summary .sc-ra-note').textContent;
  assert.match(note,/^ChatGPT account \(this Mac\) · /);assert.match(note,/Claude could not answer, so the ChatGPT account answered instead/);
- f.aiReplies.push('By ChatGPT.');f.panel().querySelector('.sc-ra-input').textContent='Who?';f.press(f.byText('Send'));await settle(20);
+ f.aiReplies.push('By ChatGPT.');typeText(f,'Who?');f.press(f.byText('Send'));await settle(20);
  assert.match(f.panel().querySelector('.sc-ra-msg-assistant .sc-ra-msg-by').textContent,/ChatGPT account answered instead/);
- provider='claude';f.aiReplies.push('By Claude.');f.panel().querySelector('.sc-ra-input').textContent='And now?';f.press(f.byText('Send'));await settle(20);
+ provider='claude';f.aiReplies.push('By Claude.');typeText(f,'And now?');f.press(f.byText('Send'));await settle(20);
  const answers=f.panel().querySelectorAll('.sc-ra-msg-assistant');
  assert.equal(answers[1].querySelector('.sc-ra-msg-by'),null,'Claude answering is the ordinary case: nothing extra');
  assert.equal(f.sessionOf().data.chat[1].by,'codex','kept with the answer');
@@ -1352,13 +1353,13 @@ test('which account answered: the bridge\'s Claude or, when Claude could not, Ch
 test('long answers: an older one folds with "Show more", the newest stays open; an answer or the summary goes into a child note, escaped',async()=>{
  const f=fixture();await f.open();
  const long=n=>'## Point '+n+'\n- **'+n+'** <b>not markup</b>\n'+('word '.repeat(220));
- for(const n of [1,2]){f.aiReplies.push(long(n));f.panel().querySelector('.sc-ra-input').textContent='Question '+n;f.press(f.byText('Send'));await settle(20);}
+ for(const n of [1,2]){f.aiReplies.push(long(n));typeText(f,'Question '+n);f.press(f.byText('Send'));await settle(20);}
  let answers=f.panel().querySelectorAll('.sc-ra-msg-assistant');
  assert.equal(answers[0].getAttribute('data-folded'),'true');assert.equal(answers[1].getAttribute('data-folded'),'false');
  const more=[...answers[0].querySelectorAll('button')].find(b=>b.textContent==='Show more');assert.ok(more);assert.equal(more.getAttribute('data-safe'),'view');
  f.press(more);await settle();
  assert.equal(answers[0].getAttribute('data-folded'),'false');assert.equal(more.textContent,'Show less');
- f.aiReplies.push('Short.');f.panel().querySelector('.sc-ra-input').textContent='Question 3';f.press(f.byText('Send'));await settle(20);
+ f.aiReplies.push('Short.');typeText(f,'Question 3');f.press(f.byText('Send'));await settle(20);
  answers=f.panel().querySelectorAll('.sc-ra-msg-assistant');
  assert.equal(answers[0].getAttribute('data-folded'),'false','unfolded by hand stays unfolded');assert.equal(answers[1].getAttribute('data-folded'),'true','the one that is no longer newest folds');
  assert.equal(answers[2].hasAttribute('data-folded'),false,'a short answer has nothing to fold');
@@ -1380,7 +1381,7 @@ test('the conversation keeps the reader\'s place: a new question comes to the to
  const list=f.panel().querySelector('.sc-ra-messages');
  Object.defineProperty(list,'scrollHeight',{get:()=>5000,configurable:true});
  Object.defineProperty(f.win.HTMLElement.prototype,'offsetTop',{get(){return Number(this.getAttribute&&this.getAttribute('data-index'))*100||0;},configurable:true});
- for(const n of [1,2]){f.aiReplies.push('Answer '+n);f.panel().querySelector('.sc-ra-input').textContent='Question '+n;f.press(f.byText('Send'));await settle(20);}
+ for(const n of [1,2]){f.aiReplies.push('Answer '+n);typeText(f,'Question '+n);f.press(f.byText('Send'));await settle(20);}
  let deltas=null;
  f.aiReplies.push(options=>new Promise(resolve=>{
   const listeners={};const xhr={readyState:3,responseText:'',getResponseHeader:()=> 'text/event-stream',addEventListener:(n,fn)=>(listeners[n]||=[]).push(fn)};
@@ -1388,7 +1389,7 @@ test('the conversation keeps the reader\'s place: a new question comes to the to
   deltas={push(text){xhr.responseText+='data: '+JSON.stringify({choices:[{delta:{content:text}}]})+'\n\n';for(const fn of listeners.progress||[])fn();},
    end(){xhr.responseText+='data: [DONE]\n\n';resolve({status:200,responseText:xhr.responseText,getResponseHeader:()=> 'text/event-stream'});}};
  }));
- f.panel().querySelector('.sc-ra-input').textContent='Question 3';f.press(f.byText('Send'));await settle(10);
+ typeText(f,'Question 3');f.press(f.byText('Send'));await settle(10);
  assert.equal(list.scrollTop,400,'the question just sent (message 5) is at the top');
  list.scrollTop=420;                       // reading the start of the answer
  deltas.push('The first part. ');await new Promise(r=>setTimeout(r,120));
@@ -1400,17 +1401,75 @@ test('the conversation keeps the reader\'s place: a new question comes to the to
  delete f.win.HTMLElement.prototype.offsetTop;
 });
 
-test('Enter while an answer is still coming keeps the next question in the box',async()=>{
+test('a question asked while an answer streams waits in sight, and goes out by itself the moment that answer ends',async()=>{
  const f=fixture();await f.open();
  let release;f.aiReplies.push(()=>new Promise(r=>{release=()=>r({status:200,response:{choices:[{message:{content:'First answer.'}}]}});}));
- const input=f.panel().querySelector('.sc-ra-input');
- input.textContent='First?';f.press(f.byText('Send'));await settle(10);
- input.textContent='A follow-up I typed meanwhile';
+ f.aiReplies.push('Second answer.');
+ const input=inputOf(f);
+ typeText(f,'First?');f.press(f.byText('Send'));await settle(10);
+ typeText(f,'A follow-up I typed meanwhile');
  const e=new f.win.Event('keydown',{bubbles:true,cancelable:true});Object.assign(e,{key:'Enter'});input.dispatchEvent(e);await settle(10);
- assert.equal(input.textContent,'A follow-up I typed meanwhile','not emptied and dropped');
- assert.match(f.panel().querySelector('.sc-ra-status').textContent,/once the answer has finished/);
- release();await settle(20);
- assert.equal(f.requests.filter(r=>r.body).length,1);
+ assert.equal(input.textContent,'','the box empties, as it does for any question');
+ assert.match(f.panel().querySelector('.sc-ra-queued').textContent,/A follow-up I typed meanwhile/,'and the waiting question is on screen');
+ assert.equal(f.requests.filter(r=>r.body).length,1,'nothing is sent while the first answer runs');
+ release();await settle(40);
+ const bodies=f.requests.filter(r=>r.body);
+ assert.equal(bodies.length,2,'it went out by itself');
+ assert.equal(bodies.at(-1).body.messages.at(-1).content,'A follow-up I typed meanwhile');
+ assert.equal(f.panel().querySelector('.sc-ra-queued').hidden,true,'and stops waiting');
+ assert.match(f.panel().textContent,/Second answer\./);
+ f.stop();
+});
+
+test('the waiting question can be dropped, and it is never sent',async()=>{
+ const f=fixture();await f.open();
+ let release;f.aiReplies.push(()=>new Promise(r=>{release=()=>r({status:200,response:{choices:[{message:{content:'Done.'}}]}});}));
+ typeText(f,'First?');f.press(f.byText('Send'));await settle(10);
+ typeText(f,'Waiting one');f.press(f.byText('Send'));await settle(10);
+ assert.match(f.panel().querySelector('.sc-ra-queued').textContent,/Waiting one/);
+ f.press(f.byText('Cancel the waiting question'));await settle(5);
+ assert.equal(f.panel().querySelector('.sc-ra-queued').hidden,true,'dropped');
+ release();await settle(30);
+ assert.equal(f.requests.filter(r=>r.body).length,1,'the dropped question was never sent');
+ f.stop();
+});
+
+test('Stop ends the answer and the question waiting behind it, and is never where Send is',async()=>{
+ const f=fixture();await f.open();
+ f.aiReplies.push(options=>new Promise(r=>{options.cancellerReceiver(()=>r({status:0,response:null}));}));
+ const send=f.byText('Send'),stop=f.byText('Stop');
+ assert.ok(send.closest('.sc-ra-composer'),'Send is beside the box');
+ assert.equal(stop.closest('.sc-ra-composer'),null,'Stop is not, so a second click cannot cancel what was just asked');
+ assert.ok(stop.closest('.sc-ra-card-head'),'Stop is in the card head');
+ typeText(f,'First?');f.press(send);await settle(10);
+ assert.equal(f.byText('Send').hidden,false,'Send keeps its place while an answer runs');
+ assert.equal(f.byText('Stop').hidden,false);
+ typeText(f,'Waiting one');f.press(f.byText('Send'));await settle(10);
+ assert.match(f.panel().querySelector('.sc-ra-queued').textContent,/Waiting one/);
+ f.press(f.byText('Stop'));await settle(30);
+ assert.equal(f.requests.filter(r=>r.body).length,1,'nothing was sent after Stop');
+ assert.equal(f.panel().querySelector('.sc-ra-queued').hidden,true,'the waiting question went with it');
+ f.stop();
+});
+
+test('Send is dead while the box is empty, and it looks dead',async()=>{
+ const f=fixture();await f.open();
+ assert.equal(f.byText('Send').disabled,true,'nothing to send');
+ typeText(f,'   ');assert.equal(f.byText('Send').disabled,true,'spaces are not a question');
+ typeText(f,'Why 95 C?');assert.equal(f.byText('Send').disabled,false);
+ f.aiReplies.push('Because of M7.');f.press(f.byText('Send'));await settle(20);
+ assert.equal(f.byText('Send').disabled,true,'empty again once it has gone');
+ f.stop();
+});
+
+test('the quick questions sit under the conversation, next to the box that sends one',async()=>{
+ const f=fixture();await f.open();
+ const chat=f.panel().querySelector('.sc-ra-chat');
+ const where=cls=>[...chat.children].findIndex(n=>n.getAttribute('class')===cls);
+ assert.ok(where('sc-ra-messages')>=0&&where('sc-ra-chips')>where('sc-ra-messages'),'the chips are below the conversation');
+ assert.ok(where('sc-ra-foot')>where('sc-ra-chips'),'and the box is below the chips');
+ assert.ok(where('sc-ra-note')>where('sc-ra-chips')&&where('sc-ra-note')<where('sc-ra-foot'),'a notice stays above the sticky box');
+ assert.match(f.panel().querySelector('.sc-ra-hint').textContent,/Enter sends/,'what Enter does is written down');
  f.stop();
 });
 
@@ -1577,7 +1636,7 @@ test('the answer language follows the panel unless one was chosen',async()=>{
 test('an answer\'s follow-up questions become chips under it; one press asks it; the line itself is never shown or saved',async()=>{
  const f=fixture();await f.open();
  f.aiReplies.push(sse(['Libraries were screened (Methods, p. 3).\n','FOLLOW-UPS: What controls were used? | How many rounds?']));
- f.panel().querySelector('.sc-ra-input').textContent='How were libraries screened?';f.press(f.byText('Send'));await settle(30);
+ typeText(f,'How were libraries screened?');f.press(f.byText('Send'));await settle(30);
  const answer=f.panel().querySelector('.sc-ra-msg-assistant');
  assert.doesNotMatch(answer.textContent.replace(/What controls were used\?|How many rounds\?/g,''),/FOLLOW/);
  const chips=[...answer.querySelectorAll('.sc-ra-followups button')];

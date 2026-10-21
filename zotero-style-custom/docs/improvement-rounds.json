@@ -1,5 +1,5 @@
 {
-  "version": "0.59.53",
+  "version": "0.59.54",
   "minimumRequestedRounds": 10,
   "rounds": [
     {
@@ -4425,6 +4425,54 @@
       ],
       "status": "verified",
       "review": "보낸 뒤 조합이 되돌려 넣는 글자만 삼킨다. 보내는 시점은 그대로라 Enter가 안 먹는 일은 없고, 보낸 다음 새로 치기 시작한 글자는 남는다. 빈 입력창은 20+7+7+1+1=36px, 보내기 버튼과 같은 높이다."
+    },
+    {
+      "round": "R170",
+      "title": "답변을 읽는 동안에도 다음 질문을 보낼 수 있다",
+      "gap": "The 논문과 대화 composer made the obvious rhythm impossible. While an answer streamed, Send was hidden and replaced by Stop in the same round slot, so a question thought of while reading the answer could not be sent at all and a habitual second click cancelled the answer just asked for. The box itself sat at the bottom of one scroller under the summary card and a 340px message list, so every question began with a scroll; the quick questions were above that list and out of reach once a conversation started; nothing said that Enter sends and Shift+Enter breaks the line, which with a Korean input method reads as a broken Send; Send swallowed a click on an empty box in silence; and the focus ring was a border darkened by 45%.",
+      "entryPoint": "리더 패널 → 묻기 → 논문과 대화",
+      "sources": [
+        {
+          "file": "src/reader-assist.js",
+          "marker": "const ask=(session,question,opts={})=>session.chatBusy?queueAsk(session,question,opts):sendQuestion(session,question,opts);"
+        },
+        {
+          "file": "src/reader-assist.js",
+          "marker": "function stopAnswer(session){"
+        },
+        {
+          "file": "content/reader-assist.css",
+          "marker": ".sc-ra-foot{position:sticky;bottom:0"
+        }
+      ],
+      "tests": [
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "a question asked while an answer streams waits in sight, and goes out by itself the moment that answer ends"
+        },
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "Stop ends the answer and the question waiting behind it, and is never where Send is"
+        },
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "Send is dead while the box is empty, and it looks dead"
+        },
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "the quick questions sit under the conversation, next to the box that sends one"
+        },
+        {
+          "file": "test/reader-assist-css.test.mjs",
+          "name": "the question box sticks to the bottom of the panel, over an opaque background, and the wheel stays in the message log"
+        },
+        {
+          "file": "test/reader-assist-css.test.mjs",
+          "name": "the question box has a focus ring that can be seen, and what Enter does is written at a readable size"
+        }
+      ],
+      "status": "verified",
+      "review": "답변이 스트리밍되는 동안 질문을 치면 입력창은 비고 질문은 입력창 위에 보이는 채로 기다리다가, 답변이 끝나는 순간 저절로 나간다. 한 개까지만 기다리고, 취소 버튼과 중지가 둘 다 그 대기를 버린다. 중지는 보내기 자리가 아니라 카드 머리로 옮겼으니 두 번 눌러 취소하는 일이 없다. 입력창은 패널 스크롤 바닥에 붙고, 빠른 질문은 대화 바로 아래로 내렸다. Enter 안내와 포커스 링을 넣고, 빈 입력창에서는 보내기가 비활성이다."
     }
   ],
   "introducedInVersion": "0.6.0"

@@ -676,13 +676,26 @@
    const chat=el(doc,'section',{'class':'sc-ra-card sc-ra-chat','aria-label':t('논문과 대화')},pane);
    const chead=el(doc,'div',{'class':'sc-ra-card-head'},chat);el(doc,'h3',{'class':'sc-ra-h3',text:t('논문과 대화')},chead);
    const cactions=group(el(doc,'div',{'class':'sc-ra-actions'},chead));
+   /* Stop is no longer where Send is. The two used to swap in the same round slot beside the box, so a habitual
+      second click cancelled the answer just asked for, with nothing to undo it. It sits in the card head, named,
+      and only while an answer is running. First in the group, so the clear button keeps its place at the edge. */
+   ui.stop=button(session,cactions,{title:'중지',label:'중지',cls:'sc-ra-link',mark:'view',onClick:()=>stopAnswer(session)});ui.stop.hidden=true;
    ui.chatClear=button(session,cactions,{title:'대화 지우기',iconName:'trash',cls:'sc-ra-icon',mark:'cache',onClick:()=>clearChat(session)});
+   ui.chatList=group(el(doc,'div',{'class':'sc-ra-messages',role:'log','aria-live':'polite'},chat));
+   /* The quick questions belong next to the box that sends one. Above the message list they were pushed past its
+      340px the moment a conversation started, and the empty list's own words ("아래 버튼") point down at them. */
    const chips=group(el(doc,'div',{'class':'sc-ra-chips'},chat));
    for(const id of Object.keys(PC.QUICK)){
     const q=PC.QUICK[id];button(session,chips,{label:q.label,cls:'sc-ra-chip',mark:'ai',onClick:()=>sendQuick(session,id)});
    }
-   ui.chatList=group(el(doc,'div',{'class':'sc-ra-messages',role:'log','aria-live':'polite'},chat));
-   const composer=group(el(doc,'div',{'class':'sc-ra-composer'},chat));
+   // Above the foot, not below it: a notice about the answer would otherwise sit outside the sticky part, unread.
+   ui.chatNote=el(doc,'p',{'class':'sc-ra-note'},chat);
+   const foot=group(el(doc,'div',{'class':'sc-ra-foot'},chat));
+   // The question waiting for the running answer, with the button that drops it: queued is never a surprise.
+   ui.queued=el(doc,'div',{'class':'sc-ra-queued',hidden:true},foot);
+   ui.queuedText=el(doc,'span',{'class':'sc-ra-queued-text'},ui.queued);
+   button(session,ui.queued,{title:'대기 중인 질문 취소',iconName:'close',cls:'sc-ra-icon',mark:'view',onClick:()=>{session.queued=null;renderChat(session);}});
+   const composer=el(doc,'div',{'class':'sc-ra-composer'},foot);
    /* The question box is an editable <div>, not a <textarea>: the reader's KeyboardManager treats a key as a
       shortcut unless isTextBox(target) — <input type="text"> or contenteditable="true" — so in a textarea "r" or
       "l" started Zotero's Read Aloud and the arrows moved focus. Its window listeners run in the capture phase
@@ -701,15 +714,24 @@
       theirs to keep. A composition that never ends (focus taken away mid-word) must not arm the next clear. */
    ui.composing=false;ui.clearOnCommit=false;
    ui.input.addEventListener('compositionstart',()=>{ui.composing=true;ui.clearOnCommit=false;});
-   ui.input.addEventListener('compositionend',()=>{ui.composing=false;if(ui.clearOnCommit){ui.clearOnCommit=false;setInputText(session,'');}});
+   ui.input.addEventListener('compositionend',()=>{ui.composing=false;if(ui.clearOnCommit){ui.clearOnCommit=false;setInputText(session,'');}syncSend(session);});
    ui.input.addEventListener('blur',()=>{ui.composing=false;ui.clearOnCommit=false;});
+   // Send is dead on an empty box, so it looks dead: a click that does nothing and says nothing is a bug.
+   ui.input.addEventListener('input',()=>syncSend(session));
    ui.send=button(session,composer,{title:'보내기',iconName:'send',cls:'sc-ra-send',mark:'ai',onClick:()=>sendTyped(session)});
-   ui.stop=button(session,composer,{title:'중지',iconName:'stop',cls:'sc-ra-send',mark:'view',onClick:()=>{session.chatToken&&session.chatToken.cancel();}});ui.stop.hidden=true;
    ui.input.addEventListener('keydown',event=>{
     // Enter sends; Shift+Enter is a new line; Enter that confirms a Korean/Japanese composition does not send.
     if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();sendTyped(session);}
    });
-   ui.chatNote=el(doc,'p',{'class':'sc-ra-note'},chat);
+   el(doc,'p',{'class':'sc-ra-hint',text:t('Enter 전송 · Shift+Enter 줄바꿈')},foot);
+   syncSend(session);
+  }
+  /* Stop ends the exchange: the running answer and anything queued behind it. Leaving the queue armed would send
+     a question the reader has just stopped waiting for. */
+  function stopAnswer(session){
+   session.queued=null;
+   try{session.chatToken&&session.chatToken.cancel();}catch(_){}
+   renderChat(session);
   }
   /* The summary for the current settings: model, language, server and prompt revision. A summary saved before
      0.59.24 (keyed "model|language" only) is still shown for the same model and language. */
@@ -833,7 +855,7 @@
      if(index===newest&&Array.isArray(m.followUps)&&m.followUps.length){
       const next=group(el(doc,'div',{'class':'sc-ra-chips sc-ra-followups','aria-label':t('이어서 물어보기')},bubble));
       bubble.insertBefore(next,actions);
-      for(const q of m.followUps)button(session,next,{label:q,cls:'sc-ra-chip',mark:'ai',onClick:()=>{if(session.chatBusy){say(session,t('답변이 끝나면 보낼 수 있습니다. 질문은 그대로 두었습니다.'));return;}return sendQuestion(session,q,{});}});
+      for(const q of m.followUps)button(session,next,{label:q,cls:'sc-ra-chip',mark:'ai',onClick:()=>ask(session,q,{})});
      }
      button(session,actions,{title:'답변 복사',iconName:'copy',cls:'sc-ra-icon',mark:'view',onClick:()=>copyText(session,m.content)});
      button(session,actions,{title:'메모에 넣기',iconName:'note',cls:'sc-ra-icon',mark:'memo',onClick:()=>toMemo(session,m.content,t('AI 답변'))});
@@ -842,7 +864,9 @@
     }
    });
    const busy=!!session.chatBusy;
-   ui.send.hidden=busy;ui.stop.hidden=!busy;
+   ui.stop.hidden=!busy;syncSend(session);
+   const waiting=session.queued;
+   if(ui.queued){ui.queued.hidden=!waiting;ui.queuedText.textContent=waiting?t('다음 질문')+': '+waiting.shown:'';}
    setBadge(session,'ask',messages.length);tabstops(session);
    try{
     if(scroll==='bottom')list.scrollTop=list.scrollHeight;
@@ -856,24 +880,34 @@
   }
   /* The question box is an editable <div> (see buildAsk): its text, line breaks included. */
   const inputText=session=>{const n=session.ui.input;const v=typeof n.innerText==='string'?n.innerText:n.textContent;return String(v||'');};
-  const setInputText=(session,text)=>{session.ui.input.textContent=text||'';};
+  const setInputText=(session,text)=>{session.ui.input.textContent=text||'';syncSend(session);};
+  /* An empty box cannot be sent, so the button says so rather than swallowing the click. Kept current by every
+     path that writes the box: typing, a composition committing, a clear, and a question put back after a failure. */
+  const syncSend=session=>{const b=session.ui&&session.ui.send;if(b)b.disabled=!clean(inputText(session));};
   /* Emptying the box is not enough while a Korean or Japanese composition is still open. Gecko can deliver the
      Enter that confirms one with isComposing false, and fire compositionend only afterwards: the send cleared the
      box and the input method then wrote the pending word straight back into it, so every question left its last
      word behind. The question itself is whole — the composing text is already in the DOM when we read it — so we
      send as before and swallow what the commit puts back (buildAsk's compositionend). */
   const clearInput=session=>{setInputText(session,'');if(session.ui.composing)session.ui.clearOnCommit=true;};
-  // While an answer is still coming, Enter keeps the typed question in the box (it was emptied and then dropped).
-  const sendTyped=session=>{const q=clean(inputText(session));if(!q)return;if(session.chatBusy){say(session,t('답변이 끝나면 보낼 수 있습니다. 질문은 그대로 두었습니다.'));return;}clearInput(session);return sendQuestion(session,q,{});};
-  const sendQuick=(session,id)=>{const q=PC.quickPrompt(id,t);return sendQuestion(session,q.question,{forcePage:q.forcePage,mine:q.mine,intent:q.intent});};
+  /* One question may wait behind the answer being streamed: the box empties, the question is shown above it, and
+     it goes out the moment the answer ends. Before this a question thought of while reading an answer could not be
+     sent at all — Send was replaced by Stop, and the only button on screen cancelled the answer. One deep: a second
+     question replaces the first, which is what pressing Send again means. */
+  const queueAsk=(session,question,opts)=>{
+   session.queued={question,opts:opts||{},shown:clean((opts&&opts.shown)||question)};
+   say(session,t('답변이 끝나면 바로 보냅니다.'));renderChat(session);
+  };
+  const ask=(session,question,opts={})=>session.chatBusy?queueAsk(session,question,opts):sendQuestion(session,question,opts);
+  const sendTyped=session=>{const q=clean(inputText(session));if(!q)return;clearInput(session);return ask(session,q,{});};
+  const sendQuick=(session,id)=>{const q=PC.quickPrompt(id,t);return ask(session,q.question,{forcePage:q.forcePage,mine:q.mine,intent:q.intent});};
   /* A passage selected in the PDF, asked about from the selection popup: the question names it, the model is given
      it whole with its page. While another answer is still coming, it waits rather than being lost. */
   function askPassage(session,text,page){
    const passage={text:clean(text).slice(0,2500),page};if(!passage.text)return;
    setOpen(session,true);showTab(session,'ask');
-   if(session.chatBusy){say(session,t('답변이 끝나면 보낼 수 있습니다. 질문은 그대로 두었습니다.'));if(!clean(inputText(session)))setInputText(session,'“'+passage.text.slice(0,300)+'” ');return;}
    const q=PC.quickPrompt('passage',t);
-   return sendQuestion(session,q.question,{passage,shown:'“'+passage.text.slice(0,240)+(passage.text.length>240?'…':'')+'”\n'+q.question});
+   return ask(session,q.question,{passage,shown:'“'+passage.text.slice(0,240)+(passage.text.length>240?'…':'')+'”\n'+q.question});
   }
   async function sendQuestion(session,question,{forcePage=false,mine=false,intent=null,passage=null,shown=''}={}){
    if(session.chatBusy)return;
@@ -920,11 +954,16 @@
    }
    if(thread===session.data.chat)trimChat(session);
    saveSoon(session);if(!session.destroyed)renderChat(session);
+   // What waited behind this answer goes out now. Cleared first, so a failure cannot send it twice.
+   if(!session.destroyed&&session.queued&&!session.chatBusy){
+    const next=session.queued;session.queued=null;renderChat(session);
+    return sendQuestion(session,next.question,next.opts);
+   }
   }
   function clearChat(session){
    // A question still running stays with the conversation it was asked in, which is the one being cleared.
    try{session.chatToken&&session.chatToken.cancel();}catch(_){}
-   session.data.chat=[];session.chatBusy=false;session.chatToken=null;saveSoon(session);renderChat(session);
+   session.data.chat=[];session.chatBusy=false;session.chatToken=null;session.queued=null;saveSoon(session);renderChat(session);
   }
 
   /* -- the memo and the clipboard -- */

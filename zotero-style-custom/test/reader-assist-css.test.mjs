@@ -110,3 +110,30 @@ test('an empty question box is exactly one centred line, the height of the send 
  const block=/\.sc-ra-input\{([^}]*)\}/.exec(css)[1];
  assert.ok(block.indexOf('line-height')>block.indexOf('font:'),'line-height must come after the font shorthand');
 });
+
+/* The composer sat at the bottom of a scroller, under the summary card and a 340px message list, so typing a
+   question began with a scroll past everything; and two scrollers were nested with nothing to say which one the
+   wheel belonged to. The card's foot sticks instead, over its own opaque background. */
+test('the question box sticks to the bottom of the panel, over an opaque background, and the wheel stays in the message log',()=>{
+ const decls=sel=>rules(css).filter(r=>r.sel===sel).reduce((a,r)=>Object.assign(a,r.decls),{});
+ const foot=decls('.sc-ra-foot');
+ assert.equal(foot.position,'sticky','the foot sticks');
+ assert.equal(foot.bottom,'0');
+ assert.equal(foot.background,'var(--sc-card)','opaque, or the messages scroll through it');
+ /* The card lays its children out with a row gap; the foot cancels that gap above itself and pays it back as
+    padding, so its background covers the seam and nothing moves. */
+ assert.equal(foot['padding-block-start'],'var(--sc-row-gap)');
+ assert.equal(foot['margin-block-start'],'calc(-1 * var(--sc-row-gap))');
+ assert.equal(decls('.sc-ra-messages')['overscroll-behavior'],'contain','the wheel stays in the log until its end');
+});
+
+test('the question box has a focus ring that can be seen, and what Enter does is written at a readable size',()=>{
+ const decls=sel=>rules(css).filter(r=>r.sel===sel).reduce((a,r)=>Object.assign(a,r.decls),{});
+ const input=decls('.sc-ra-input'),focus=decls('.sc-ra-input:focus'),hint=decls('.sc-ra-hint');
+ assert.equal(input.outline,'none','the default outline is off for a box with 14px corners');
+ assert.match(String(focus['box-shadow']),/^0 0 0 2px /,'so the ring is drawn as a 2px shadow, not a border tint');
+ assert.equal(focus['border-color'],'var(--sc-link)','and the border takes the accent');
+ const px=v=>Number((/(-?[\d.]+)px/.exec(String(v||''))||[])[1]);
+ assert.ok(px(hint['font-size'])>=11,'the hint is at least 11px, like every other text in the panel');
+ assert.equal(hint['padding-inline-start'],'11px','lined up with the text inside the box (10px padding + 1px border)');
+});

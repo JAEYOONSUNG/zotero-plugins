@@ -148,7 +148,7 @@
 .sc-ra-cite:hover{background:var(--sc-soft2)}
 
 /* chat */
-.sc-ra-messages{display:flex;flex-direction:column;gap:var(--sc-row-gap);max-height:340px;overflow:auto;padding:2px}
+.sc-ra-messages{display:flex;flex-direction:column;gap:var(--sc-row-gap);max-height:340px;overflow:auto;overscroll-behavior:contain;padding:2px}
 .sc-ra-msg{max-width:92%;padding:8px 11px;border-radius:16px;font-size:13px}
 .sc-ra-msg-user{align-self:flex-end;background:var(--sc-pill);color:var(--sc-pill-ink);border-end-end-radius:5px}
 .sc-ra-msg-assistant{align-self:flex-start;background:var(--sc-soft);border-end-start-radius:5px}
@@ -156,17 +156,30 @@
 /* Follow-up questions under the newest answer: chips that wrap a long question onto a second line. */
 .sc-ra-followups{margin-top:8px}
 .sc-ra-followups .sc-ra-chip{background:var(--sc-card);height:auto;min-height:28px;max-width:100%;padding:5px 11px;line-height:1.35;text-align:start;white-space:normal;overflow-wrap:anywhere}
+/* The card's foot — the waiting question, the box and the one line that says what Enter does — sticks to the
+   bottom of the panel's scroller, so the box is in reach from the moment any of the conversation is on screen.
+   Before this it sat under a long summary and a 340px message list, and every question began with a scroll.
+   It has to be opaque, and it cancels the card's row gap above itself so the messages do not slide through a seam. */
+.sc-ra-foot{position:sticky;bottom:0;z-index:1;display:flex;flex-direction:column;gap:var(--sc-row-gap);background:var(--sc-card);padding-block-start:var(--sc-row-gap);margin-block-start:calc(-1 * var(--sc-row-gap))}
+/* A question waiting for the running answer to end, with the button that drops it. */
+.sc-ra-queued{display:flex;align-items:center;gap:6px;min-width:0;padding:2px 2px 2px 11px;border-radius:14px;background:var(--sc-soft);font-size:12px;color:var(--sc-muted)}
+.sc-ra-queued-text{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .sc-ra-composer{display:flex;align-items:flex-end;gap:6px}
-.sc-ra-input{flex:1;min-width:0;min-height:36px;max-height:120px;overflow-y:auto;padding:7px 10px;border:1px solid var(--sc-line);border-radius:14px;background:var(--sc-soft);color:var(--sc-ink);font:inherit;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;cursor:text;outline:none;line-height:20px;-moz-user-select:text;user-select:text}
-.sc-ra-input:focus{border-color:color-mix(in srgb,var(--sc-ink) 45%,transparent)}
 /* One line has to fill the box exactly, or the caret blinks above the middle of it. The panel's font is
    13px/1.5, so a line is 19.5px; the box asked for 44px and kept 26px of content around that line, leaving
    it high and the box 8px taller than the send button next to it. 20 + 7 + 7 + 1 + 1 = 36px, the button's
    height, so an empty box is one centred line and grows from there. line-height has to come after
    font:inherit — the shorthand resets it, and set before it the 20px never applied at all.
    reader-assist-css.test.mjs keeps both the arithmetic and that order true. */
+.sc-ra-input{flex:1;min-width:0;min-height:36px;max-height:120px;overflow-y:auto;padding:7px 10px;border:1px solid var(--sc-line);border-radius:14px;background:var(--sc-soft);color:var(--sc-ink);font:inherit;margin:0;white-space:pre-wrap;overflow-wrap:anywhere;cursor:text;outline:none;line-height:20px;-moz-user-select:text;user-select:text}
+/* A focus ring that can be seen. outline:none is off for a box with 14px corners, so the ring is a shadow; the
+   border darkening by 45% was all there used to be, and moving through the panel with Tab showed nothing. */
+.sc-ra-input:focus{border-color:var(--sc-link);box-shadow:0 0 0 2px color-mix(in srgb,var(--sc-link) 30%,transparent)}
 /* The editable question box has no placeholder of its own. */
 .sc-ra-input:empty::before{content:attr(data-placeholder);color:var(--sc-muted);pointer-events:none}
+/* Enter sends and Shift+Enter breaks the line. Written under the box, because an editable div announces neither,
+   and with a Korean input method the first Enter only confirms the word — which reads as a broken Send. */
+.sc-ra-hint{margin:0;padding-inline-start:11px;font-size:11px;color:var(--sc-muted)}
 .sc-ra-send{width:36px;height:36px;border-radius:999px;background:var(--sc-track);color:var(--sc-ink);transition:background-color var(--sc-slide)}
 .sc-ra-send:hover:not(:disabled){background:var(--sc-track-hover)}
 
