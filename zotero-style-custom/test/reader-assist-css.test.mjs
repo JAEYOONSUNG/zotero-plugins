@@ -88,3 +88,25 @@ test('one set of spacing tokens: card padding, the gap between blocks, the gap b
  const src=fs.readFileSync(new URL('../src/reader-assist.js',import.meta.url),'utf8');
  assert.match(src,/border-radius:\$\{BUTTON_RADIUS\}/);
 });
+
+/* The caret used to blink above the middle of the question box: it was 44px tall around a single ~16px line.
+   One line plus its padding and borders must come to exactly the height of the send button next to it, so that
+   an empty box is one centred line. */
+test('an empty question box is exactly one centred line, the height of the send button',()=>{
+ const decls=sel=>rules(css).filter(r=>r.sel===sel).reduce((a,r)=>Object.assign(a,r.decls),{});
+ const input=decls('.sc-ra-input'),send=decls('.sc-ra-send');
+ const px=v=>{const m=/(-?[\d.]+)px/.exec(String(v||''));return m?Number(m[1]):NaN;};
+ const line=px(input['line-height']);
+ const padBlock=px(String(input.padding).split(/\s+/)[0]);
+ const border=px(input.border);
+ const min=px(input['min-height']);
+ for(const [name,v] of [['line-height',line],['padding',padBlock],['border',border],['min-height',min]])
+  assert.ok(Number.isFinite(v),`.sc-ra-input needs a pixel ${name}, got ${input[name==='padding'?'padding':name]}`);
+ assert.equal(line+padBlock*2+border*2,min,'one line plus padding and borders must equal min-height');
+ assert.equal(min,px(send.height),'the question box and the send button are the same height');
+ assert.ok(line>=16,'the line stays readable for Korean text');
+ assert.ok(px(input['max-height'])>min,'the box still grows past one line');
+ /* The font shorthand resets line-height, so a line-height written before it never applies. */
+ const block=/\.sc-ra-input\{([^}]*)\}/.exec(css)[1];
+ assert.ok(block.indexOf('line-height')>block.indexOf('font:'),'line-height must come after the font shorthand');
+});

@@ -271,6 +271,56 @@ test('Enter sends, Shift+Enter does not, and the Enter that confirms a Korean co
  f.stop();
 });
 
+test('a Korean composition that commits after the send does not leave its last word behind',async()=>{
+ /* Gecko can deliver the Enter that confirms a composition with isComposing false and fire compositionend only
+    afterwards. The send clears the box and the input method then writes the pending word straight back into it. */
+ const f=fixture();await f.open();
+ const input=f.panel().querySelector('.sc-ra-input');
+ const fire=(type,props)=>{const e=new f.win.Event(type,{bubbles:true,cancelable:true});Object.assign(e,props||{});input.dispatchEvent(e);return e;};
+ fire('compositionstart');
+ input.textContent='이 논문의 핵심은 무엇인가';
+ fire('keydown',{key:'Enter'});
+ await settle(5);
+ assert.equal(f.requests.filter(r=>r.body).length,1,'the whole question is sent');
+ input.textContent='무엇인가';          // what the input method puts back
+ fire('compositionend',{data:'무엇인가'});
+ await settle(20);
+ assert.equal(input.textContent,'','the question box is empty afterwards');
+ f.stop();
+});
+
+test('a word the user starts typing after sending is kept, not swallowed',async()=>{
+ const f=fixture();await f.open();
+ const input=f.panel().querySelector('.sc-ra-input');
+ const fire=(type,props)=>{const e=new f.win.Event(type,{bubbles:true,cancelable:true});Object.assign(e,props||{});input.dispatchEvent(e);return e;};
+ fire('compositionstart');
+ input.textContent='첫 질문';
+ fire('keydown',{key:'Enter'});
+ await settle(5);
+ fire('compositionend',{data:'질문'});   // the pending word is swallowed
+ await settle(5);
+ assert.equal(input.textContent,'');
+ fire('compositionstart');               // now the user types the next question
+ input.textContent='다음';
+ fire('compositionend',{data:'다음'});
+ await settle(10);
+ assert.equal(input.textContent,'다음','the next question survives');
+ f.stop();
+});
+
+test('losing focus mid-word does not arm a clear that eats the next question',async()=>{
+ const f=fixture();await f.open();
+ const input=f.panel().querySelector('.sc-ra-input');
+ const fire=(type,props)=>{const e=new f.win.Event(type,{bubbles:true,cancelable:true});Object.assign(e,props||{});input.dispatchEvent(e);return e;};
+ fire('compositionstart');input.textContent='쓰다 말';fire('blur');
+ input.textContent='제대로 된 질문';
+ f.press(f.byText('Send'));await settle(20);
+ fire('compositionend',{data:'질문'});
+ await settle(10);
+ assert.equal(input.textContent,'','nothing is put back, and nothing stale clears later');
+ f.stop();
+});
+
 test('the five quick prompts exist; the one about my research sends the memo and tags, the others do not',async()=>{
  const f=fixture();await f.open();
  const chips=[...f.panel().querySelectorAll('.sc-ra-chip')].map(b=>b.textContent.trim());

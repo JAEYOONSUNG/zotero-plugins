@@ -1,5 +1,5 @@
 {
-  "version": "0.59.52",
+  "version": "0.59.53",
   "minimumRequestedRounds": 10,
   "rounds": [
     {
@@ -4393,6 +4393,38 @@
       ],
       "status": "verified",
       "review": "파일이 제목·저자·학술지와 연도를 먼저 말하고 본문으로 들어간다. 항목에 없는 것은 지어내지 않는다."
+    },
+    {
+      "round": "R169",
+      "title": "질문을 보내면 입력창이 정말로 비고, 커서는 줄 한가운데서 깜박인다",
+      "gap": "Two faults in the question box of 논문과 대화. A Korean composition can be confirmed by an Enter that Gecko delivers with isComposing false, firing compositionend only afterwards: the send emptied the box and the input method then wrote the pending word straight back into it, so every question left its last word behind. And the empty box asked for 44px around a 19.5px line, so the caret blinked above the middle of it and the box stood 8px taller than the send button beside it.",
+      "entryPoint": "리더 패널 → 묻기 → 논문과 대화",
+      "sources": [
+        {
+          "file": "src/reader-assist.js",
+          "marker": "const clearInput=session=>{setInputText(session,'');if(session.ui.composing)session.ui.clearOnCommit=true;};"
+        },
+        {
+          "file": "content/reader-assist.css",
+          "marker": "min-height:36px"
+        }
+      ],
+      "tests": [
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "a Korean composition that commits after the send does not leave its last word behind"
+        },
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "a word the user starts typing after sending is kept, not swallowed"
+        },
+        {
+          "file": "test/reader-assist-css.test.mjs",
+          "name": "an empty question box is exactly one centred line, the height of the send button"
+        }
+      ],
+      "status": "verified",
+      "review": "보낸 뒤 조합이 되돌려 넣는 글자만 삼킨다. 보내는 시점은 그대로라 Enter가 안 먹는 일은 없고, 보낸 다음 새로 치기 시작한 글자는 남는다. 빈 입력창은 20+7+7+1+1=36px, 보내기 버튼과 같은 높이다."
     }
   ],
   "introducedInVersion": "0.6.0"

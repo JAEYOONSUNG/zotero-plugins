@@ -697,6 +697,12 @@
    };
    ui.input.addEventListener('paste',event=>plain(event,event.clipboardData));
    ui.input.addEventListener('drop',event=>plain(event,event.dataTransfer));
+   /* Only the composition that was already open when we sent is swallowed; one the user starts afterwards is
+      theirs to keep. A composition that never ends (focus taken away mid-word) must not arm the next clear. */
+   ui.composing=false;ui.clearOnCommit=false;
+   ui.input.addEventListener('compositionstart',()=>{ui.composing=true;ui.clearOnCommit=false;});
+   ui.input.addEventListener('compositionend',()=>{ui.composing=false;if(ui.clearOnCommit){ui.clearOnCommit=false;setInputText(session,'');}});
+   ui.input.addEventListener('blur',()=>{ui.composing=false;ui.clearOnCommit=false;});
    ui.send=button(session,composer,{title:'보내기',iconName:'send',cls:'sc-ra-send',mark:'ai',onClick:()=>sendTyped(session)});
    ui.stop=button(session,composer,{title:'중지',iconName:'stop',cls:'sc-ra-send',mark:'view',onClick:()=>{session.chatToken&&session.chatToken.cancel();}});ui.stop.hidden=true;
    ui.input.addEventListener('keydown',event=>{
@@ -851,8 +857,14 @@
   /* The question box is an editable <div> (see buildAsk): its text, line breaks included. */
   const inputText=session=>{const n=session.ui.input;const v=typeof n.innerText==='string'?n.innerText:n.textContent;return String(v||'');};
   const setInputText=(session,text)=>{session.ui.input.textContent=text||'';};
+  /* Emptying the box is not enough while a Korean or Japanese composition is still open. Gecko can deliver the
+     Enter that confirms one with isComposing false, and fire compositionend only afterwards: the send cleared the
+     box and the input method then wrote the pending word straight back into it, so every question left its last
+     word behind. The question itself is whole — the composing text is already in the DOM when we read it — so we
+     send as before and swallow what the commit puts back (buildAsk's compositionend). */
+  const clearInput=session=>{setInputText(session,'');if(session.ui.composing)session.ui.clearOnCommit=true;};
   // While an answer is still coming, Enter keeps the typed question in the box (it was emptied and then dropped).
-  const sendTyped=session=>{const q=clean(inputText(session));if(!q)return;if(session.chatBusy){say(session,t('답변이 끝나면 보낼 수 있습니다. 질문은 그대로 두었습니다.'));return;}setInputText(session,'');return sendQuestion(session,q,{});};
+  const sendTyped=session=>{const q=clean(inputText(session));if(!q)return;if(session.chatBusy){say(session,t('답변이 끝나면 보낼 수 있습니다. 질문은 그대로 두었습니다.'));return;}clearInput(session);return sendQuestion(session,q,{});};
   const sendQuick=(session,id)=>{const q=PC.quickPrompt(id,t);return sendQuestion(session,q.question,{forcePage:q.forcePage,mine:q.mine,intent:q.intent});};
   /* A passage selected in the PDF, asked about from the selection popup: the question names it, the model is given
      it whole with its page. While another answer is still coming, it waits rather than being lost. */
