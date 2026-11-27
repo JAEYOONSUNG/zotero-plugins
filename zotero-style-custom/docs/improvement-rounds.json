@@ -1,5 +1,5 @@
 {
-  "version": "0.59.54",
+  "version": "0.59.55",
   "minimumRequestedRounds": 10,
   "rounds": [
     {
@@ -4473,6 +4473,34 @@
       ],
       "status": "verified",
       "review": "답변이 스트리밍되는 동안 질문을 치면 입력창은 비고 질문은 입력창 위에 보이는 채로 기다리다가, 답변이 끝나는 순간 저절로 나간다. 한 개까지만 기다리고, 취소 버튼과 중지가 둘 다 그 대기를 버린다. 중지는 보내기 자리가 아니라 카드 머리로 옮겼으니 두 번 눌러 취소하는 일이 없다. 입력창은 패널 스크롤 바닥에 붙고, 빠른 질문은 대화 바로 아래로 내렸다. Enter 안내와 포커스 링을 넣고, 빈 입력창에서는 보내기가 비활성이다."
+    },
+    {
+      "round": "R171",
+      "title": "패널이 열리면 본문도 그만큼 좁아져 가리지 않는다",
+      "gap": "Opening the reader panel narrowed the view's column but left the paper laid out for the width the reader had before, so the page kept its size and its outer edge sat under the panel — the reader saw a panel lying over the text. Two things did it. pdf.js's container is measured inside the view's iframe, which Zotero lays out again only from its own ResizeObserver, so until it has it still reports the full width: a page that no longer fits was found to fit and the zoom was never brought down. And the one call that makes the iframe, and the document in it, follow its container was asked for only when the iframe's own box disagreed with the container's — but reader.css gives that iframe width:100%, so the two boxes always agreed and it was never asked for at all. A throw in applyLayout's tail could also take the refit, the retry and the layout report with it, in silence.",
+      "entryPoint": "리더 패널 열기",
+      "sources": [
+        {
+          "file": "src/reader-assist.js",
+          "marker": "function viewRoom(session){"
+        },
+        {
+          "file": "src/reader-assist.js",
+          "marker": "const inner=Number(c.clientWidth)||0,outer=viewRoom(session);"
+        },
+        {
+          "file": "src/reader-assist.js",
+          "marker": "try{tabstops(session);}catch(error){log(error);}"
+        }
+      ],
+      "tests": [
+        {
+          "file": "test/reader-assist.test.mjs",
+          "name": "the paper is fitted to the room the view really has, not to the width pdf.js still thinks it has"
+        }
+      ],
+      "status": "verified",
+      "review": "패널을 열면 본문 칸이 좁아지는 것만이 아니라, 그 좁아진 폭에 맞춰 페이지도 줄어든다. 줄자를 pdf.js 안쪽이 아니라 우리가 좁힌 뷰 컨테이너에서 읽고, 아이프레임에게도 컨테이너를 따라오라고 매번 말한다. 닫으면 원래 배율로 돌아온다."
     }
   ],
   "introducedInVersion": "0.6.0"

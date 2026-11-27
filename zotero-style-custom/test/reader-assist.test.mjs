@@ -1144,6 +1144,38 @@ test('after a model change, an AI translation made with the old model is not sho
  f.stop();
 });
 
+test('the paper is fitted to the room the view really has, not to the width pdf.js still thinks it has',async()=>{
+ /* What the reader saw: the panel opens, the view's column narrows under it, and the paper does not move — the
+    page keeps the size it had for the whole window and its outer edge is cut off at the panel. Zotero lays the
+    view's iframe out again from its own ResizeObserver, and pdf.js's container reports the old width until it
+    has; measured there alone, a page that no longer fits is found to fit and nothing is refitted. */
+ const f=fixture();
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1920,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const inset=()=>Number(String(split.style.getPropertyValue('inset-inline-end')).replace('px',''))||0;
+ const room=()=>1920-171-inset();                                  // 171 px of reader sidebar, then the view
+ split.getBoundingClientRect=()=>({left:171,right:1920-inset(),top:41,bottom:941,width:room(),height:900});
+ const view=f.core._primaryView;
+ view._container={get clientWidth(){return room();}};
+ view._iframe={style:{width:'100%'},getBoundingClientRect:()=>({left:171,right:1920-inset(),top:41,bottom:941,width:room(),height:900})};
+ let pinned=0;view._resizeIframeImmediate=()=>{pinned++;};
+ // A page that fills the full view at a set zoom, in a pdf.js container that keeps reporting that full width.
+ const pv={currentScaleValue:'1.63',currentScale:1.63,container:{clientWidth:1749,scrollLeft:0,
+  querySelector:sel=>sel==='.page'?{getBoundingClientRect:()=>{const w=1403*(pv.currentScale/1.63);return {left:0,right:w,top:0,bottom:1000,width:w,height:1000};}}:null}};
+ const win=view._iframeWindow;win.PDFViewerApplication={pdfViewer:pv};win.Event=f.win.Event;win.dispatchEvent=()=>{};
+ await f.open();await new Promise(r=>setTimeout(r,200));
+ assert.equal(split.style.getPropertyValue('inset-inline-end'),'372px','the view gives up its column');
+ assert.equal(pv.container.clientWidth,1749,'pdf.js still reports the full width: that is the number not to believe');
+ assert.ok(pinned>=1,"the view's iframe is told to follow its container even though its own box already matched");
+ const want=1.63*(room()-24)/1403;
+ assert.ok(Math.abs(pv.currentScale-want)<1e-6,`zoom ${pv.currentScale} should be ${want}`);
+ assert.ok(1403*(pv.currentScale/1.63)<=room(),'the page fits beside the panel');
+ f.press(f.byText('Close panel'));await new Promise(r=>setTimeout(r,200));
+ assert.equal(split.style.getPropertyValue('inset-inline-end'),'0px');
+ assert.equal(pv.currentScaleValue,'1.63','closing puts the zoom back');
+ f.stop();
+});
+
 test('a narrow reader with the sidebar open keeps 360 px for the PDF: the panel narrows, folds to the rail, and comes back when there is room',async()=>{
  const f=fixture();const html=f.doc.documentElement,split=f.doc.querySelector('#split-view');
  let width=900;Object.defineProperty(html,'clientWidth',{get:()=>width,configurable:true});

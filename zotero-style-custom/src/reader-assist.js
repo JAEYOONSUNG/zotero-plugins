@@ -2148,7 +2148,11 @@
     // Again once the slide has ended and the view's edge is where it stays.
     if(moving){refit(session,SLIDE_MS+40);clearSlide(session);}
    }
-   tabstops(session);
+   /* The tab order and the pills are decoration next to what follows: the refit, the retry when the view is still
+      under the panel, and the one line this panel reports about its layout are all scheduled below. A throw here
+      used to take all three with it, silently — the report on this Mac stood unchanged for five weeks while the
+      paper sat under the panel, which is exactly how it would look. */
+   try{tabstops(session);}catch(error){log(error);}
    // The pills sit by measurement, so they are placed again once the panel has its new width.
    try{const win=session.doc.defaultView;win.setTimeout(()=>{if(!session.destroyed)slideAll(session);},(moving?SLIDE_MS:0)+40);}catch(_){}
    // Measured once the slide (and Zotero's own resize after it) has settled.
@@ -2161,12 +2165,25 @@
      on a large screen it ran on under the narrowed view's edge and seemed not to move at all. When the page fitted
      the view before the panel opened and does not fit the narrower one, the zoom is brought down by as much as
      the view lost; closing the panel restores it, unless the reader changed it in the meantime. */
+  /* The room the paper really has, measured in the reader's own document. pdf.js's container is inside the view's
+     iframe, and Zotero lays that iframe out again only from its own ResizeObserver: until it has, the container
+     still reports the width the reader had before the panel took its column. Measured there alone, a page that no
+     longer fits is found to fit, nothing is refitted, and the paper stays exactly where it was with its outer
+     column under the panel — which is what the reader saw. The view's own container is the one we narrowed. */
+  function viewRoom(session){
+   try{const v=waive(viewOf(session.reader)),c=v&&v._container,w=c?Number(c.clientWidth)||0:0;if(w>0)return w;}catch(_){}
+   for(const node of viewContainers(session)){const r=rectOf(node);if(r&&r.width>0)return Math.round(r.width);}
+   return 0;
+  }
   function zoomState(session){
    try{
     const app=waive(viewerWindow(session.reader)?.PDFViewerApplication),pv=app&&waive(app.pdfViewer),c=pv&&waive(pv.container);
     if(!pv||!c)return null;
     const page=c.querySelector('.page');const width=page?page.getBoundingClientRect().width:0;
-    return {pv,value:String(pv.currentScaleValue),scale:Number(pv.currentScale)||0,page:width,room:Number(c.clientWidth)||0};
+    // The smaller of the two: pdf.js's is the narrower one once it has caught up (it leaves out the scrollbar),
+    // and ours is the narrower one while it has not.
+    const inner=Number(c.clientWidth)||0,outer=viewRoom(session);
+    return {pv,value:String(pv.currentScaleValue),scale:Number(pv.currentScale)||0,page:width,room:outer>0?(inner>0?Math.min(inner,outer):outer):inner};
    }catch(_){return null;}
   }
   const NAMED_ZOOM=/^(?:page-width|page-fit|auto|page-actual)$/;
@@ -2248,14 +2265,19 @@
   function checkColumn(session,w){
    try{
     const total=docWidth(session),nodes=viewContainers(session),view=session.doc.defaultView;
-    const rows=nodes.map(node=>{const r=node.getBoundingClientRect(),cs=view.getComputedStyle(node);return `${node.id?'#'+node.id:'.'+String(node.className||'').split(/\s+/)[0]} right=${Math.round(r.right)} w=${Math.round(r.width)} pos=${cs.position} inset=${node.style.getPropertyValue('inset-inline-end')||'-'}/${cs.insetInlineEnd||cs.right} disp=${cs.display}`;});
+    // One node that cannot be measured (a view the reader has just replaced) used to end the whole report.
+    const rows=nodes.map(node=>{try{const r=node.getBoundingClientRect(),cs=view.getComputedStyle(node);return `${node.id?'#'+node.id:'.'+String(node.className||'').split(/\s+/)[0]} right=${Math.round(r.right)} w=${Math.round(r.width)} pos=${cs.position} inset=${node.style.getPropertyValue('inset-inline-end')||'-'}/${cs.insetInlineEnd||cs.right} disp=${cs.display}`;}catch(error){return `${node.id?'#'+node.id:'.'+String(node.className||'')} unmeasurable`;}});
+    // The room the paper is fitted to, beside what pdf.js thinks it has: when these two disagree the view has
+    // been narrowed and the paper has not followed, which reads on screen exactly like a panel lying over it.
+    rows.push(`room=${viewRoom(session)}`);
     // The view's own iframe and its first visible page, in this document's coordinates, and pdf.js's zoom.
     let frame=null,pageNote='',scale='';
     try{const core=coreOf(session.reader),v=core&&waive(core._primaryView),fr=v&&v._iframe;if(fr){frame=fr.getBoundingClientRect();
      const app=waive(waive(fr.contentWindow).PDFViewerApplication),pv=app&&waive(app.pdfViewer),c=pv&&waive(pv.container);
      if(pv){scale=`${pv.currentScaleValue}`;const pg=c&&c.querySelector('.page');if(pg){const r=pg.getBoundingClientRect();pageNote=` page=${Math.round(frame.left+r.left)}..${Math.round(frame.left+r.right)} inner=${Math.round(c.clientWidth)} scroll=${Math.round(c.scrollLeft)}`;}}}}catch(_){}
     if(frame)rows.push(`iframe right=${Math.round(frame.right)} w=${Math.round(frame.width)} style.w=${(()=>{try{return waive(coreOf(session.reader)._primaryView)._iframe.style.width||'-';}catch(_){return '?';}})()} zoom=${scale}${pageNote}`);
-    const under=!nodes.length||nodes.some(node=>{const r=node.getBoundingClientRect();return r.width>0&&r.right>total-w+2;})||!!(frame&&frame.width>0&&frame.right>total-w+2);
+    const reaches=node=>{try{const r=node.getBoundingClientRect();return r.width>0&&r.right>total-w+2;}catch(_){return false;}};
+    const under=!nodes.length||nodes.some(reaches)||!!(frame&&frame.width>0&&frame.right>total-w+2);
     const line=`${new Date().toISOString()} ${under?'UNDER':'beside'} total=${Math.round(total)} panel=${w} way=${session.pushWay||'none'} ${rows.join(' | ')||'no view container'}`;
     const key=line.replace(/^\S+ /,'');
     if(session.columnReport!==key){session.columnReport=key;Z.Prefs.set('extensions.style-custom.readerColumnLast',line,true);}
@@ -2283,8 +2305,12 @@
      try{
       const w=view&&view._iframeWindow;if(!w)continue;
       /* Zotero 10 pins the view's iframe at a pixel width and re-measures it only from its own ResizeObserver;
-         the paper stayed where it was and the panel cut it off. Its own resize sets the iframe to the container. */
-      try{const v=waive(view);if(typeof v._resizeIframeImmediate==='function'&&v._iframe&&v._container&&Math.abs(v._iframe.getBoundingClientRect().width-v._container.clientWidth)>1)v._resizeIframeImmediate();}catch(error){log(error);}
+         the paper stayed where it was and the panel cut it off. Its own resize sets the iframe, and the document
+         inside it, to the container. It used to be asked for only when the iframe's box disagreed with the
+         container's — but reader.css gives the iframe width:100%, so the two boxes agree even while the paper
+         inside is still laid out for the old width, and it was never asked for. refit only runs when a width of
+         ours has just changed, so there is nothing to spare by asking first. */
+      try{const v=waive(view);if(typeof v._resizeIframeImmediate==='function'&&v._iframe&&v._container)v._resizeIframeImmediate();}catch(error){log(error);}
       if(typeof w.dispatchEvent==='function'&&w.Event)w.dispatchEvent(new w.Event('resize'));
       const app=waive(waive(w).PDFViewerApplication),pv=app&&waive(app.pdfViewer);
       const scale=pv&&pv.currentScaleValue;
