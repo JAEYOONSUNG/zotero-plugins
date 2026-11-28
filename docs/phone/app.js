@@ -24,7 +24,7 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
 import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
-        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf, repairLigatures,
+        extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v35';
+export const BUILD = 'nonmun-v36';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -1794,25 +1794,6 @@ export function doiOf(item) {
   return (cached && cached.doi) || '';
 }
 
-function parseCrossrefAffiliations(work) {
-  const authors = Array.isArray(work && work.author) ? work.author : [];
-  const byName = new Map();
-  for (const a of authors) {
-    const surname = clean(a && a.family || '');
-    for (const af of (a && Array.isArray(a.affiliation) ? a.affiliation : [])) {
-      const name = clean(af && af.name || '');
-      if (!name) continue;
-      const key = name.toLowerCase();
-      let rec = byName.get(key);
-      if (!rec) { rec = {n: name.slice(0, 120), count: 0, who: []}; byName.set(key, rec); }
-      rec.count++;
-      if (surname && !rec.who.includes(surname) && rec.who.length < 4) rec.who.push(surname);
-    }
-  }
-  return [...byName.values()].sort((a, b) => (b.count - a.count) || a.n.localeCompare(b.n)).slice(0, 10)
-    .map(r => (r.who.length ? {n: r.n, who: r.who} : {n: r.n}));
-}
-
 async function resolvePaperMeta(item) {
   if (!item || !item.key) return {title: displayTitleOf(item), doi: doiOf(item)};
   const existing = readCachedMeta(item.key);
@@ -1925,7 +1906,14 @@ async function resolveAffiliations(item) {
     return fact.affs;
   }
   let found = [];
-  const doi = doiOf(item);
+  let doi = doiOf(item);
+  if (!doi) {
+    try {
+      const meta = await resolvePaperMeta(item);
+      if (affCache.has(item.key)) return affCache.get(item.key);
+      if (meta && meta.doi) doi = meta.doi;
+    } catch (_) {}
+  }
   if (doi && typeof fetch === 'function') {
     try {
       const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}?select=authorships`;

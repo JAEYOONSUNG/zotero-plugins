@@ -237,6 +237,30 @@ Bacterial defence systems are diverse.\fPage 2 body.`;
   assert.equal(fromPdf[0].c, 'GB');
   assert.equal(fromPdf[2].c, 'US');
 
+  // BioRxiv page 1 with sequential margin line numbers (both leading and mid-line wrapped)
+  const numberedPage1 = `1
+1 Dual ATPase-activated DNA hemimethylation and cleavage by
+2 the MANTIS defence system
+3
+4 Steven J. Shaw1,2,#, Sam C. Went2,3,#, 5 Mark D. Szczelkun1,2,*
+8
+9
+10 AƯiliations
+11 1DNA-Protein Interactions Unit, School of Biochemistry and Biomedical Sciences, Faculty of 12 Health and Life Sciences, University of Bristol, Bristol, UK.
+13 2Multi-Defence Consortium, https://sites.exeter.ac.uk/multidefence/, Environment and 14 Sustainability Institute & Centre for Ecology and Conservation, Faculty of Environment, Science 15 and Economy, University of Exeter, Penryn, UK
+16 3Department of Biosciences, Durham University, Stockton Road, Durham, UK.
+17 4New England Biolabs, 240 County Road, Ipswich, MA, USA.
+18
+19 #These authors contributed equally
+20 *Communicating authors`;
+  const cleanAffs = extractAffiliationsFromText(numberedPage1);
+  assert.equal(cleanAffs.length, 4);
+  assert.equal(cleanAffs[0].n, 'DNA-Protein Interactions Unit, School of Biochemistry and Biomedical Sciences, Faculty of Health and Life Sciences, University of Bristol, Bristol, UK');
+  assert.equal(cleanAffs[0].c, 'GB');
+  assert.ok(!/\b1[1-7]\b/.test(cleanAffs.map(a => a.n).join(' ')), 'margin line numbers stripped from every affiliation');
+  assert.equal(cleanAffs[3].n, 'New England Biolabs, 240 County Road, Ipswich, MA, USA');
+  assert.equal(cleanAffs[3].c, 'US');
+
   const fromOA = parseOpenAlexAffiliations({
     authorships: [
       {is_corresponding: false, author: {display_name: 'Sam Went'}, institutions: [{display_name: 'Durham University', country_code: 'GB'}]},

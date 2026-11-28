@@ -1377,15 +1377,86 @@ function inferCountry(line) {
   return '';
 }
 
+/* Detect and strip confirmed bioRxiv/manuscript sequential margin line numbers on page 1
+   (e.g. "10 Affiliations", "11 1DNA-Protein ... Faculty of 12 Health ...", "21 7New England ... 240 County Road").
+   Only strips numbers that belong to the monotonic margin sequence (never real street/postal numbers like 240). */
+function stripPage1MarginLineNumbers(pageText) {
+  const lines = String(pageText || '').replace(/\r/g, '').split('\n');
+  const tagged = lines.map(raw => {
+    const t = raw.trim();
+    const bare = /^(\d{1,3})$/.exec(t);
+    if (bare) return {raw: t, num: Number(bare[1]), rest: '', bare: true};
+    const lead = /^(\d{1,3})\s+([\s\S]+)$/.exec(t);
+    if (lead && Number(lead[1]) >= 1 && Number(lead[1]) <= 150) {
+      return {raw: t, num: Number(lead[1]), rest: lead[2].trim(), bare: false};
+    }
+    return {raw: t, num: 0, rest: t, bare: false};
+  });
+
+  // Confirm a real monotonic margin-number sequence (at least 5 increasing steps <= 8 apart, starting near top)
+  const numbered = tagged.map((entry, idx) => ({entry, idx})).filter(x => x.entry.num > 0);
+  if (numbered.length < 5) return lines;
+  const seq = [];
+  for (const cand of numbered) {
+    if (!seq.length) {
+      if (cand.entry.num <= 10) seq.push(cand);
+      continue;
+    }
+    const prevNum = seq[seq.length - 1].entry.num;
+    if (cand.entry.num > prevNum && cand.entry.num - prevNum <= 8) {
+      seq.push(cand);
+    } else if (seq.length === 1 && cand.entry.num === prevNum && cand.entry.num <= 3 && !cand.entry.bare) {
+      // Handle duplicate "1" line before "1 Title..." (page number 1 followed by line 1)
+      seq[0] = cand;
+    }
+  }
+  const hasGapOrBare = seq.some((x, i) => x.entry.bare || (i > 0 && x.entry.num - seq[i - 1].entry.num > 1));
+  if (seq.length < 5 || (seq.length < 8 && !hasGapOrBare)) return lines;
+
+  const seqByIdx = new Map();
+  for (let i = 0; i < seq.length; i++) {
+    const nextNum = i + 1 < seq.length ? seq[i + 1].entry.num : seq[i].entry.num + 1;
+    seqByIdx.set(seq[i].idx, {num: seq[i].entry.num, nextNum});
+  }
+
+  return tagged.map((entry, idx) => {
+    const info = seqByIdx.get(idx);
+    if (!info) return entry.raw;
+    if (entry.bare) return '';
+    let rest = entry.rest;
+    // Strip exact missing consecutive wrap line numbers (info.num < k < info.nextNum) inside wrapped lines
+    if (info.nextNum - info.num > 1 && info.nextNum - info.num <= 8) {
+      let cursor = 0;
+      for (let k = info.num + 1; k < info.nextNum; k++) {
+        const re = new RegExp(`(?:^|\\s)${k}\\s+(?=[A-Za-z\\u00C0-\\u024F\\uAC00-\\uD7A3“"'(\\[#*†‡§¶])`, 'g');
+        re.lastIndex = cursor;
+        const m = re.exec(rest);
+        if (m) {
+          const leadSpace = m[0].startsWith(' ') ? ' ' : '';
+          rest = rest.slice(0, m.index) + leadSpace + rest.slice(m.index + m[0].length);
+          cursor = m.index + leadSpace.length;
+        }
+      }
+    }
+    return rest.replace(/\s{2,}/g, ' ').trim();
+  });
+}
+
 export function extractAffiliationsFromText(fulltext) {
   const firstPage = repairLigatures(String(fulltext || '').split('\f')[0] || '');
   if (!firstPage.trim()) return [];
-  const rawLines = firstPage.replace(/\r/g, '').split('\n').map(l => l.trim());
+  const rawLines = stripPage1MarginLineNumbers(firstPage).map(l => l.trim());
   const chunks = [];
   let cur = '';
   let inAffBlock = false;
   const flush = () => {
-    const cleaned = cur.replace(/https?:\/\/\S+/g, '').replace(/\s+,/g, ',').replace(/\s{2,}/g, ' ').replace(/[.,;\s]+$/, '').trim();
+    const cleaned = cur
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/\s+,/g, ',')
+      .replace(/,\s*,+/g, ',')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/[.,;\s]+$/, '')
+      .trim();
     if (cleaned.length >= 12 && cleaned.length <= 280 && AFF_INST_RE.test(cleaned) && !AFF_SKIP_RE.test(cleaned)) {
       chunks.push(cleaned);
     }
@@ -1400,7 +1471,7 @@ export function extractAffiliationsFromText(fulltext) {
       if (chunks.length || /^(?:abstract|summary|introduction)\b/i.test(raw)) break;
       continue;
     }
-    // Catch "Affiliations" heading even with corrupt ffi ligature (e.g. "AƯiliations")
+    // Catch "Affiliations" heading (even if a legacy ligature escaped normalization)
     if (/^a.{1,4}iliations?:?$/i.test(raw)) { flush(); inAffBlock = true; continue; }
     // Numbered affiliation start: "1DNA-Protein...", "2 Department of...", "3. School of..."
     const numStart = /^(\d{1,2})[.)]?\s*([A-Z\u00C0-\u024F].*)$/.exec(raw);
@@ -1420,7 +1491,7 @@ export function extractAffiliationsFromText(fulltext) {
       // Continuation line of the current numbered affiliation
       if (/^[†‡§¶#*]\s*/.test(raw) || /^\d{1,4}$/.test(raw)) { flush(); continue; }
       cur += ' ' + raw;
-    } else if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && raw.length >= 16 && raw.length <= 220) {
+    } else if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && raw.length >= 16 && raw.length <= 240) {
       cur = raw;
     }
   }
@@ -1437,6 +1508,31 @@ export function extractAffiliationsFromText(fulltext) {
     if (out.length >= 10) break;
   }
   return out;
+}
+
+export function parseCrossrefAffiliations(work) {
+  const authors = Array.isArray(work && work.author) ? work.author : [];
+  const byName = new Map();
+  for (const a of authors) {
+    const surname = String((a && a.family) || '').replace(/\s+/g, ' ').trim();
+    for (const af of (a && Array.isArray(a.affiliation) ? a.affiliation : [])) {
+      const name = repairLigatures(String((af && af.name) || ''))
+        .replace(/https?:\/\/\S+/g, '').replace(/\s+,/g, ',').replace(/,\s*,+/g, ',').replace(/\s{2,}/g, ' ').replace(/[.,;\s]+$/, '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      let rec = byName.get(key);
+      if (!rec) { rec = {n: name.slice(0, 140), c: inferCountry(name), count: 0, who: []}; byName.set(key, rec); }
+      rec.count++;
+      if (surname && !rec.who.includes(surname) && rec.who.length < 4) rec.who.push(surname);
+    }
+  }
+  return [...byName.values()].sort((a, b) => (b.count - a.count) || a.n.localeCompare(b.n)).slice(0, 10)
+    .map(r => {
+      const entry = {n: r.n};
+      if (r.c) entry.c = r.c;
+      if (r.who.length) entry.who = r.who;
+      return entry;
+    });
 }
 
 export function parseOpenAlexAffiliations(work) {
