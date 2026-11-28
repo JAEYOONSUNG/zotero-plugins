@@ -536,6 +536,8 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .set-row .dot { width:9px; height:9px; border-radius:999px; background:var(--muted); flex:none; }
 .set-row .dot.on { background:var(--good); }
 .set-row .dot.off { background:var(--bad); }
+.set-row .seg { flex:none; }
+.set-row .seg button { flex:0 0 auto; padding:0 11px; }
 
 /* the card that carries the key into the home-screen app */
 .pair { position:absolute; left:var(--pad); right:var(--pad); bottom:calc(var(--bottom) + 68px);
@@ -717,7 +719,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .page-now.on { opacity:1; }
 .page-now[hidden] { display:none; }
 .pdf[hidden] { display:none; }
-.pdf-page { position:relative; width:calc(100% * var(--pdf-zoom,1)); max-width:none; flex:none; background:#fff;
+.pdf-page { position:relative; width:calc(100% * var(--pdf-zoom,1)); max-width:none; flex:none; margin-inline:auto; background:#fff;
             border-radius:3px; box-shadow:0 1px 5px rgba(0,0,0,.35); overflow:hidden; }
 .pdf-page canvas { display:block; }
 .pdf-page:not(.ready)::after { content:''; display:block; height:100%; }
@@ -745,6 +747,203 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
             border-radius:1px; }
 .pdf-mark.underline { top:auto; height:2px !important; opacity:.85; mix-blend-mode:normal; }
 .pdf.night .pdf-mark { mix-blend-mode:screen; opacity:.4; }
+/* ---- making one, rather than only looking at one ---- */
+/* The words of the page, invisible, over the picture of them: pdf.js's own layer, which is the one
+   thing that lets a finger take hold of a sentence drawn on a canvas. Each span is placed as a
+   share of the page and sized by --scale-factor, so the whole layer follows a pinch without being
+   laid out again. */
+.pdf-text { position:absolute; inset:0; overflow:clip; z-index:2; opacity:1; line-height:1;
+            text-align:initial; text-size-adjust:none; forced-color-adjust:none; transform-origin:0 0;
+            -webkit-user-select:text; user-select:text; }
+.pdf-text span, .pdf-text br { position:absolute; white-space:pre; color:transparent;
+                               transform-origin:0% 0%; cursor:text; }
+.pdf-text ::selection { background:rgba(46,168,229,.32); }
+.pdf-text br::selection { color:transparent; }
+/* A mark is drawn under the words, never over them: a highlighted sentence has to stay selectable,
+   and a box that took the touch would sit between the finger and the line it is reaching for. */
+.pdf-marks { z-index:1; }
+/* Formal-paper in-text links (Fig. 1A, Table 1, superscript & bracketed citations): percentage boxes
+   so pinch zoom moves them smoothly, pointer-events:none so long-press text selection stays native. */
+.pdf-links { position:absolute; inset:0; z-index:1; pointer-events:none; }
+.pdf-link { position:absolute; border-radius:2px; }
+.pdf-link.fig { border-bottom:1.5px solid var(--link); background:color-mix(in srgb,var(--link) 11%,transparent); }
+.pdf-link.ref { border-bottom:1px solid color-mix(in srgb,var(--link) 78%,transparent);
+                background:color-mix(in srgb,var(--link) 8%,transparent); }
+.pdf.night .pdf-link.fig { background:color-mix(in srgb,var(--link) 22%,transparent); }
+.pdf.night .pdf-link.ref { background:color-mix(in srgb,var(--link) 16%,transparent); }
+
+/* Responsive PDF & mobile article reader workspace: vertical stack on iPhone portrait, left/center/right split on iPad & wide screens. */
+.paper-top { gap:6px; padding-bottom:8px; }
+.paper-row { display:flex; align-items:center; gap:2px; min-height:36px; }
+.paper-row .icon-btn + .icon-btn { margin-inline-start:-2px; }
+.paper-sub { display:flex; align-items:center; gap:8px; }
+.mode-seg { width:132px; flex:none; }
+.art-size { display:flex; align-items:center; gap:6px; flex:none; }
+.art-size[hidden] { display:none; }
+.art-size .pill { height:28px; min-width:38px; padding:0 10px; font-size:12px; font-weight:650; }
+.art-size .pill:disabled { opacity:.38; }
+
+.paper-stage { flex:1; min-height:0; display:flex; flex-direction:column; position:relative; overflow:hidden; }
+.paper-stage[hidden] { display:none; }
+.art-progress { position:absolute; top:0; left:0; right:0; height:2px; z-index:5; pointer-events:none;
+                background:transparent; overflow:hidden; }
+.art-progress[hidden] { display:none; }
+.art-progress i { display:block; height:100%; background:var(--link); transform-origin:left;
+                  transform:scaleX(var(--art-pct,0)); transition:transform 110ms linear; }
+@media (prefers-reduced-motion:reduce) { .art-progress i { transition:none; } }
+
+/* Auto-converted mobile article reader view (clean single-column prose + inline rendered figures + citations). */
+.article { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
+           background:var(--card); color:var(--ink); }
+.article[hidden] { display:none; }
+.article.with-player { padding-bottom:14px; }
+.article.night { background:#000; color:#f3f3f6; --card:#1c1c1e; --canvas:#000; --ink:#f3f3f6;
+                 --muted:#9d9da6; --faint:#8a8a92; --line:rgba(255,255,255,.12);
+                 --track:rgba(118,118,128,.26); --link:#5fa0ff; }
+.art-inner { max-width:680px; margin-inline:auto; padding:20px 20px calc(var(--bottom) + 56px); }
+.art-head { padding-bottom:16px; margin-bottom:18px; border-bottom:1px solid var(--line); }
+.art-kicker { margin:0 0 8px; font-size:12px; font-weight:650; color:var(--muted); letter-spacing:.01em; }
+.art-title { margin:0 0 10px; font-size:calc(22px * var(--read)); font-weight:800; line-height:1.28;
+             letter-spacing:-.02em; color:var(--ink); }
+.art-authors { margin:0; font-size:13px; line-height:1.5; color:var(--muted); }
+.art-abs { background:var(--canvas); border-radius:var(--radius); padding:14px 16px; margin:0 0 22px; }
+.art-abs-label { margin:0 0 6px; font-size:12px; font-weight:700; color:var(--muted); }
+.art-sec { margin-top:24px; }
+.art-sec-head { display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin:0 0 10px; }
+.art-h2 { margin:0; font-size:calc(18px * var(--read)); font-weight:750; line-height:1.32;
+          letter-spacing:-.015em; color:var(--ink); }
+.art-h3 { margin:0; font-size:calc(16px * var(--read)); font-weight:700; line-height:1.38; color:var(--ink); }
+.art-page-tag { flex:none; font-size:11px; font-weight:600; color:var(--faint); padding:2px 7px;
+                border-radius:999px; background:var(--track); font-variant-numeric:tabular-nums; }
+.art-page-tag:active { background:var(--track-hover); }
+.art-p { margin:0 0 15px; font-size:calc(16px * var(--read)); line-height:1.76; color:var(--ink);
+         overflow-wrap:break-word; }
+.art-abs .art-p:last-child { margin-bottom:0; }
+.art-fig-link { display:inline; padding:1px 6px; border-radius:6px; font-weight:650; color:var(--link);
+                background:color-mix(in srgb,var(--link) 11%,transparent); line-height:1.4; }
+.art-fig-link:active { background:color-mix(in srgb,var(--link) 22%,transparent); }
+.art-cite { display:inline; padding:0 4px; border-radius:5px; font-weight:600; color:var(--link);
+            background:color-mix(in srgb,var(--link) 8%,transparent); }
+.art-cite:active { background:color-mix(in srgb,var(--link) 18%,transparent); }
+.art-sup { display:inline-flex; align-items:center; justify-content:center; vertical-align:super;
+           font-size:11px; line-height:1; font-weight:700; color:var(--link); padding:2px 4px;
+           margin-inline:1px; border-radius:5px; background:color-mix(in srgb,var(--link) 10%,transparent); }
+.art-sup:active { background:color-mix(in srgb,var(--link) 22%,transparent); }
+.art-fig { margin:18px 0 22px; background:var(--canvas); border-radius:var(--radius); padding:8px 10px;
+           display:flex; flex-direction:column; gap:8px; box-shadow:var(--card-shadow); }
+.art-fig-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.art-fig-canvas { display:block; width:100%; height:auto; max-height:640px; object-fit:contain;
+                  background:#fff; border-radius:10px; cursor:zoom-in; transition:opacity 200ms ease; }
+.art-fig-loading { opacity:.28; background:var(--track); }
+.art-fig-ready { opacity:1; }
+.art-fig-cap { margin:0; font-size:13px; line-height:1.55; color:var(--muted); cursor:pointer;
+               display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+.art-fig-cap.art-cap-open { display:block; -webkit-line-clamp:unset; overflow:visible; }
+.art-status { padding:48px 20px; text-align:center; font-size:14px; color:var(--muted); }
+
+/* Navigator (Figures & Tables, References, Outline): sheet on phone, left sidebar on iPad/wide screens. */
+.paper-nav { position:absolute; inset:0; z-index:8; display:flex; flex-direction:column;
+             background:var(--canvas); border-top:1px solid var(--line); }
+.paper-nav[hidden] { display:none; }
+.nav-head { display:flex; align-items:center; gap:8px; padding:8px var(--pad) 6px; border-bottom:1px solid var(--line);
+            background:var(--card); flex:none; }
+.nav-head .seg { flex:1; min-width:0; }
+.nav-search { padding:8px var(--pad); background:var(--card); border-bottom:1px solid var(--line); flex:none; }
+.nav-search input { width:100%; height:36px; border-radius:10px; border:0; background:var(--track);
+                    color:var(--ink); padding:0 12px; font:inherit; font-size:15px; outline:none; }
+.nav-body { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch;
+            padding:10px var(--pad) calc(var(--bottom) + 18px); display:flex; flex-direction:column; gap:10px; }
+.nav-group { font-size:11px; font-weight:700; color:var(--faint); letter-spacing:.02em; padding:4px 2px 0; }
+.nav-card { background:var(--card); border-radius:var(--radius); padding:10px; display:flex; flex-direction:column;
+            gap:8px; box-shadow:var(--card-shadow); }
+.nav-thumb { display:block; width:100%; height:auto; max-height:260px; object-fit:contain; border-radius:8px;
+             background:#fff; cursor:pointer; }
+.nav-meta { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }
+.nav-label { font-size:14px; font-weight:650; color:var(--ink); }
+.nav-cap { margin:0; font-size:12px; line-height:1.5; color:var(--muted); display:-webkit-box;
+           -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; }
+.nav-acts { display:flex; flex-wrap:wrap; gap:6px; }
+.nav-acts .pill.on { background:var(--sel); box-shadow:var(--sel-shadow); color:var(--ink); font-weight:650; }
+.ref-card { background:var(--card); border-radius:var(--radius); padding:10px 12px; display:flex;
+            flex-direction:column; gap:6px; box-shadow:var(--card-shadow); }
+.ref-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.ref-num { display:inline-flex; align-items:center; justify-content:center; min-height:22px; padding:0 7px;
+           border-radius:999px; background:var(--track); color:var(--link); font-size:12px; font-weight:650;
+           font-variant-numeric:tabular-nums; }
+.ref-text { margin:0; font-size:13px; line-height:1.5; color:var(--ink); overflow-wrap:anywhere; }
+.out-row { display:flex; align-items:center; gap:8px; width:100%; text-align:start; padding:11px 12px;
+           background:var(--card); border-radius:12px; font-size:14px; color:var(--ink); box-shadow:var(--card-shadow); }
+.out-row:active { background:var(--press); }
+.out-sub { padding-inline-start:26px; color:var(--muted); }
+
+/* Pinned figure split view: sits above PDF on portrait phone (keeping reading position), right pane on iPad. */
+.paper-pin { order:-1; flex:none; height:46%; max-height:56vh; min-height:200px; display:flex; flex-direction:column;
+             background:var(--card); border-bottom:1px solid var(--line); z-index:4; }
+.paper-pin[hidden] { display:none; }
+.pin-tabs { display:flex; align-items:center; gap:6px; padding:6px 10px 0; overflow-x:auto; flex:none; }
+.pin-tabs[hidden] { display:none; }
+.pin-chip { flex:none; height:28px; padding:0 11px; border-radius:999px; background:var(--track);
+            color:var(--muted); font-size:12px; font-weight:600; }
+.pin-chip.on { background:var(--sel); color:var(--ink); box-shadow:var(--sel-shadow); }
+.pin-head { display:flex; align-items:center; gap:4px; padding:4px 8px 4px 12px; border-bottom:1px solid var(--line); flex:none; }
+.pin-media { flex:1; min-height:0; overflow:auto; -webkit-overflow-scrolling:touch; padding:6px;
+             background:var(--canvas); display:flex; justify-content:center; align-items:center; }
+.pin-canvas { display:block; max-width:100%; max-height:100%; object-fit:contain; height:auto; background:#fff; border-radius:6px; cursor:zoom-in; }
+.pin-cap { margin:0; padding:6px 12px 8px; max-height:68px; overflow-y:auto; font-size:12px; line-height:1.45;
+           color:var(--muted); border-top:1px solid var(--line); flex:none; }
+.pin-cap[hidden] { display:none; }
+
+/* Floating inline citation popover */
+@keyframes pop-rise { from { opacity:0; transform:translateY(10px) scale(.98); } to { opacity:1; transform:none; } }
+@keyframes sheet-fade { from { opacity:0; } to { opacity:1; } }
+.cite-pop { position:fixed; left:12px; right:12px; bottom:calc(var(--bottom) + 14px); z-index:16;
+            max-width:560px; margin-inline:auto; max-height:54vh; display:flex; flex-direction:column;
+            background:var(--chrome); -webkit-backdrop-filter:blur(18px); backdrop-filter:blur(18px);
+            border-radius:18px; box-shadow:var(--over); overflow:hidden;
+            animation:pop-rise 180ms cubic-bezier(.2,.8,.2,1); }
+.cite-pop[hidden] { display:none; }
+.cite-head { display:flex; align-items:center; justify-content:space-between; padding:8px 8px 8px 14px;
+             border-bottom:1px solid var(--line); flex:none; }
+.cite-body { overflow-y:auto; -webkit-overflow-scrolling:touch; padding:10px; display:flex; flex-direction:column; gap:8px; }
+
+/* Full-screen figure lightbox */
+.paper-lb { position:fixed; inset:0; z-index:30; display:flex; flex-direction:column; background:var(--canvas);
+            animation:sheet-fade 160ms ease-out; }
+@media (prefers-reduced-motion:reduce) { .cite-pop, .paper-lb { animation:none; } }
+.paper-lb[hidden] { display:none; }
+.lb-bar { display:flex; align-items:center; gap:4px; padding:calc(var(--top) + 6px) 10px 6px 14px;
+          background:var(--card); border-bottom:1px solid var(--line); flex:none; }
+.lb-stage { flex:1; min-height:0; overflow:auto; -webkit-overflow-scrolling:touch; padding:8px;
+            display:flex; align-items:center; justify-content:center; }
+.lb-canvas { display:block; height:auto; background:#fff; border-radius:6px; box-shadow:var(--lift); }
+.lb-cap { margin:0; padding:10px var(--pad) calc(var(--bottom) + 12px); max-height:24vh; overflow-y:auto;
+          font-size:13px; line-height:1.5; color:var(--muted); background:var(--card); border-top:1px solid var(--line); flex:none; cursor:pointer; }
+.lb-cap-compact { max-height:54px; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.lb-cap[hidden] { display:none; }
+
+/* The bar over a selection: the two marks, then the eight colours. It stands UNDER what it is
+   about — iOS puts its own 복사 bar above a selection, and two bars in one place is one too many. */
+.mark-bar { position:fixed; z-index:9; display:flex; flex-direction:column; gap:7px; padding:7px;
+            border-radius:16px; background:var(--chrome); box-shadow:var(--over);
+            -webkit-backdrop-filter:blur(18px); backdrop-filter:blur(18px);
+            max-width:calc(100vw - 16px); }
+.mark-bar[hidden] { display:none; }
+.mark-tools { display:flex; align-items:center; gap:6px; }
+.mark-tools .pill { height:34px; }
+/* The chosen one is the raised white pill, as everywhere else in this app. */
+.mark-tools .pill.on { background:var(--sel); box-shadow:var(--sel-shadow); }
+.mark-tools .pill.quiet { background:transparent; color:var(--muted); }
+.mark-tools .pill.quiet:active { background:var(--track); }
+.mark-tools .pill.bad { color:var(--bad); }
+/* A colour is a dot, and tapping one is the mark itself: choosing a colour and then choosing to
+   use it is two taps for one intention. The chosen dot wears the pill, not a black fill. */
+.mark-colours { display:flex; align-items:center; justify-content:space-between; gap:2px; }
+.dot { width:32px; height:32px; border-radius:999px; display:inline-flex; align-items:center;
+       justify-content:center; background:transparent; flex:none; }
+.dot::after { content:''; width:18px; height:18px; border-radius:999px; background:var(--mark); }
+.dot.on { background:var(--sel); box-shadow:var(--sel-shadow); }
+.dot:active { background:var(--track-hover); }
+
 .mark-row { display:flex; align-items:flex-start; gap:9px; width:100%; text-align:start; padding:9px 0;
             border-bottom:1px solid var(--line); }
 .mark-row:last-child { border-bottom:0; }
@@ -792,9 +991,10 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
    would otherwise leave the last thing tapped looking pressed. */
 @media (hover:hover) and (pointer:fine) {
   .row.paper:hover .face { background:var(--press); }
-  .row.nav:hover, .menu-row:hover, .found:hover, .mark-row:hover, .sent:hover,
+  .row.nav:hover, .menu-row:hover, .found:hover, .mark-row:hover, .sent:hover, .out-row:hover,
   button.set-row:hover, .resume button:hover, .recent-row .face:hover { background:var(--press); }
-  .pill:hover, .chip:hover, .scope-chip:hover, .held:hover { background:var(--track-hover); }
+  .pill:hover, .chip:hover, .scope-chip:hover, .held:hover, .pin-chip:hover, .art-page-tag:hover { background:var(--track-hover); }
+  .art-fig-link:hover, .art-cite:hover, .art-sup:hover { background:color-mix(in srgb,var(--link) 18%,transparent); }
   .icon-btn:hover, .text-btn:hover, .tab:hover, .pdf-count:hover { background:var(--track); }
   .tab:hover, .seg button:hover, .rail .step:hover, .chev:hover { color:var(--ink); }
   .primary:hover, .secondary:hover, .listen-start:hover, .paper-start:hover { filter:brightness(.97); }
@@ -814,4 +1014,13 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
      screen those are nowhere near each other, and a rail by the window is a rail nobody reaches
      for. The same half-of-the-difference that centres the list moves it. */
   .rail { right:max(0px, calc(50% - 380px)); }
+}
+
+/* ---------- iPad / landscape split reader ---------- */
+/* On wide viewports, the navigator docks as a left sidebar and pinned figures dock on the right so
+   the PDF column responsively narrows and re-centres inside the remaining room. */
+@media (min-width:860px) {
+  .paper-stage { flex-direction:row; }
+  .paper-nav { position:static; width:360px; flex:none; border-top:0; border-inline-end:1px solid var(--line); }
+  .paper-pin { order:2; width:440px; height:auto; max-height:none; border-bottom:0; border-inline-start:1px solid var(--line); }
 }

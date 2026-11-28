@@ -1,0 +1,1255 @@
+/* The figures, tables, outline and citations of a paper on the phone.
+
+   Pure ESM with no DOM and no network, so every parser and matching rule runs in Node without a
+   phone. Works from raw pdf.js page texts (always present when a PDF is open, even offline or
+   unindexed) and merges cleanly with read.js's readable() structure when Zotero fulltext exists. */
+
+const KO_FIG = '\uadf8\ub9bc';
+const KO_TBL = '\ud45c';
+
+const FIG_PREFIX = '(?:(?:extended\\s+data|supplementary|supplemental|suppl\\.?)\\s+)?';
+const RUN_FIG = '(S?\\d{1,3}[a-z]?(?:\\s*(?:[-\\u2013\\u2014,]|and|&|~)\\s*S?\\d{1,3}[a-z]?)*)';
+const MENTION_FIG_SOURCE = `(?:\\b${FIG_PREFIX}(?:fig(?:s?\\.|ures?|s)?)|${KO_FIG})\\s*\\.?\\s*${RUN_FIG}`;
+const MENTION_ALL_SOURCE = `(?:\\b${FIG_PREFIX}(?:fig(?:s?\\.|ures?|s)?|tables?)|${KO_FIG}|${KO_TBL})\\s*\\.?\\s*${RUN_FIG}`;
+const mentionRe = (tables = false) => new RegExp(tables ? MENTION_ALL_SOURCE : MENTION_FIG_SOURCE, 'gi');
+
+export const RANGE_MAX = 8;
+
+/* pdf.js builds its text layer with disableNormalization:true, so ligatures ("fi") and math
+   minuses stand in the DOM as single characters. Match on a normalized copy and map offsets back
+   to the raw DOM text so Range coordinates stay exact. */
+const LIGATURES = {
+  '\uFB00': 'ff', '\uFB01': 'fi', '\uFB02': 'fl', '\uFB03': 'ffi', '\uFB04': 'ffl',
+  '\uFB05': 'st', '\uFB06': 'st', '\u0132': 'IJ', '\u0133': 'ij', '\u0152': 'OE', '\u0153': 'oe'
+};
+const ODD_DASH = /[\u2010\u2011\u2012\u2212\u2043\uFE58\uFE63\uFF0D]/;
+const ODD_SPACE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
+
+export function normalizeRun(raw) {
+  const source = String(raw == null ? '' : raw);
+  let text = '';
+  const map = [];
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const sub = LIGATURES[ch] !== undefined ? LIGATURES[ch] : ODD_DASH.test(ch) ? '-' : ODD_SPACE.test(ch) ? ' ' : ch;
+    for (let k = 0; k < sub.length; k++) { text += sub[k]; map.push(i); }
+  }
+  map.push(source.length);
+  return {text, map};
+}
+
+export function rawOffset(map, at) {
+  if (!Array.isArray(map) || !map.length) return at;
+  const n = map[Math.max(0, Math.min(map.length - 1, at))];
+  return Number.isFinite(n) ? n : at;
+}
+
+function classifyMention(raw) {
+  const s = String(raw || '');
+  const isTable = new RegExp(`\\btables?\\b|${KO_TBL}`, 'i').test(s);
+  if (isTable) {
+    if (/extended\s+data/i.test(s)) return {kind: 'table', group: 'table', supp: false, extended: true};
+    if (/supp(?:l\.?|lement(?:ary|al))?|\bS\d/i.test(s)) return {kind: 'table', group: 'table', supp: true, extended: false};
+    return {kind: 'table', group: 'table', supp: false, extended: false};
+  }
+  if (/extended\s+data/i.test(s)) return {kind: 'figure', group: 'extended', supp: false, extended: true};
+  if (/supp(?:l\.?|lement(?:ary|al))?|\bS\d/i.test(s)) return {kind: 'figure', group: 'supp', supp: true, extended: false};
+  return {kind: 'figure', group: 'main', supp: false, extended: false};
+}
+
+function parseRunNumbers(run, {prefixS = false} = {}) {
+  const out = [];
+  const codes = [];
+  const seen = new Set();
+  const add = (n, s) => {
+    const code = (s ? 'S' : '') + String(n);
+    if (n >= 1 && n <= 999 && !seen.has(code)) {
+      seen.add(code);
+      out.push(n);
+      codes.push(code);
+    }
+  };
+  const parts = [...String(run || '').matchAll(/(S)?(\d{1,3})(?:[a-z](?:\s*[-\u2013\u2014]\s*[a-z])?)?\s*([-\u2013\u2014,]|and|&|~)?/gi)];
+  for (let i = 0; i < parts.length; i++) {
+    const s = !!(parts[i][1] || prefixS);
+    const n = Number(parts[i][2]);
+    add(n, s);
+    const joiner = (parts[i][3] || '').trim();
+    const next = parts[i + 1] && Number(parts[i + 1][2]);
+    const nextS = !!(parts[i + 1] && (parts[i + 1][1] || prefixS));
+    if (/^[-\u2013\u2014~]$/.test(joiner) && s === nextS && next > n && next - n <= RANGE_MAX) {
+      for (let k = n + 1; k < next; k++) add(k, s);
+    }
+  }
+  return {numbers: out, codes};
+}
+
+export function mentionSpans(text, {tables = false} = {}) {
+  const out = [];
+  const source = String(text || '');
+  const re = mentionRe(tables);
+  for (let m = re.exec(source); m; m = re.exec(source)) {
+    const info = classifyMention(m[0]);
+    const parsed = parseRunNumbers(m[1], {prefixS: info.supp && /^S?\d/i.test(m[1]) && /\bS\d/i.test(m[0])});
+    if (!parsed.numbers.length) continue;
+    out.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      text: m[0],
+      numbers: parsed.numbers,
+      codes: parsed.codes,
+      kind: info.kind,
+      group: info.group
+    });
+  }
+  return out;
+}
+
+function classifyCaption(label, kindHint) {
+  const raw = String(label || '').trim();
+  const isTable = /^table$/i.test(String(kindHint || '')) || /\btable\b/i.test(raw);
+  const found = /(S)?(\d{1,3})/i.exec(raw);
+  const hasS = !!(found && found[1]);
+  const number = found ? Number(found[2]) : 0;
+  if (isTable) {
+    const isExt = /extended\s+data/i.test(raw);
+    const isSupp = hasS || /supp(?:l\.?|lement(?:ary|al))?/i.test(raw);
+    const code = number > 0 ? ((hasS || isSupp) ? 'S' + number : String(number)) : '';
+    const norm = raw || (number ? `${isExt ? 'Extended Data ' : isSupp ? 'Supplementary ' : ''}Table ${code}` : 'Table');
+    return {
+      kind: 'table', group: 'table', label: norm, number, code,
+      id: `table:${isExt ? 'ext:' : isSupp ? 'supp:' : ''}${code || norm.toLowerCase()}`
+    };
+  }
+  const isExt = /extended\s+data/i.test(raw);
+  const isSupp = !isExt && (hasS || /supp(?:l\.?|lement(?:ary|al))?/i.test(raw));
+  const group = isExt ? 'extended' : isSupp ? 'supp' : 'main';
+  const code = number > 0 ? ((hasS && isSupp) ? 'S' + number : String(number)) : '';
+  const norm = raw || (number ? `Figure ${number}` : 'Figure');
+  return {
+    kind: 'figure', group, label: norm, number, code,
+    id: `${group}:${code || norm.toLowerCase()}`
+  };
+}
+
+const CAPTION_HEAD_RE = /^\s*(?:\d{1,5}\s+)?((?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:fig(?:ure)?|table)\.?\s*(?:S?\d{1,3}))\s*([|.:–—])(?:\s+(.*)|$)/i;
+
+export function parseCaptionText(text, page) {
+  const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+  const m = CAPTION_HEAD_RE.exec(cleaned);
+  if (!m) return null;
+  const label = m[1].replace(/\s+/g, ' ').replace(/\.$/, '').trim();
+  const sep = m[2];
+  const rest = String(m[3] || '').trim();
+  if (sep === '.' && rest && !/^(?:[A-Z(]|\d|[a-z]{1,4}[A-Z])/.test(rest)) return null;
+  if (sep === '.' && /^(?:shows?|showed|illustrates?|depicts?|presents?|compares?|indicates?|demonstrates?|reveals?)\b/i.test(rest)) return null;
+  const full = `${label} ${sep}${rest ? ' ' + rest : ''}`.replace(/\s+/g, ' ').trim();
+  const info = classifyCaption(label, /\btable\b/i.test(label) ? 'table' : 'figure');
+  return {...info, page, text: full};
+}
+
+export function matchMention(items, hit) {
+  const list = items || [];
+  if (!list.length || !hit || !Array.isArray(hit.numbers) || !hit.numbers.length) return null;
+  const targetKind = hit.kind || 'figure';
+  const targetGroup = hit.group || (targetKind === 'table' ? 'table' : 'main');
+  for (let i = 0; i < hit.numbers.length; i++) {
+    const num = hit.numbers[i];
+    const code = hit.codes && hit.codes[i];
+    const exact = list.find(f => f.kind === targetKind && f.group === targetGroup && f.number === num
+      && (!code || !f.code || f.code === code || String(f.number) === String(num)));
+    if (exact) return exact;
+  }
+  if (targetGroup === 'main' || targetGroup === 'table') {
+    for (const num of hit.numbers) {
+      const same = list.find(f => f.kind === targetKind && f.number === num);
+      if (same) return same;
+    }
+  }
+  return null;
+}
+
+export function stepTo(items, held, delta) {
+  const list = items || [];
+  if (!list.length) return null;
+  const at = held ? list.findIndex(f => (f.id && held.id ? f.id === held.id : f.label === held.label && f.page === held.page)) : -1;
+  const next = at < 0 ? (delta > 0 ? 0 : list.length - 1) : at + (delta > 0 ? 1 : -1);
+  return list[Math.min(list.length - 1, Math.max(0, next))] || null;
+}
+
+/* ---- References & Inline Citations ---------------------------------------------------------- */
+const normAuthor = s => String(s || '')
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase().replace(/[^a-z\u00c0-\u024f\uac00-\ud7a3'-]/g, '').trim();
+
+const DOI_RE = /\b(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)\b/;
+const CITE_RANGE_MAX = 20;
+
+export function expandNumericList(run, maxNum = 999) {
+  const out = [];
+  const seen = new Set();
+  const add = n => { if (n >= 1 && n <= maxNum && !seen.has(n)) { seen.add(n); out.push(n); } };
+  const s = String(run || '').trim();
+  if (!/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(s)) return out;
+  for (const part of s.split(/\s*,\s*/)) {
+    const range = /^(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})$/.exec(part);
+    if (range) {
+      const a = Number(range[1]), b = Number(range[2]);
+      if (a >= 1 && b >= a && b - a <= CITE_RANGE_MAX && b <= maxNum) {
+        for (let k = a; k <= b; k++) add(k);
+      } else { add(a); add(b); }
+    } else if (/^\d{1,3}$/.test(part)) {
+      add(Number(part));
+    }
+  }
+  return out;
+}
+
+const BAD_SUP_PREV = /(?:(?:\u00d7|\*|x|×)\s*10|\b10|\b(?:cm|mm|nm|\u00b5m|\u03bcm|km|m|ml|mL|\u00b5l|\u03bcl|L|mg|\u00b5g|\u03bcg|ng|kg|g|mol|mM|\u00b5M|\u03bcM|nM|M|bp|kb|Mb|nt|aa|kDa|Da|Hz|kHz|MHz|s|ms|min|hr|h|d|K|V|mV|W|Pa|bar|Gy|Sv|R|r|\u03c7|chi|p|F|t|n|N|e)|[+\-\u2212=^<>~\/]|\b(?:Mg|Ca|Zn|Fe|Mn|Cu|Ni|Co|Na|K|Cl|H|OH|SO|PO|NH))\s*$/i;
+const BAD_SUP_NEXT = /^[+\-\u2212\u00b0%]/;
+
+export function isSafeSupContext(rawText, prevText, maxRefNum, nextText = '') {
+  const s = String(rawText || '').trim();
+  if (!s || !(maxRefNum > 0)) return false;
+  if (!/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(s)) return false;
+  const prev = String(prevText || '').trimEnd();
+  if (!prev) return false;
+  if (!/[A-Za-z\u00C0-\u024F\uAC00-\uD7A3.,;:!?)\]\u201D\u2019"']$/.test(prev)) return false;
+  if (BAD_SUP_PREV.test(prev)) return false;
+  if (BAD_SUP_NEXT.test(String(nextText || '').trimStart())) return false;
+  return expandNumericList(s, maxRefNum).length > 0;
+}
+
+export function parseReferenceEntry(rawText, page, fallbackIdx) {
+  let text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length < 8) return null;
+  text = text.replace(/^\d{3,5}\s+(?=\d{1,3}\.\s+[A-Z])/, '');
+  let num = 0;
+  let body = text;
+  const numMatch = /^\s*(?:\[(\d{1,3})\]|(\d{1,3})[.)])\s+([\s\S]+)$/.exec(text);
+  if (numMatch) {
+    num = Number(numMatch[1] || numMatch[2]);
+    body = numMatch[3].trim();
+  }
+  const yearMatch = /\(((?:19|20)\d{2}[a-z]?)\)|\b((?:19|20)\d{2}[a-z]?)\b/.exec(body);
+  const year = yearMatch ? (yearMatch[1] || yearMatch[2]) : '';
+  const yearNum = year ? year.slice(0, 4) : '';
+  const authMatch = /^((?:(?:de|van|von|der|den|da|di|du|la|le|del|dos|van\s+der)\s+)*[A-Z\u00C0-\u024F][\w'\u2019-]{1,30})(?:\s*,|\s+[A-Z]{1,3}\b|\s+et\s+al)/i.exec(body);
+  const firstAuthor = authMatch ? authMatch[1].trim() : '';
+  const firstAuthorNorm = normAuthor(firstAuthor);
+  const doiMatch = DOI_RE.exec(body);
+  const doi = doiMatch ? doiMatch[1].replace(/[.,;)]+$/, '') : '';
+  const shortLabel = num > 0
+    ? `[${num}] ${firstAuthor ? firstAuthor + (year ? ' (' + year + ')' : '') : body.slice(0, 40)}`
+    : `${firstAuthor || body.slice(0, 28)}${year ? ' (' + year + ')' : ''}`;
+  return {
+    id: num > 0 ? `ref:${num}` : `ref:i${fallbackIdx}`,
+    num, label: shortLabel, text: body, raw: text,
+    firstAuthor, firstAuthorNorm, year, yearNum, doi, page,
+    citedPages: [], citeCount: 0
+  };
+}
+
+function matchAuthorYear(authorRaw, yearRaw, refs) {
+  const target = normAuthor(authorRaw);
+  const year = String(yearRaw || '').trim();
+  const y4 = year.slice(0, 4);
+  if (!target || !y4) return null;
+  let hit = refs.find(r => r.firstAuthorNorm === target && (r.year === year || r.yearNum === y4));
+  if (hit) return hit;
+  hit = refs.find(r => (r.year === year || r.yearNum === y4) && normAuthor(r.text.slice(0, 48)).includes(target));
+  return hit || null;
+}
+
+export function citationSpans(text, refs) {
+  const out = [];
+  const list = Array.isArray(refs) ? refs : [];
+  if (!list.length) return out;
+  const source = String(text || '');
+  if (!source) return out;
+
+  const byNum = new Map();
+  let maxNum = 0;
+  for (const r of list) {
+    if (r && r.num > 0) {
+      byNum.set(r.num, r);
+      if (r.num > maxNum) maxNum = r.num;
+    }
+  }
+
+  if (maxNum > 0) {
+    const br = /\[\s*(\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*)\s*\]/g;
+    let m;
+    while ((m = br.exec(source))) {
+      if (/\b(?:fig|figs|figure|table|tables|eq|equation|step|lane|panel|section|box|no)\.?\s*$/i.test(source.slice(Math.max(0, m.index - 16), m.index))) continue;
+      const nums = expandNumericList(m[1], maxNum).filter(n => byNum.has(n));
+      if (!nums.length) continue;
+      out.push({
+        start: m.index, end: m.index + m[0].length, text: m[0],
+        kind: 'bracket', nums, refIds: nums.map(n => byNum.get(n).id)
+      });
+    }
+  }
+
+  const namePart = "(?:(?:de|van|von|der|den|da|di|du|la|le|del)\\s+)*[A-Z\u00C0-\u024F][A-Za-z\u00C0-\u024F'\u2019-]{1,28}";
+  const entryPart = `(${namePart})(?:\\s+(?:et\\s+al\\.?|(?:and|&)\\s+${namePart}))?,?\\s+((?:19|20)\\d{2}[a-z]?(?:\\s*,\\s*(?:19|20)\\d{2}[a-z]?)*)`;
+  const parenRe = new RegExp(`\\((?:(?:see(?:\\s+also)?|e\\.g\\.?,?|cf\\.|reviewed\\s+in)\\s+)?(?:${entryPart})(?:\\s*;\\s*(?:(?:see(?:\\s+also)?|e\\.g\\.?,?|cf\\.)\\s+)?${entryPart})*\\)`, 'g');
+  const itemRe = new RegExp(entryPart, 'g');
+  let pm;
+  while ((pm = parenRe.exec(source))) {
+    const inner = pm[0].slice(1, -1);
+    const matchedIds = [];
+    const seen = new Set();
+    itemRe.lastIndex = 0;
+    let im;
+    while ((im = itemRe.exec(inner))) {
+      const surname = im[1];
+      const years = im[2].split(/\s*,\s*/);
+      for (const y of years) {
+        const hit = matchAuthorYear(surname, y, list);
+        if (hit && !seen.has(hit.id)) { seen.add(hit.id); matchedIds.push(hit.id); }
+      }
+    }
+    if (!matchedIds.length) continue;
+    out.push({
+      start: pm.index, end: pm.index + pm[0].length, text: pm[0],
+      kind: 'author-year',
+      nums: matchedIds.map(id => (list.find(r => r.id === id) || {}).num || 0).filter(Boolean),
+      refIds: matchedIds
+    });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
+/* ---- Whole-paper guide extraction from PDF page texts + optional readable() structure ------- */
+const REF_HEAD_RE = /^\s*(?:\d{1,5}\s+)?(?:\d+\.?\s*)?(references?|bibliography|literature cited|works cited)\s*:?\s*$/i;
+const BACK_STOP_RE = /^\s*(?:\d{1,5}\s+)?(?:\d+\.?\s*)?(methods?|materials and methods|extended data|supplementary (?:information|figures?|tables?|material)|figure legends?|figures?|tables?|acknowledg?ements?|author contributions?)\s*:?\s*$/i;
+const SECTION_HEAD_RE = /^\s*(?:\d{1,5}\s+)?(?:(?:\d+(?:\.\d+){0,2}|[IVX]+)[.)]?\s+)?(abstract|introduction|background|results?(?:\s+and\s+discussion)?|discussion|conclusions?|methods?|materials\s+and\s+methods|experimental(?:\s+procedures)?|references?|bibliography|acknowledg?ements?|extended\s+data|supplementary\s+(?:information|material))\s*:?\s*$/i;
+
+function extractRefsFromPages(pages) {
+  const entries = [];
+  let inRefs = false;
+  let current = null;
+  const flush = () => {
+    if (current && current.text.length >= 16) entries.push(current);
+    current = null;
+  };
+  for (const {page, text} of pages) {
+    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    for (const rawLine of lines) {
+      // Strip bioRxiv left-margin line numbers (e.g. "1053 References" or "1054 1. Tesson...")
+      const line = rawLine.replace(/^\d{3,5}\s+(?=(?:[A-Z]|\d{1,3}[.)]\s|\[\d{1,3}\]))/, '');
+      if (REF_HEAD_RE.test(line)) { flush(); inRefs = true; continue; }
+      if (!inRefs) continue;
+      if (BACK_STOP_RE.test(line)) { flush(); inRefs = false; continue; }
+      if (/^\s*(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?|table)\s*\.?\s*S?\d+\s*[|.:–—]/i.test(line)) {
+        flush(); inRefs = false; continue;
+      }
+      // Numbered reference start: "1. Tesson..." or "[1] Tesson..."
+      if (/^(?:\[\d{1,3}\]|\d{1,3}[.)])\s+[A-Z\u00C0-\u024F]/.test(line)) {
+        flush();
+        current = {page, text: line};
+        continue;
+      }
+      // Author-year unnumbered reference start: "Tesson, F. et al. ... (2022)"
+      if (!current && /^[A-Z\u00C0-\u024F][\w'\u2019-]{1,24},\s+[A-Z]/.test(line)) {
+        current = {page, text: line};
+        continue;
+      }
+      if (current) {
+        if (/^[A-Z\u00C0-\u024F][\w'\u2019-]{1,24},\s+[A-Z](?:\.|\s)/.test(line) && !/^(?:\[\d|\d+[.)])/.test(current.text) && /(?:19|20)\d{2}/.test(current.text)) {
+          flush();
+          current = {page, text: line};
+        } else {
+          current.text += ' ' + line;
+        }
+      }
+    }
+  }
+  flush();
+  return entries;
+}
+
+export function extractPaperGuide(pageTexts, {readablePaper = null, bookmarks = null} = {}) {
+  const pages = [...(pageTexts instanceof Map
+    ? pageTexts.entries()
+    : Array.isArray(pageTexts)
+      ? pageTexts.map((t, i) => [i + 1, t])
+      : Object.entries(pageTexts || {}).map(([k, v]) => [Number(k), v]))]
+    .filter(([p, txt]) => Number.isFinite(p) && p >= 1 && txt != null)
+    .map(([page, text]) => ({page, text: normalizeRun(text).text}))
+    .sort((a, b) => a.page - b.page);
+
+  /* 1. References */
+  const rawRefs = [];
+  if (readablePaper && Array.isArray(readablePaper.references) && readablePaper.references.length) {
+    for (const r of readablePaper.references) {
+      if (r && r.text && Number(r.page) >= 1) rawRefs.push({page: Number(r.page), text: r.text});
+    }
+  }
+  if (!rawRefs.length) rawRefs.push(...extractRefsFromPages(pages));
+
+  const references = [];
+  const seenRefNums = new Set();
+  for (let i = 0; i < rawRefs.length; i++) {
+    const parsed = parseReferenceEntry(rawRefs[i].text, rawRefs[i].page, i + 1);
+    if (!parsed) continue;
+    if (parsed.num > 0) {
+      if (seenRefNums.has(parsed.num)) continue;
+      seenRefNums.add(parsed.num);
+    }
+    references.push(parsed);
+  }
+  const refPages = new Set(references.map(r => r.page).filter(p => p >= 1));
+  const lastRef = refPages.size ? Math.max(...refPages) : 0;
+
+  /* 2. Figures & Tables */
+  const byId = new Map();
+  const usedPages = new Set();
+  const addItem = item => {
+    if (!item || !Number.isFinite(item.page) || item.page < 1) return;
+    if (byId.has(item.id)) {
+      const cur = byId.get(item.id);
+      if ((item.text || '').length > (cur.text || '').length + 20) cur.text = item.text;
+      return;
+    }
+    byId.set(item.id, {...item, mentionPages: []});
+    usedPages.add(item.page);
+    if (item.captionPage) usedPages.add(item.captionPage);
+  };
+
+  if (readablePaper && Array.isArray(readablePaper.captions)) {
+    for (const c of readablePaper.captions) {
+      if (!c || !c.text) continue;
+      const parsed = parseCaptionText(c.text, Number(c.page) || 1);
+      if (parsed) addItem(parsed);
+    }
+  }
+
+  // Last body page: last page before references, or last page with substantial prose outside refPages
+  const firstRefPage = refPages.size ? Math.min(...refPages) : 0;
+  const lastBody = firstRefPage > 1 ? firstRefPage - 1 : Math.max(0, Math.floor(pages.length * 0.65));
+
+  const capRe = /(?:^|\s)(?:\d{1,5}\s+)?((?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:figure|fig\.|table)\s*(?:S?\d{1,3}))\s*([|.:–—])\s+([^]{12,700}?)(?=\s+(?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:figure|fig\.|table)\s*(?:S?\d{1,3})\s*[|.:–—]|$)/gi;
+  for (const {page, text} of pages) {
+    if (refPages.has(page)) continue;
+    const blocks = text.split(/\n\s*\n/).map(b => b.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const pageHits = [];
+    for (const cleaned of blocks) {
+      capRe.lastIndex = 0;
+      let m;
+      while ((m = capRe.exec(cleaned))) {
+        const candidate = parseCaptionText(`${m[1]} ${m[2]} ${m[3]}`, page);
+        if (!candidate) continue;
+        pageHits.push(candidate);
+      }
+    }
+    const flatPage = text.replace(/\s+/g, ' ').trim();
+    for (const candidate of pageHits) {
+      let targetPage = page;
+      if (pageHits.length === 1) {
+        const idx = flatPage.toLowerCase().indexOf(candidate.label.toLowerCase());
+        const beforeHeader = (idx >= 0 ? flatPage.slice(0, idx) : '').replace(/\b\d{1,5}\b/g, '').trim();
+        if (page - 1 > Math.max(lastBody, lastRef) && !usedPages.has(page - 1) && beforeHeader.length < 280) {
+          targetPage = page - 1;
+        }
+      }
+      candidate.page = targetPage;
+      candidate.captionPage = page;
+      addItem(candidate);
+    }
+  }
+
+  const groupOrder = {main: 0, extended: 1, supp: 2, table: 3};
+  const figures = [...byId.values()].sort((a, b) =>
+    (a.page - b.page) || ((groupOrder[a.group] ?? 9) - (groupOrder[b.group] ?? 9)) || (a.number - b.number)
+  );
+
+  /* 3. Cross-link mentionPages for figures & citeCount/citedPages for references */
+  const byRefNum = new Map(references.filter(r => r.num > 0).map(r => [r.num, r]));
+  const byRefId = new Map(references.map(r => [r.id, r]));
+  const maxRefNum = references.reduce((m, r) => Math.max(m, r.num || 0), 0);
+
+  for (const {page, text} of pages) {
+    if (refPages.has(page)) continue;
+    for (const hit of mentionSpans(text, {tables: true})) {
+      const matched = matchMention(figures, hit);
+      if (matched && page !== matched.page && page !== matched.captionPage && !matched.mentionPages.includes(page)) {
+        matched.mentionPages.push(page);
+      }
+    }
+    if (references.length) {
+      for (const hit of citationSpans(text, references)) {
+        for (const id of hit.refIds) {
+          const r = byRefId.get(id);
+          if (!r) continue;
+          r.citeCount++;
+          if (!r.citedPages.includes(page)) r.citedPages.push(page);
+        }
+      }
+      if (maxRefNum > 0) {
+        const glued = /([A-Za-z)\u201D\u2019])(\d{1,3}(?:[,\u2013\u2014-]\d{1,3})*)(?=[.,;:!?)]*(?:\s|$))/g;
+        let gm;
+        while ((gm = glued.exec(text))) {
+          const prev = text.slice(Math.max(0, gm.index - 18), gm.index + 1);
+          if (!isSafeSupContext(gm[2], prev, maxRefNum)) continue;
+          const wordBefore = /([A-Za-z]+)$/.exec(prev);
+          if (wordBefore && wordBefore[1].length <= 4 && /^\d+$/.test(gm[2])) continue;
+          for (const n of expandNumericList(gm[2], maxRefNum)) {
+            const r = byRefNum.get(n);
+            if (!r) continue;
+            r.citeCount++;
+            if (!r.citedPages.includes(page)) r.citedPages.push(page);
+          }
+        }
+      }
+    }
+  }
+  for (const f of figures) f.mentionPages.sort((a, b) => a - b);
+  for (const r of references) r.citedPages.sort((a, b) => a - b);
+
+  /* 4. Outline (PDF bookmarks > readable() sections > scanned headings) */
+  const outline = [];
+  const seenHeadings = new Set();
+  const pushOutline = (heading, page, level = 1) => {
+    const cleanHead = String(heading || '').replace(/\s+/g, ' ').trim();
+    if (!cleanHead || !Number.isFinite(page) || page < 1) return;
+    const key = `${cleanHead.toLowerCase()}@${page}`;
+    if (seenHeadings.has(key)) return;
+    seenHeadings.add(key);
+    outline.push({id: `sec:${outline.length}`, heading: cleanHead, level: Math.max(1, Math.min(3, level)), page});
+  };
+  if (Array.isArray(bookmarks) && bookmarks.length) {
+    for (const b of bookmarks) pushOutline(b.heading || b.title, Number(b.page), Number(b.level) || 1);
+  }
+  if (!outline.length && readablePaper && Array.isArray(readablePaper.sections)) {
+    for (const s of readablePaper.sections) {
+      if (s && s.heading) pushOutline(s.heading, Number(s.page) || 1, 1);
+    }
+  }
+  if (!outline.length) {
+    for (const {page, text} of pages) {
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim().replace(/^\d{3,5}\s+(?=[A-Z])/, '');
+        if (line.length >= 4 && line.length <= 72 && SECTION_HEAD_RE.test(line)) {
+          pushOutline(line.replace(/:$/, ''), page, 1);
+        }
+      }
+    }
+  }
+  if (references.length && !outline.some(o => /^references?$|^bibliography$/i.test(o.heading))) {
+    pushOutline('References', references[0].page, 1);
+  }
+
+  const numberedFigs = figures.filter(f => f.page > 0);
+  const atEnd = numberedFigs.length >= 2 && lastBody > 0
+    && numberedFigs.filter(f => f.page >= lastBody).length >= Math.ceil(numberedFigs.length * 0.8);
+
+  return {figures, references, outline, refPages, atEnd};
+}
+
+/* ---- Column-aware PDF text ordering (single & 2-column scientific PDFs) --------------------- */
+function medianOf(nums, fallback = 0) {
+  if (!nums.length) return fallback;
+  const sorted = [...nums].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function percentileOf(nums, p, fallback = 0) {
+  if (!nums.length) return fallback;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)));
+  return sorted[idx];
+}
+
+function dropMarginLineNumbers(items, pageWidth) {
+  const checkEdge = pred => {
+    const cands = items
+      .filter(it => pred(it) && it.w < 36 && /^\d{1,5}$/.test(it.str.trim()))
+      .sort((a, b) => b.y - a.y);
+    if (cands.length < 5) return null;
+    let inc = 0;
+    for (let i = 1; i < cands.length; i++) {
+      const prev = Number(cands[i - 1].str.trim());
+      const cur = Number(cands[i].str.trim());
+      if (cur > prev && cur - prev <= 6) inc++;
+    }
+    return inc >= Math.ceil((cands.length - 1) * 0.75) ? new Set(cands) : null;
+  };
+  const leftDrop = checkEdge(it => it.x < pageWidth * 0.12);
+  const rightDrop = checkEdge(it => it.x > pageWidth * 0.88);
+  if (!leftDrop && !rightDrop) return items;
+  return items.filter(it => !(leftDrop && leftDrop.has(it)) && !(rightDrop && rightDrop.has(it)));
+}
+
+function assembleLineItems(lineItems) {
+  const ordered = [...lineItems].sort((a, b) => a.x - b.x);
+  let text = '';
+  let prev = null;
+  for (const cur of ordered) {
+    const s = cur.str;
+    if (!s) continue;
+    if (!text) {
+      text = s;
+    } else if (cur.sup || /\s$/.test(text) || /^\s/.test(s) || /^[.,;:!?)\]\u201D\u2019]/.test(s)) {
+      text += s;
+    } else {
+      const gap = cur.x - (prev.x + prev.w);
+      text += (gap > Math.max(1.2, prev.h * 0.14) ? ' ' : '') + s;
+    }
+    prev = cur;
+  }
+  const cleanText = text.replace(/\s+/g, ' ').trim();
+  const left = ordered[0].x;
+  const right = ordered.reduce((m, it) => Math.max(m, it.x + it.w), left);
+  const y = medianOf(ordered.map(it => it.y), ordered[0].y);
+  const h = medianOf(ordered.filter(it => !it.sup).map(it => it.h), ordered[0].h);
+  return {text: cleanText, items: ordered, left, right, y, h};
+}
+
+function clusterVisualLines(rawItems, medianH) {
+  const yTol = Math.max(3, medianH * 0.42);
+  const sorted = [...rawItems].sort((a, b) => (b.y - a.y) || (a.x - b.x));
+  const groups = [];
+  for (const item of sorted) {
+    let target = null;
+    for (let i = groups.length - 1; i >= Math.max(0, groups.length - 4); i--) {
+      if (Math.abs(item.y - groups[i].y) <= yTol) { target = groups[i]; break; }
+    }
+    if (target) {
+      target.items.push(item);
+    } else {
+      groups.push({y: item.y, items: [item]});
+    }
+  }
+  const lines = groups.map(g => assembleLineItems(g.items)).filter(l => l.text);
+  // Re-attach isolated superscript numeric citation spans sitting just above a body line
+  const merged = [];
+  const consumed = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (consumed.has(i)) continue;
+    const line = lines[i];
+    if (/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(line.text) && line.h < medianH * 0.88 && i + 1 < lines.length) {
+      const below = lines[i + 1];
+      const dy = line.y - below.y;
+      if (dy > 0 && dy <= medianH * 0.82 && line.left >= below.left - 12 && line.left <= below.right + 24) {
+        const supItems = line.items.map(it => ({...it, sup: true}));
+        lines[i + 1] = assembleLineItems([...below.items, ...supItems]);
+        consumed.add(i);
+        continue;
+      }
+    }
+    merged.push(line);
+  }
+  return merged;
+}
+
+function formatColumnLines(lines, medianH) {
+  if (!lines.length) return [];
+  const ordered = [...lines].sort((a, b) => b.y - a.y);
+  const steps = [];
+  for (let i = 1; i < ordered.length; i++) {
+    const dy = ordered[i - 1].y - ordered[i].y;
+    if (dy > medianH * 0.5 && dy < medianH * 3.2) steps.push(dy);
+  }
+  const medianStep = medianOf(steps, medianH * 1.25);
+  const colLeft = percentileOf(ordered.map(l => l.left), 0.2, ordered[0].left);
+  const colRight = percentileOf(ordered.map(l => l.right), 0.85, ordered[0].right);
+  const colWidth = Math.max(60, colRight - colLeft);
+
+  const out = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const line = ordered[i];
+    if (i > 0) {
+      const prev = ordered[i - 1];
+      const dy = prev.y - line.y;
+      const bigGap = dy > medianStep * 1.36;
+      const prevEnded = /[.!?。？！:"\u201D\u2019)\]]$/.test(prev.text);
+      const indented = (line.left - colLeft) > Math.max(8, medianH * 0.85)
+        && (prevEnded || prev.right < colRight - Math.max(18, colWidth * 0.08));
+      const shortBreak = prev.right < colRight - Math.max(36, colWidth * 0.16)
+        && prevEnded && /^[A-Z0-9\u00C0-\u024F\uAC00-\uD7A3]/.test(line.text);
+      const sizeShift = line.h > medianH * 1.16 || prev.h > medianH * 1.16;
+      if (bigGap || indented || shortBreak || sizeShift) out.push('');
+    }
+    out.push(line.text);
+  }
+  return out;
+}
+
+export function orderPageItems(rawItems, pageWidth = 612) {
+  const list = Array.isArray(rawItems) ? rawItems : [];
+  if (!list.length) return '';
+  const width = Number(pageWidth) > 100 ? Number(pageWidth) : 612;
+
+  const positioned = [];
+  let hasCoords = false;
+  for (const item of list) {
+    const str = String(item && item.str || '');
+    if (!str.trim()) continue;
+    if (item && Array.isArray(item.transform) && item.transform.length >= 6) {
+      hasCoords = true;
+      const x = Number(item.transform[4]) || 0;
+      const y = Number(item.transform[5]) || 0;
+      const h = Math.max(4, Math.abs(Number(item.height) || Number(item.transform[3]) || Number(item.transform[0]) || 10));
+      const w = Math.max(0, Number(item.width) || (str.length * h * 0.48));
+      positioned.push({str, x, y, w, h, sup: false});
+    }
+  }
+
+  // Fallback for minimal/synthetic items without PDF coordinates
+  if (!hasCoords) {
+    const lines = [];
+    let cur = '';
+    for (const item of list) {
+      const str = String(item && item.str || '');
+      cur += (cur && str && !/\s$/.test(cur) && !/^\s/.test(str) ? ' ' : '') + str;
+      if (item && item.hasEOL) {
+        if (cur.trim()) lines.push(cur.trim());
+        cur = '';
+      }
+    }
+    if (cur.trim()) lines.push(cur.trim());
+    return lines.join('\n');
+  }
+
+  const cleaned = dropMarginLineNumbers(positioned, width);
+  if (!cleaned.length) return '';
+  const medianH = medianOf(cleaned.map(it => it.h), 10);
+  const visualLines = clusterVisualLines(cleaned, medianH);
+  if (!visualLines.length) return '';
+
+  // Detect 2-column layout via center gutter gaps or vertically overlapping left/right columns
+  const mid = width * 0.5;
+  const minGap = Math.max(10, width * 0.018);
+  const gutterMids = [];
+  let leftOnly = 0, rightOnly = 0, crossing = 0;
+  let leftMinY = Infinity, leftMaxY = -Infinity, rightMinY = Infinity, rightMaxY = -Infinity;
+
+  for (const line of visualLines) {
+    const items = line.items;
+    let foundGutter = false;
+    for (let i = 1; i < items.length; i++) {
+      const aEnd = items[i - 1].x + items[i - 1].w;
+      const bStart = items[i].x;
+      const gap = bStart - aEnd;
+      // A column gutter straddles the center band (including short left headings opposite a full right column!)
+      if (gap >= minGap && aEnd <= width * 0.56 && bStart >= width * 0.44) {
+        const clampedCenter = Math.max(width * 0.42, Math.min(width * 0.58, (aEnd + bStart) / 2));
+        gutterMids.push(clampedCenter);
+        foundGutter = true;
+        break;
+      }
+    }
+    if (!foundGutter) {
+      if (line.right <= width * 0.54) {
+        leftOnly++;
+        leftMinY = Math.min(leftMinY, line.y);
+        leftMaxY = Math.max(leftMaxY, line.y);
+      } else if (line.left >= width * 0.46) {
+        rightOnly++;
+        rightMinY = Math.min(rightMinY, line.y);
+        rightMaxY = Math.max(rightMaxY, line.y);
+      } else {
+        crossing++;
+      }
+    }
+  }
+
+  const totalSpanY = Math.max(1, Math.max(leftMaxY, rightMaxY) - Math.min(leftMinY, rightMinY));
+  const overlapY = Math.max(0, Math.min(leftMaxY, rightMaxY) - Math.max(leftMinY, rightMinY));
+  const isTwoCol = gutterMids.length >= 4
+    || (leftOnly >= 5 && rightOnly >= 5 && (crossing / visualLines.length) < 0.25 && (overlapY / totalSpanY) > 0.22);
+
+  if (!isTwoCol) return formatColumnLines(visualLines, medianH).join('\n');
+
+  const gutterX = gutterMids.length >= 4 ? medianOf(gutterMids, mid) : mid;
+  const wide = [], leftCol = [], rightCol = [];
+  for (const line of visualLines) {
+    const items = line.items;
+    let splitIdx = -1;
+    for (let i = 1; i < items.length; i++) {
+      const aEnd = items[i - 1].x + items[i - 1].w;
+      const bStart = items[i].x;
+      // Split whenever the horizontal gap straddles gutterX (handles short headings like "RESULTS" beside col 2!)
+      if ((bStart - aEnd) >= Math.max(8, width * 0.014) && aEnd <= gutterX + 10 && bStart >= gutterX - 10) {
+        splitIdx = i;
+        break;
+      }
+    }
+    if (splitIdx > 0) {
+      const l = assembleLineItems(items.slice(0, splitIdx));
+      const r = assembleLineItems(items.slice(splitIdx));
+      if (l.text) leftCol.push(l);
+      if (r.text) rightCol.push(r);
+    } else if (line.right <= gutterX + 12) {
+      leftCol.push(line);
+    } else if (line.left >= gutterX - 12) {
+      rightCol.push(line);
+    } else {
+      wide.push(line);
+    }
+  }
+
+  wide.sort((a, b) => b.y - a.y);
+  const out = [];
+  const pushBlock = lines => {
+    if (!lines.length) return;
+    if (out.length && out[out.length - 1] !== '') out.push('');
+    out.push(...lines);
+  };
+
+  // Partition into horizontal bands separated by full-width spanning lines (Title, Abstract, full-width figures)
+  const bounds = [Infinity, ...wide.map(w => w.y), -Infinity];
+  for (let b = 0; b < bounds.length - 1; b++) {
+    const topY = bounds[b];
+    const botY = bounds[b + 1];
+    const bandLeft = leftCol.filter(l => l.y < topY && l.y > botY);
+    const bandRight = rightCol.filter(l => l.y < topY && l.y > botY);
+    pushBlock(formatColumnLines(bandLeft, medianH));
+    pushBlock(formatColumnLines(bandRight, medianH));
+    if (b < wide.length) pushBlock([wide[b].text]);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/* ---- Automatic Mobile Article Builder & Inline Rich Tokenization ---------------------------- */
+const ART_FURNITURE = [
+  /^\s*\d{1,4}\s*$/,
+  /^\s*(?:page\s+)?\d{1,4}\s*(?:of|\/)\s*\d{1,4}\s*$/i,
+  /^\s*this content downloaded/i,
+  /^\s*(?:https?:\/\/|www\.|doi:)\S*\s*$/i,
+  /^\s*(?:see discussions|citations:?\s*\d+|reads\s*\d+)\s*$/i,
+  /^\s*author manuscript\b/i,
+  /^\s*\[?(?:e|pre)?print\]?\s*$/i,
+  /^\s*check for updates\s*$/i,
+  /^\s*(?:received|accepted|revised|published(?:\s+online)?|available online)\s*[:,]?\s*(?:\d|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i,
+  /^\s*keywords?\s*[:：]/i,
+  /^\s*\*?\s*(?:e-?mail|correspondence|corresponding author|lead contact)\s*[:.]/i,
+  /^\s*\d{0,2}\s*these authors (?:contributed|jointly)/i
+];
+const ART_STAMP = [
+  /downloaded\s+from/i,
+  /all rights reserved/i, /©|\(c\)\s*\d{4}|ª\s*\d{4}/,
+  /creativecommons\.org/i, /\bHHS Public Access\b/i,
+  /1234567890\(\)/,
+  /\|\s*(?:doi:|www\.|https?:\/\/)/i,
+  /\blicen[cs]e information\b/i, /\bexclusive licensee\b/i,
+  /bioRxiv preprint doi:/i, /medRxiv preprint doi:/i,
+  /not certified by peer review/i,
+  /\b(?:vol\.?\s*\d+\s*[|·, ]+\s*(?:no\.?\s*\d+|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)))/i,
+  /^\s*(?:nature(?:\s+(?:biotechnology|methods|microbiology|communications|genetics|medicine|reviews))?|science|cell|pnas|nucleic acids research|annual review of [a-z]+)\b[^.!?]{0,90}$/i,
+  /\belsevier\s+inc\b|\bspringer\s+nature\b|\bpublished by oxford university press\b/i,
+  /\b\d{1,3}\s+of\s+\d{1,3}\s*$/i
+];
+const ART_FRONT = [
+  /\b[\w.%+-]+@[\w.-]+\.[a-z]{2,}\b/i,
+  /\borcid\.org\b/i,
+  /^\s*(?:received|accepted|revised|published(?:\s+online)?|available online)\s*[:,]?\s*\d/i,
+  /^\s*(?:keywords?|key words|subject (?:areas|terms)|abbreviations)\s*[:：]/i,
+  /^\s*(?:doi|https?:\/\/doi\.org)\b/i,
+  /^\s*\d{0,2}\s*(?:department|institute|institut|laborator(?:y|ies)|school|college|faculty|division|centre|center|graduate school|university|hospital|core facilities)\b/i,
+  /^\s*\d{0,2}\s*(?:these authors|corresponding author|correspondence|present address|e-?mail)\b/i,
+  /^\s*\*?\s*correspondence\s*(?:and requests|to|:)/i,
+  /[†‡§¶]\s*,|\b(?:USA|UK|Germany|Israel|Switzerland|Scotland|Estonia|India|Japan|China|Korea|France|Netherlands|Sweden|Denmark|Canada|Australia)\s*$/
+];
+const ART_LICENCE = /\b(?:creative\s+commons|this article is licensed under|open access this article|the images or other third[- ]party material|permits use, sharing|no changes were made|copyright holder for this preprint)\b/i;
+const ART_CAPTION_RE = /^\s*(?:(?:supplementary|supplemental|extended\s+data|supporting|source\s+data)\s+)?(?:fig(?:ure)?s?|table|box|scheme|chart|plate)\s*\.?\s*(?:s\s*)?\d+[a-z]?\s*(?:[.:|)\]–—-]|$)/i;
+const ART_BACK_RE = /^\s*(?:\d+\.?\s*)?(acknowledge?ments?|author contributions?|competing interests?|conflicts? of interest|data availability|code availability|supplementary (?:information|material)|funding|ethics|reporting summary|감사의 글)\s*:?\s*$/i;
+const ART_MAJOR_HEAD = /^(?:(?:\d+(?:\.\d+){0,2}|[IVX]+)[.)]?\s+)?(abstract|summary|introduction|background|related work|results?(?:\s+and\s+discussion)?|discussion|conclusions?|limitations?|methods?|materials\s+and\s+methods|experimental(?:\s+procedures)?|star\s+methods|초록|서론|방법|결과|논의|결론)\s*[:.]?\s*$/iu;
+const ART_POST_REF_HEAD = /^(?:(?:\d+(?:\.\d+){0,2}|[IVX]+)[.)]?\s+)?(methods?|materials\s+and\s+methods|experimental(?:\s+procedures)?|star\s+methods|방법)\s*[:.]?\s*$/iu;
+
+const normEdge = line => String(line || '').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().toLowerCase();
+
+function repeatedEdgeLines(pages) {
+  if (pages.length < 2) return new Set();
+  const few = pages.length < 4;
+  const seen = new Map();
+  pages.forEach(({text}, at) => {
+    const lines = String(text || '').split('\n').map(l => l.trim()).filter(Boolean);
+    const edges = new Set([...lines.slice(0, 4), ...lines.slice(-4)]);
+    for (const line of edges) {
+      if (line.length > 160 || (line.length > 90 && /[.!?]$/.test(line))) continue;
+      const key = normEdge(line);
+      if (!key || key.length < 4 || ART_MAJOR_HEAD.test(line)) continue;
+      if (!seen.has(key)) seen.set(key, new Set());
+      seen.get(key).add(at);
+    }
+  });
+  const out = new Set();
+  for (const [key, where] of seen) {
+    if (few) { if (where.size === pages.length && key.length <= 60 && !/[.!?]$/.test(key)) out.add(key); }
+    // Share 0.28 catches alternating odd/even running headers even when cover/ref pages omit them.
+    else if (where.size >= Math.max(3, Math.ceil(pages.length * 0.28))) out.add(key);
+  }
+  return out;
+}
+
+function isAuthorBlock(line) {
+  if (/[†‡§¶]/.test(line) && /,/.test(line) && !/[.!?]\s/.test(line)) return true;
+  const names = (line.match(/\p{Lu}\p{L}{1,}\s*\d{1,2}(?:\s*,\s*\d{1,2})*/gu) || []).length;
+  const commas = (line.match(/,/g) || []).length;
+  const stops = (line.match(/[.!?]\s/g) || []).length;
+  return (names >= 3 && (commas >= 2 || /\s&\s|\band\b/.test(line)) && stops === 0)
+    || (names >= 4 && commas >= 4 && stops === 0);
+}
+
+function isGarbledText(text) {
+  const s = String(text || '').replace(/\s+/g, '');
+  if (s.length < 40) return false;
+  const weird = (s.match(/[$%^*_+={}<>~\\|`'"#@!?()[\]]/g) || []).length;
+  const letters = (s.match(/[A-Za-z\u00C0-\u024F\uAC00-\uD7A3]/g) || []).length;
+  return (weird / s.length) > 0.16 || (letters / s.length) < 0.55;
+}
+
+function looksLikeDiagramNoise(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (isGarbledText(s)) return true;
+  // Pure DNA/RNA sequence or numeric table rows without prose sentences
+  if (/^[ACGTUNacgtun\s\d'′’35-]+$/.test(s)) return true;
+  const words = s.split(/\s+/).filter(Boolean);
+  if (words.length >= 4 && !/[.!?。？！]/.test(s)) {
+    const codeLike = words.filter(w => /^[A-Z0-9][A-Za-z0-9_/-]{0,12}$/.test(w) && (/\d/.test(w) || /[A-Z]{2,}/.test(w))).length;
+    if (codeLike / words.length >= 0.65 && s.length < 180) return true;
+  }
+  return false;
+}
+
+function dehyphenateLines(lines) {
+  return lines.join('\n')
+    .replace(/(\p{Ll})-\n(\p{Ll})/gu, '$1$2')
+    .replace(/(\p{L})\n(?=\p{L})/gu, '$1 ')
+    .replace(/\n+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function isArtJunk(line, repeats) {
+  if (!line) return true;
+  if (ART_FURNITURE.some(re => re.test(line))) return true;
+  if (line.length <= 220 && ART_STAMP.some(re => re.test(line))) return true;
+  if (repeats.has(normEdge(line))) return true;
+  return false;
+}
+
+function looksLikeSubheading(line, nextBlock = '') {
+  if (!line || line.length < 12 || line.length > 92) return false;
+  if (!/^[A-Z0-9\u00C0-\u024F\uAC00-\uD7A3]/.test(line)) return false;
+  if (/[.,;!?:\-\u2013\u2014®©ª†‡§¶]$/.test(line)) return false;
+  if (/[®©ª†‡§¶]|https?:\/\/|doi\.org|et\s+al\.?/i.test(line)) return false;
+  // Reject bare trailing page numbers ("Running Title 3"), mid-line sentences, or unclosed parens
+  if (/\s+\d{1,3}$/.test(line) || /[.!?]\s+[A-Z]/.test(line)) return false;
+  if ((line.match(/\(/g) || []).length !== (line.match(/\)/g) || []).length) return false;
+  if (ART_CAPTION_RE.test(line)) return false;
+  if (ART_FRONT.some(re => re.test(line))) return false;
+  if (isAuthorBlock(line)) return false;
+  if (isGarbledText(line)) return false;
+  // A line whose next block continues in lowercase is a split paragraph, never a subheading
+  if (nextBlock && /^[a-z,;)\]]/.test(nextBlock.trim())) return false;
+  // Reject prose lines carrying inline citations, figure mentions, journal citations, or dangling prepositions
+  if (/\[\d|\((?:fig|table)\b|\b(?:vol\.?|pp\.?|19\d\d|20\d\d)\b/i.test(line) || /[a-z]\d{1,3}[,\u2013\u2014-]\d/.test(line)) return false;
+  if (/\b(?:the|a|an|of|to|in|for|with|by|from|that|which|and|or|via|as|at|on|is|are|was|were)$/i.test(line)) return false;
+  const words = line.split(/\s+/).filter(Boolean);
+  const numbered = /^\d+(?:\.\d+){1,3}\.?\s+(?:\|\s*)?[A-Za-z\uAC00-\uD7A3]/.test(line);
+  if (!numbered && (words.length < 3 || words.length > 14)) return false;
+  if (numbered && (words.length < 2 || words.length > 16)) return false;
+  // Reject DNA motifs, gene-code lists, or numeric table rows
+  if (!/[A-Za-z\uAC00-\uD7A3]{3,}/.test(line)) return false;
+  if (/^(?:[A-Za-z]\s+){2,}[A-Za-z]$/.test(line)) return false;
+  const realWords = words.filter(w => /^[A-Za-z\u00C0-\u024F\uAC00-\uD7A3][a-z\u00C0-\u024F\uAC00-\uD7A3'-]{2,}$/.test(w)).length;
+  const codeWords = words.filter(w => /^[A-Z0-9][A-Za-z0-9_/-]{1,}$/.test(w) && (/\d/.test(w) || /^[A-Z]{2,}$/.test(w))).length;
+  if (!numbered && (realWords < 2 || (codeWords / words.length) >= 0.45)) return false;
+  return true;
+}
+
+export function buildArticle(pageTexts, {
+  title = '', authors = '', venue = '', year = '', abstract = '', guide = null, readablePaper = null
+} = {}) {
+  const pages = [...(pageTexts instanceof Map
+    ? pageTexts.entries()
+    : Array.isArray(pageTexts)
+      ? pageTexts.map((t, i) => [i + 1, t])
+      : Object.entries(pageTexts || {}).map(([k, v]) => [Number(k), v]))]
+    .filter(([p, txt]) => Number.isFinite(p) && p >= 1 && txt != null)
+    .map(([page, text]) => ({page, text: normalizeRun(text).text.replace(/\r/g, '')}))
+    .sort((a, b) => a.page - b.page);
+
+  const figs = (guide && Array.isArray(guide.figures)) ? guide.figures : [];
+  const outlineByPage = new Map();
+  for (const o of ((guide && guide.outline) || [])) {
+    const key = String(o.heading || '').trim().toLowerCase();
+    if (!key) continue;
+    if (!outlineByPage.has(o.page)) outlineByPage.set(o.page, []);
+    outlineByPage.get(o.page).push({...o, key});
+  }
+  const figPages = new Set();
+  for (const f of figs) {
+    if (f.page) figPages.add(f.page);
+    if (f.captionPage) figPages.add(f.captionPage);
+  }
+  const refPages = (guide && guide.refPages instanceof Set) ? guide.refPages : new Set();
+
+  const sections = [];
+  const ensureSection = (heading, page, level = 1) => {
+    const cur = sections[sections.length - 1];
+    if (cur && !cur.blocks.length && !cur.heading && !heading) return cur;
+    const sec = {id: `art-sec-${sections.length}`, heading, level, page, blocks: []};
+    sections.push(sec);
+    return sec;
+  };
+  let curSec = ensureSection('', 1, 1);
+  let blockSeq = 0;
+
+  const repeats = repeatedEdgeLines(pages);
+  const abstractParts = [];
+  let inRefs = false, inBack = false, inAbstract = false, started = false;
+  let garbledBlocks = 0, inspectedBlocks = 0;
+  const titlePrefix = String(title || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 36);
+
+  for (const {page, text} of pages) {
+    // Pure figure/caption pages (e.g. end-of-preprint artwork pages) render inline as figure cards instead
+    const rawBlocks = text.split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
+    if (figPages.has(page) && !refPages.has(page)) {
+      const proseChars = rawBlocks
+        .filter(b => !ART_CAPTION_RE.test(b) && !/^(?:[A-Za-z0-9]\s+){1,12}[A-Za-z0-9]?$/.test(b))
+        .reduce((n, b) => n + (b.length >= 120 ? b.length : 0), 0);
+      if (proseChars < 240) continue;
+    }
+
+    for (let bi = 0; bi < rawBlocks.length; bi++) {
+      const block = rawBlocks[bi];
+      const nextBlock = rawBlocks[bi + 1] || '';
+      const rawLines = block.split('\n')
+        .map(l => l.trim().replace(/^\d{1,5}\s+(?=[A-Za-z\u00C0-\u024F\uAC00-\uD7A3([])/, ''))
+        .filter(Boolean);
+      const kept = [];
+      for (const line of rawLines) {
+        if (isArtJunk(line, repeats)) continue;
+        if (!started && (isAuthorBlock(line) || (line.length <= 360 && ART_FRONT.some(re => re.test(line))))) continue;
+        kept.push(line);
+      }
+      if (!kept.length) continue;
+
+      // Single-line section headings & transitions
+      if (kept.length === 1 && kept[0].length < 120) {
+        const head = kept[0];
+        if (REF_HEAD_RE.test(head)) { inRefs = true; inBack = false; inAbstract = false; continue; }
+        if (ART_BACK_RE.test(head)) { inBack = true; inAbstract = false; continue; }
+        if (inRefs && ART_POST_REF_HEAD.test(head)) {
+          inRefs = false; inBack = false; inAbstract = false; started = true;
+          const cleanHead = head.replace(/^(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+/, '').replace(/[:.]\s*$/, '');
+          curSec = ensureSection(cleanHead, page, 1);
+          continue;
+        }
+        if (ART_MAJOR_HEAD.test(head)) {
+          inRefs = false; inBack = false; started = true;
+          const cleanHead = head.replace(/^(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+/, '').replace(/[:.]\s*$/, '');
+          if (/^(?:abstract|summary|초록)$/i.test(cleanHead)) {
+            inAbstract = true;
+          } else {
+            inAbstract = false;
+            curSec = ensureSection(cleanHead, page, 1);
+          }
+          continue;
+        }
+        const pageOutlines = outlineByPage.get(page) || [];
+        const matchedOut = pageOutlines.find(o => o.key === head.toLowerCase().replace(/[:.]\s*$/, ''));
+        if (matchedOut && !REF_HEAD_RE.test(head) && !ART_BACK_RE.test(head)) {
+          inRefs = false; inBack = false; inAbstract = false; started = true;
+          curSec = ensureSection(matchedOut.heading, page, matchedOut.level || 1);
+          continue;
+        }
+        if (started && !inRefs && !inBack && looksLikeSubheading(head, nextBlock)) {
+          inAbstract = false;
+          curSec = ensureSection(head, page, 2);
+          continue;
+        }
+      }
+
+      if (inRefs || inBack) continue;
+
+      // Cut figure caption tail sharing a block with prose above it
+      const capCut = kept.findIndex((line, i) => i > 0 && ART_CAPTION_RE.test(line));
+      if (capCut > 0) kept.length = capCut;
+      if (!kept.length) continue;
+
+      const joined = dehyphenateLines(kept);
+      if (joined.length >= 40) {
+        inspectedBlocks++;
+        if (isGarbledText(joined)) { garbledBlocks++; continue; }
+      }
+      if (joined.length < 2 || !/[A-Za-z\u00C0-\u024F\uAC00-\uD7A3]{2,}/.test(joined)) continue;
+      if (looksLikeDiagramNoise(joined)) continue;
+      if (ART_CAPTION_RE.test(joined)) continue;
+      if (joined.length <= 1200 && ART_LICENCE.test(joined)) continue;
+      if (!started && (isAuthorBlock(joined) || (joined.length <= 720 && ART_FRONT.some(re => re.test(joined))))) continue;
+      if (page === 1 && titlePrefix.length >= 16 && joined.toLowerCase().startsWith(titlePrefix)) continue;
+
+      if (inAbstract) {
+        // End abstract automatically if we moved onto page 2 and already captured a substantial abstract
+        if (page > 1 && abstractParts.join(' ').length > 260) {
+          inAbstract = false;
+        } else {
+          abstractParts.push(joined);
+          continue;
+        }
+      }
+
+      // Heal paragraphs split across a column or page boundary (before short-fragment filtering)
+      const prev = curSec.blocks[curSec.blocks.length - 1];
+      if (prev && (page - prev.page) <= 1
+        && !/[.!?。？！:"\u201D\u2019)\]]$/.test(prev.text)
+        && /^[a-z,;)\]]/.test(joined)) {
+        prev.text = prev.text.endsWith('-') && /^[a-z]/.test(joined)
+          ? prev.text.slice(0, -1) + joined
+          : `${prev.text} ${joined}`;
+        continue;
+      }
+
+      if (joined.length < 20 || !/[A-Za-z\u00C0-\u024F\uAC00-\uD7A3]{3,}/.test(joined)) continue;
+      if (joined.length > 100 || /[.!?。？！]\s/.test(joined)) started = true;
+      curSec.blocks.push({id: `art-p-${blockSeq++}`, text: joined, page, figuresAfter: []});
+    }
+  }
+
+  let cleanSections = sections.filter(s => s.blocks.length > 0);
+  let finalAbstract = abstractParts.join('\n\n').trim() || String(abstract || '').replace(/\s+/g, ' ').trim();
+
+  // Fallback to Zotero readablePaper when PDF text extraction yielded no body (e.g. offline/PDF unavailable)
+  const countWords = secs => secs.reduce((n, s) =>
+    n + s.blocks.reduce((m, b) => m + (b.text.match(/\S+/g) || []).length, 0), 0);
+
+  if (countWords(cleanSections) < 35 && readablePaper && Array.isArray(readablePaper.sections) && readablePaper.sections.length) {
+    cleanSections = [];
+    blockSeq = 0;
+    for (const sec of readablePaper.sections) {
+      const blocks = [];
+      let buf = [], bufPage = sec.page || 1;
+      const flush = () => {
+        if (!buf.length) return;
+        blocks.push({id: `art-p-${blockSeq++}`, text: buf.join(' '), page: bufPage, figuresAfter: []});
+        buf = [];
+      };
+      for (const s of sec.sentences || []) {
+        if (!s || !s.text) continue;
+        if (buf.length && (buf.length >= 4 || (s.page && s.page !== bufPage && buf.length >= 2))) flush();
+        if (!buf.length) bufPage = s.page || sec.page || 1;
+        buf.push(s.text);
+      }
+      flush();
+      if (/^(?:abstract|summary|초록)$/i.test(String(sec.heading || '').trim())) {
+        if (!finalAbstract && blocks.length) finalAbstract = blocks.map(b => b.text).join('\n\n');
+        continue;
+      }
+      if (blocks.length) {
+        cleanSections.push({id: `art-sec-${cleanSections.length}`, heading: sec.heading || '', level: 1, page: sec.page || 1, blocks});
+      }
+    }
+  }
+
+  // Avoid duplicating the abstract as the very first untitled paragraph
+  if (finalAbstract && cleanSections.length && !cleanSections[0].heading && cleanSections[0].blocks.length) {
+    const lead = cleanSections[0].blocks[0].text.slice(0, 80).toLowerCase();
+    if (lead.length >= 30 && finalAbstract.toLowerCase().includes(lead)) {
+      cleanSections[0].blocks.shift();
+      if (!cleanSections[0].blocks.length) cleanSections.shift();
+    }
+  }
+
+  // Attach each figure/table card right after the FIRST paragraph that mentions it
+  const placedFigs = new Set();
+  for (const sec of cleanSections) {
+    for (const block of sec.blocks) {
+      for (const hit of mentionSpans(block.text, {tables: true})) {
+        const matched = matchMention(figs, hit);
+        if (matched && !placedFigs.has(matched.id)) {
+          placedFigs.add(matched.id);
+          block.figuresAfter.push(matched);
+        }
+      }
+    }
+  }
+  const trailingFigures = figs.filter(f => !placedFigs.has(f.id));
+
+  // If a large share of the PDF's text layer had broken font encoding (e.g. corrupt ToUnicode CMap),
+  // fall back to original PDF view rather than showing a patchy article with missing body paragraphs.
+  const corruptFont = inspectedBlocks >= 8 && (garbledBlocks / inspectedBlocks) >= 0.35;
+  const bodyWords = corruptFont ? 0 : countWords(cleanSections);
+  const absWords = corruptFont ? 0 : (finalAbstract.match(/\S+/g) || []).length;
+  const words = bodyWords + absWords;
+  const totalBlocks = corruptFont ? 0 : cleanSections.reduce((n, s) => n + s.blocks.length, 0);
+  const hasBody = !corruptFont && (totalBlocks >= 2 || bodyWords >= 12 || (totalBlocks >= 1 && words >= 12));
+
+  return {
+    meta: {
+      title: String(title || '').trim(),
+      authors: String(authors || '').trim(),
+      venue: String(venue || '').trim(),
+      year: String(year || '').trim(),
+      words,
+      minutes: Math.max(1, Math.round(words / 220)),
+      pages: pages.length || (readablePaper && readablePaper.stats ? readablePaper.stats.pages : 0)
+    },
+    abstract: finalAbstract,
+    sections: cleanSections,
+    trailingFigures,
+    hasBody
+  };
+}
+
+export function tokenizeParagraph(text, guide) {
+  const source = String(text || '');
+  if (!source) return [];
+  const figs = (guide && Array.isArray(guide.figures)) ? guide.figures : [];
+  const refs = (guide && Array.isArray(guide.references)) ? guide.references : [];
+  if (!figs.length && !refs.length) return [{type: 'text', text: source}];
+
+  const spans = [];
+  if (figs.length) {
+    for (const hit of mentionSpans(source, {tables: true})) {
+      const matched = matchMention(figs, hit);
+      if (!matched) continue;
+      spans.push({start: hit.start, end: hit.end, type: 'fig', text: hit.text, id: matched.id, label: hit.text, prio: 2});
+    }
+  }
+  if (refs.length) {
+    for (const hit of citationSpans(source, refs)) {
+      spans.push({start: hit.start, end: hit.end, type: 'cite', text: hit.text, refIds: hit.refIds, sup: false, prio: 1});
+    }
+    const byNum = new Map(refs.filter(r => r.num > 0).map(r => [r.num, r]));
+    const maxNum = refs.reduce((m, r) => Math.max(m, r.num || 0), 0);
+    if (maxNum > 0) {
+      const glued = /([A-Za-z)\u201D\u2019])(\d{1,3}(?:[,\u2013\u2014-]\d{1,3})*)(?=[.,;:!?)]*(?:\s|$))/g;
+      let gm;
+      while ((gm = glued.exec(source))) {
+        const numStart = gm.index + gm[1].length;
+        const numEnd = numStart + gm[2].length;
+        const prev = source.slice(Math.max(0, gm.index - 18), numStart);
+        const next = source.slice(numEnd, numEnd + 6);
+        if (!isSafeSupContext(gm[2], prev, maxNum, next)) continue;
+        const wordBefore = /([A-Za-z]+)$/.exec(prev);
+        if (wordBefore && wordBefore[1].length <= 4 && /^\d+$/.test(gm[2])) continue;
+        const nums = expandNumericList(gm[2], maxNum).filter(n => byNum.has(n));
+        if (!nums.length) continue;
+        spans.push({
+          start: numStart, end: numEnd, type: 'cite', text: gm[2],
+          refIds: nums.map(n => byNum.get(n).id), sup: true, prio: 0
+        });
+      }
+    }
+  }
+  if (!spans.length) return [{type: 'text', text: source}];
+
+  spans.sort((a, b) => (a.start - b.start) || (b.prio - a.prio) || ((b.end - b.start) - (a.end - a.start)));
+  const tokens = [];
+  let cursor = 0;
+  for (const sp of spans) {
+    if (sp.start < cursor) continue;
+    if (sp.start > cursor) tokens.push({type: 'text', text: source.slice(cursor, sp.start)});
+    tokens.push(sp);
+    cursor = sp.end;
+  }
+  if (cursor < source.length) tokens.push({type: 'text', text: source.slice(cursor)});
+  return tokens;
+}

@@ -1,0 +1,203 @@
+/* Pure tests for figures, tables, references, inline citations and outline on the phone. */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  normalizeRun, rawOffset, mentionSpans, matchMention,
+  parseCaptionText, extractPaperGuide, citationSpans,
+  isSafeSupContext, expandNumericList, stepTo,
+  orderPageItems, buildArticle, tokenizeParagraph
+} from '../figures.js';
+
+test('ligatures and typographic minuses match mentions while mapping back to raw offsets', () => {
+  const raw = 'Shown in \uFB01g. 1b and Figs. 2\u22124.';
+  const norm = normalizeRun(raw);
+  const hits = mentionSpans(norm.text, {tables: true});
+  assert.equal(hits.length, 2);
+  assert.equal(raw.slice(rawOffset(norm.map, hits[0].start), rawOffset(norm.map, hits[0].end)), '\uFB01g. 1b');
+  assert.deepEqual(hits[1].numbers, [2, 3, 4]);
+});
+
+test('extractPaperGuide classifies Main, Extended Data, Supplementary figures, Tables and bioRxiv margin captions', () => {
+  const pages = new Map([
+    [1, 'Abstract\nWe discovered MANTIS (Fig. 1A; Extended Data Fig. 1; Table 1) in bacteria[1–2] and phage (Tesson et al., 2022).'],
+    [2, 'Results\nFurther details appear in Supplementary Fig. S1 and Fig. 2.'],
+    [3, 'References\n1053 1. Tesson, F. et al. Systematic and quantitative view of the antiviral arsenal of prokaryotes. Nat Commun 13, 2561 (2022). doi:10.1038/s41467-022-30269-9\n1054 2. Gao, L. et al. Diverse enzymatic activities mediate antiviral immunity in prokaryotes. Science 369, 1077 (2020).'],
+    [4, '1369 Figure 1 | MANTIS operon architecture and phage defence assay.'],
+    [5, 'A B C'],
+    [6, '1410 Figure 2 | Cryo-EM structure of MtsABCD complex.'],
+    [7, 'Extended Data Fig. 1 | Biochemical validation of hemimethylation.'],
+    [8, 'Supplementary Fig. S1 | Phylogenetic tree across 3500 taxa.'],
+    [9, 'Table 1 | Summary of strains and plasmids used in this study.']
+  ]);
+  const guide = extractPaperGuide(pages);
+
+  assert.deepEqual(guide.figures.map(f => [f.group, f.label, f.page]), [
+    ['main', 'Figure 1', 4],
+    ['main', 'Figure 2', 5],   // paired with unowned artwork page 5 right before legend-only page 6
+    ['extended', 'Extended Data Fig. 1', 7],
+    ['supp', 'Supplementary Fig. S1', 8],
+    ['table', 'Table 1', 9]
+  ]);
+  assert.equal(guide.figures[1].captionPage, 6);
+  assert.deepEqual(guide.figures[0].mentionPages, [1]);
+  assert.deepEqual(guide.figures[4].mentionPages, [1]);
+  assert.equal(guide.atEnd, true);
+
+  assert.equal(guide.references.length, 2);
+  assert.equal(guide.references[0].num, 1);
+  assert.equal(guide.references[0].firstAuthor, 'Tesson');
+  assert.equal(guide.references[0].year, '2022');
+  assert.equal(guide.references[0].doi, '10.1038/s41467-022-30269-9');
+  assert.ok(guide.references[0].citeCount >= 2, 'counted both [1–2] and (Tesson et al., 2022)');
+  assert.deepEqual(guide.references[0].citedPages, [1]);
+  assert.ok(guide.refPages.has(3));
+  assert.ok(!guide.refPages.has(1));
+
+  assert.deepEqual(guide.outline.map(o => [o.heading, o.page]), [
+    ['Abstract', 1],
+    ['Results', 2],
+    ['References', 3]
+  ]);
+
+  // matchMention resolves Extended Data / Supp / Table distinctly from Main
+  const hits = mentionSpans('See Fig. 1A, Extended Data Fig. 1, Supplementary Fig. S1, and Table 1.', {tables: true});
+  assert.deepEqual(hits.map(h => matchMention(guide.figures, h)?.id), [
+    'main:1', 'extended:1', 'supp:S1', 'table:1'
+  ]);
+
+  // stepTo stops at ends
+  assert.equal(stepTo(guide.figures, guide.figures[0], -1).id, 'main:1');
+  assert.equal(stepTo(guide.figures, guide.figures[0], 1).id, 'main:2');
+});
+
+test('inline citation matching and superscript safety filter reject scientific notation and units', () => {
+  const refs = [
+    {id: 'ref:1', num: 1, firstAuthor: 'Tesson', firstAuthorNorm: 'tesson', year: '2022', yearNum: '2022', text: 'Tesson F et al. 2022.'},
+    {id: 'ref:2', num: 2, firstAuthor: 'Gao', firstAuthorNorm: 'gao', year: '2020', yearNum: '2020', text: 'Gao L et al. 2020.'},
+    {id: 'ref:3', num: 3, firstAuthor: 'Doron', firstAuthorNorm: 'doron', year: '2018', yearNum: '2018', text: 'Doron S et al. 2018.'}
+  ];
+  const spans = citationSpans('Prior studies [1–3] and (Tesson et al., 2022; Gao et al., 2020) confirmed this.', refs);
+  assert.equal(spans.length, 2);
+  assert.deepEqual(spans[0].refIds, ['ref:1', 'ref:2', 'ref:3']);
+  assert.deepEqual(spans[1].refIds, ['ref:1', 'ref:2']);
+
+  assert.deepEqual(expandNumericList('1–3, 5', 10), [1, 2, 3, 5]);
+  assert.equal(isSafeSupContext('1–3', 'defence systems', 50), true);
+  assert.equal(isSafeSupContext('6', '10', 50), false, '10^6 is scientific notation');
+  assert.equal(isSafeSupContext('2', 'cm', 50), false, 'cm^2 is a unit');
+  assert.equal(isSafeSupContext('2', 'Mg', 50, '+'), false, 'Mg^2+ is an ion');
+  assert.equal(isSafeSupContext('2', 'R', 50), false, 'R^2 is a statistic');
+  assert.equal(isSafeSupContext('99', 'systems', 50), false, 'out of bibliography range');
+  assert.equal(parseCaptionText('Figure 1. shows the result.', 1), null, 'prose sentence is not a caption');
+});
+
+test('orderPageItems de-interleaves 2-column scientific PDFs and strips margin line numbers', () => {
+  // Simulate a classic 2-column journal page (width 600): full-width title, then 5 rows of left & right columns
+  const item = (str, x, y, w = 180, h = 10) => ({str, transform: [h, 0, 0, h, x, y], width: w, height: h});
+  const items = [
+    // Full-width title spanning across center
+    item('Dual ATPase-activated phage defence in bacteria', 60, 740, 460, 16),
+    // Interleaved left & right columns + bioRxiv left-margin line numbers
+    item('75', 22, 680, 14, 9), item('Left col line one starts here', 60, 680, 210, 10), item('Right col line one starts here', 320, 680, 210, 10),
+    item('76', 22, 666, 14, 9), item('Left col line two continues', 60, 666, 210, 10), item('Right col line two continues', 320, 666, 210, 10),
+    item('77', 22, 652, 14, 9), item('Left col line three finishes.', 60, 652, 200, 10), item('Right col line three finishes.', 320, 652, 200, 10),
+    item('78', 22, 628, 14, 9), item('Left paragraph two begins here', 60, 628, 210, 10), item('Right paragraph two begins here', 320, 628, 210, 10),
+    item('79', 22, 614, 14, 9), item('Left paragraph two ends cleanly.', 60, 614, 210, 10), item('Right paragraph two ends cleanly.', 320, 614, 210, 10)
+  ];
+  const ordered = orderPageItems(items, 600);
+  assert.ok(!/\b75\b|\b76\b|\b77\b/.test(ordered), 'margin line numbers stripped');
+  assert.ok(ordered.indexOf('Dual ATPase-activated') < ordered.indexOf('Left col line one'), 'title comes before columns');
+  assert.ok(ordered.indexOf('Left paragraph two ends cleanly.') < ordered.indexOf('Right col line one'),
+    'entire left column finishes before right column begins');
+  assert.ok(ordered.includes('Left col line three finishes.\n\nLeft paragraph two begins'),
+    'vertical paragraph gap produces a paragraph break');
+});
+
+test('buildArticle reflows sections, heals split paragraphs, places inline figures once, and tokenizes links', () => {
+  const pages = new Map([
+    [1, [
+      'Running Head Journal 2025',
+      'Abstract',
+      'Bacteria deploy diverse antiviral defence systems to resist phage infection across microbial ecosystems.',
+      'Introduction',
+      'Systematic searches uncovered candidate defence systems1–2 that protect hosts via DNA methyl-',
+      'ation (Fig. 1A). Earlier surveys [1] established broad distribution across taxa.'
+    ].join('\n\n')],
+    [2, [
+      'Running Head Journal 2025',
+      'MANTIS hemimethylates asymmetric 6 bp sequences',
+      'Biochemical assays confirm MtsABCD restricts phage DNA (Fig. 1B) and requires ATP hydrolysis',
+      'in a strictly directional manner as shown in Table 1 and Fig. 2.',
+      'References',
+      '1. Tesson, F. et al. Antiviral arsenal. Nat Commun 13, 2561 (2022). doi:10.1038/s41467-022-30269-9',
+      '2. Gao, L. et al. Enzymatic activities. Science 369, 1077 (2020).'
+    ].join('\n\n')],
+    [3, 'Running Head Journal 2025\n\nFigure 1 | MANTIS operon architecture and phage defence.\n\nFigure 2 | Cryo-EM structure of MtsABCD.\n\nTable 1 | Summary of strains used.'],
+    [4, 'Running Head Journal 2025\n\nExtended Data Fig. 1 | Unmentioned supplemental validation panel.']
+  ]);
+
+  const guide = extractPaperGuide(pages);
+  const article = buildArticle(pages, {
+    title: 'Dual ATPase-activated phage defence',
+    authors: 'Kim · Park',
+    venue: 'Nature',
+    year: '2025',
+    guide
+  });
+
+  assert.equal(article.hasBody, true);
+  assert.match(article.abstract, /Bacteria deploy diverse antiviral/);
+  assert.equal(article.sections.length, 2);
+  assert.equal(article.sections[0].heading, 'Introduction');
+  assert.equal(article.sections[0].level, 1);
+  assert.equal(article.sections[1].heading, 'MANTIS hemimethylates asymmetric 6 bp sequences');
+  assert.equal(article.sections[1].level, 2, 'Results subheading recognized at level 2');
+  // Hyphenated split across lines healed
+  assert.ok(article.sections[0].blocks[0].text.includes('methylation (Fig. 1A)'));
+  // Running head and references excluded from prose
+  const allProse = article.sections.flatMap(s => s.blocks.map(b => b.text)).join(' ');
+  assert.ok(!allProse.includes('Running Head Journal'));
+  assert.ok(!allProse.includes('Nat Commun 13'));
+  // Figure 1 placed right after Introduction paragraph (first mention), NOT duplicated in Results (Fig. 1B)
+  assert.deepEqual(article.sections[0].blocks[0].figuresAfter.map(f => f.id), ['main:1']);
+  assert.deepEqual(article.sections[1].blocks[0].figuresAfter.map(f => f.id), ['table:1', 'main:2']);
+  // Unmentioned Extended Data Fig. 1 preserved in trailingFigures
+  assert.deepEqual(article.trailingFigures.map(f => f.id), ['extended:1']);
+
+  // Inline tokenizer turns Fig. 1A, [1], and glued superscript 1–2 into distinct interactive tokens
+  const toks = tokenizeParagraph(article.sections[0].blocks[0].text, guide);
+  const sup = toks.find(t => t.type === 'cite' && t.sup);
+  assert.ok(sup, 'glued superscript citation tokenized');
+  assert.equal(sup.text, '1–2');
+  assert.deepEqual(sup.refIds, ['ref:1', 'ref:2']);
+  const figTok = toks.find(t => t.type === 'fig');
+  assert.ok(figTok && figTok.id === 'main:1');
+  const br = toks.find(t => t.type === 'cite' && !t.sup);
+  assert.ok(br && br.text === '[1]' && br.refIds[0] === 'ref:1');
+
+  // Empty/scanned PDF returns hasBody: false so the app auto-falls back to original PDF mode
+  const scanned = buildArticle(new Map([[1, ''], [2, '   ']]), {title: 'Scanned PDF'});
+  assert.equal(scanned.hasBody, false);
+
+  // Broken ToUnicode CMap / garbled font PDF automatically falls back to PDF mode (hasBody: false)
+  const garbledPages = new Map([
+    [1, Array.from({length: 10}, () => '3,"4%.\'(+(!#7( D%#%)$( 2\'*#,%1\'#"9( ")+( .$&-#$-&"9( .$-+\'%.( *)(').join('\n\n')]
+  ]);
+  const garbled = buildArticle(garbledPages, {title: 'Garbled bioRxiv'});
+  assert.equal(garbled.hasBody, false, 'corrupt font layer triggers PDF fallback');
+});
+
+test('orderPageItems splits short 2-column headings from opposite right-column prose', () => {
+  const item = (str, x, y, w, h = 10) => ({str, transform: [h, 0, 0, h, x, y], width: w, height: h});
+  const items = [
+    item('INTRODUCTION', 50, 700, 82, 11), item('(Rousset et al., 2022) revealed many', 315, 700, 210, 10),
+    item('Left col sentence one starts here', 50, 684, 215, 10), item('right col sentence two continues here', 315, 684, 210, 10),
+    item('Left col sentence two goes here', 50, 670, 215, 10), item('right col sentence three goes here', 315, 670, 210, 10),
+    item('Left col sentence three goes here', 50, 656, 215, 10), item('right col sentence four goes here', 315, 656, 210, 10),
+    item('Left col finishes cleanly here.', 50, 642, 215, 10), item('right col finishes cleanly here.', 315, 642, 210, 10)
+  ];
+  const text = orderPageItems(items, 600);
+  assert.ok(!text.includes('INTRODUCTION (Rousset'), 'short left heading must not fuse with right column');
+  assert.ok(text.indexOf('INTRODUCTION') < text.indexOf('Left col finishes cleanly here.'));
+  assert.ok(text.indexOf('Left col finishes cleanly here.') < text.indexOf('(Rousset et al., 2022)'));
+});

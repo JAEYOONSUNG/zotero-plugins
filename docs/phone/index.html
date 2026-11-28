@@ -174,14 +174,25 @@
   </footer>
 </section>
 
-<!-- the PDF itself -->
+<!-- the PDF & mobile article reader -->
 <section id="paper" class="screen sheet" hidden>
-  <header class="top detail-top">
-    <button id="paper-back" class="icon-btn" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
-    <span id="paper-title" class="detail-title"></span>
-    <button id="paper-count" class="muted small pdf-count" type="button" aria-label="페이지 이동"></button>
-    <button id="paper-find" class="icon-btn" aria-label="본문에서 찾기"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
-    <button id="paper-more" class="icon-btn" aria-label="더 보기" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/></svg></button>
+  <header class="top paper-top">
+    <div class="paper-row">
+      <button id="paper-back" class="icon-btn" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <span id="paper-title" class="detail-title"></span>
+      <button id="paper-count" class="muted small pdf-count" type="button" aria-label="페이지 이동"></button>
+      <button id="paper-guide" class="icon-btn" type="button" aria-label="그림·참고문헌" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="7" height="15" rx="1.5"/><path d="M14 6.5h6.5M14 12h6.5M14 17.5h4.5"/></svg></button>
+      <button id="paper-find" class="icon-btn" aria-label="본문에서 찾기"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+      <button id="paper-more" class="icon-btn" aria-label="더 보기" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="19" cy="12" r="1.3" fill="currentColor"/></svg></button>
+    </div>
+    <div class="paper-sub">
+      <nav id="paper-mode" class="seg small-seg mode-seg" role="group" aria-label="보기 방식"></nav>
+      <span class="grow"></span>
+      <div id="paper-size" class="art-size" role="group" aria-label="글자 크기" hidden>
+        <button id="paper-font-down" class="pill" type="button" aria-label="글자 작게">가-</button>
+        <button id="paper-font-up" class="pill" type="button" aria-label="글자 크게">가+</button>
+      </div>
+    </div>
   </header>
   <div id="paper-menu" class="menu" hidden>
     <button id="paper-night" class="menu-row" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13A8 8 0 0 1 11 4a8 8 0 1 0 9 9z"/></svg><span>야간 모드</span></button>
@@ -189,9 +200,64 @@
     <button id="paper-out" class="menu-row" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg><span>축소</span></button>
     <button id="paper-share" class="menu-row" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4"/><path d="M8.5 7.5 12 4l3.5 3.5"/><path d="M5 13v6h14v-6"/></svg><span>다른 앱으로 열기</span></button>
   </div>
-  <main id="paper-view" class="pdf" aria-label="본문 PDF"></main>
+  <div id="paper-stage" class="paper-stage">
+    <div id="paper-progress" class="art-progress" aria-hidden="true" hidden><i></i></div>
+    <!-- Left navigator rail on iPad/wide screens, bottom sheet on iPhone: Figures & Tables, References, Outline -->
+    <aside id="paper-nav" class="paper-nav" aria-label="그림·참고문헌" hidden>
+      <div class="nav-head">
+        <nav id="paper-nav-tabs" class="seg small-seg" role="tablist" aria-label="그림·참고문헌"></nav>
+        <button id="paper-nav-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="nav-search">
+        <input id="paper-nav-q" type="search" placeholder="그림·참고문헌 검색" autocomplete="off">
+      </div>
+      <div id="paper-nav-body" class="nav-body"></div>
+    </aside>
+    <article id="paper-article" class="article" aria-label="읽기 모드" hidden></article>
+    <main id="paper-view" class="pdf" aria-label="본문 PDF"></main>
+    <!-- Pinned figure split view: top split on phone portrait, right split beside PDF on iPad/wide screens -->
+    <aside id="paper-pin" class="paper-pin" aria-label="그림·표" hidden>
+      <div id="paper-pin-tabs" class="pin-tabs" hidden></div>
+      <div class="pin-head">
+        <span id="paper-pin-label" class="nav-label"></span>
+        <span id="paper-pin-page" class="muted small"></span>
+        <span class="grow"></span>
+        <button id="paper-pin-prev" class="icon-btn" type="button" aria-label="이전 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <button id="paper-pin-next" class="icon-btn" type="button" aria-label="다음 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button id="paper-pin-zoom" class="icon-btn" type="button" aria-label="전체 화면"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
+        <button id="paper-pin-go" class="pill" type="button">쪽 이동</button>
+        <button id="paper-pin-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="pin-media"><canvas id="paper-pin-canvas" class="pin-canvas"></canvas></div>
+      <p id="paper-pin-cap" class="pin-cap" hidden></p>
+    </aside>
+  </div>
+  <!-- Floating inline citation popover -->
+  <div id="paper-cite" class="cite-pop" role="dialog" aria-label="참고문헌" hidden>
+    <div class="cite-head">
+      <span id="paper-cite-title" class="nav-label"></span>
+      <button id="paper-cite-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div id="paper-cite-body" class="cite-body"></div>
+  </div>
+  <!-- Full-screen figure lightbox -->
+  <div id="paper-lb" class="paper-lb" role="dialog" aria-label="전체 화면" hidden>
+    <div class="lb-bar">
+      <span id="paper-lb-title" class="nav-label grow"></span>
+      <button id="paper-lb-prev" class="icon-btn" type="button" aria-label="이전 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+      <button id="paper-lb-next" class="icon-btn" type="button" aria-label="다음 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+      <button id="paper-lb-out" class="icon-btn" type="button" aria-label="축소"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg></button>
+      <button id="paper-lb-in" class="icon-btn" type="button" aria-label="확대"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-3.5-3.5"/></svg></button>
+      <button id="paper-lb-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div id="paper-lb-stage" class="lb-stage"><canvas id="paper-lb-canvas" class="lb-canvas"></canvas></div>
+    <p id="paper-lb-cap" class="lb-cap" hidden></p>
+  </div>
   <!-- where you are, shown while the page is moving and whenever the bar is out of the way -->
   <span id="paper-now" class="page-now" aria-hidden="true" hidden></span>
+  <!-- What to do with the words under the finger: the two kinds of mark, the eight colours, and
+       copying. It stands under the selection, where iOS does not already put a bar of its own. -->
+  <div id="paper-mark" class="mark-bar" role="group" aria-label="표시" hidden></div>
   <div id="paper-finder" class="finder" hidden>
     <div class="finder-row">
       <input id="paper-q" type="search" placeholder="이 논문에서 찾기" autocomplete="off" enterkeyhint="search">

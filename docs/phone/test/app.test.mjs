@@ -791,6 +791,146 @@ test('the marks made in Zotero are listed in the order they appear, and lead int
   assert.equal(open.document.getElementById('paper').hidden, false, 'a mark opens the paper at its page');
 });
 
+/* ---- 줄 긋기 ---- */
+/* A mark made on the phone has to be the same object Zotero would have made, or the Mac shows
+   nothing: a child of the PDF, its place in the page's own coordinates, a sort index of the shape
+   Zotero's own validator demands. A fake phone never gets as far as drawing a page, so what is
+   pressed here is the seam underneath the bar — which is exactly what reaches api.zotero.org. */
+const PICKED = {
+  page: 3, pageIndex: 2, pageLabel: '43', text: 'the enzyme works at fif-\nty degrees',
+  rects: [[100, 700, 300, 712]], pageHeight: 842, offset: 1234, spans: false
+};
+
+test('줄을 그으면 Zotero가 만들었을 것과 같은 주석이 PDF에 달린다', async () => {
+  const server = fakeServer({children: PDF_CHILD, fulltext: FULLTEXT});
+  const open = await boot({server});
+  await open.settle();
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  const {body, saved, held} = await sendMark({attachment: 'PDF1', picked: PICKED,
+                                              kind: 'highlight', colour: '#5fb236'});
+  assert.equal(held, false, 'there was signal, so nothing was kept back');
+  const post = server.sent.find(r => r.method === 'POST' && r.path === '/users/16265664/items');
+  assert.ok(post, 'it went to the library as an item');
+  assert.equal(post.headers['Zotero-API-Key'], 'k'.repeat(24));
+  const [sent] = post.body;
+  assert.equal(sent.itemType, 'annotation');
+  assert.equal(sent.parentItem, 'PDF1', 'hung off the FILE, not off the paper');
+  assert.equal(sent.annotationType, 'highlight');
+  assert.equal(sent.annotationColor, '#5fb236');
+  assert.equal(sent.annotationText, 'the enzyme works at fifty degrees',
+    'the words read as a sentence, not as the column they were set in');
+  assert.equal(sent.annotationPageLabel, '43');
+  assert.match(sent.annotationSortIndex, /^\d{5}\|\d{6}\|\d{5}$/, "Zotero's own shape, or it is refused");
+  assert.equal(sent.annotationSortIndex, '00002|001234|00130');
+  assert.deepEqual(JSON.parse(sent.annotationPosition), {pageIndex: 2, rects: [[100, 700, 300, 712]]});
+  // And the item that comes back carries the key, so the mark can be taken off again.
+  assert.equal(saved.key, 'NNN');
+  assert.equal(saved.data.annotationType, 'highlight');
+  assert.deepEqual(body.tags, [], 'a mark carries no tags of its own');
+});
+
+test('밑줄도 줄 긋기다: 종류만 다르고 자리는 같다', async () => {
+  const server = fakeServer({children: PDF_CHILD});
+  const open = await boot({server});
+  await open.settle();
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+  await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'underline', colour: '#ffd400'});
+  const [sent] = server.sent.find(r => r.method === 'POST').body;
+  assert.equal(sent.annotationType, 'underline');
+  assert.deepEqual(JSON.parse(sent.annotationPosition).rects, [[100, 700, 300, 712]]);
+  // A colour Zotero has no name for never leaves the phone.
+  await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#123456'});
+  const last = server.sent.filter(r => r.method === 'POST').pop().body[0];
+  assert.equal(last.annotationColor, '#ffd400', 'it falls back to Zotero’s first colour');
+});
+
+test('신호가 없을 때 그은 줄은 사라지지 않고, 신호가 오면 그대로 올라간다', async () => {
+  const signal = {on: true};
+  const server = fakeServer({children: PDF_CHILD, signal});
+  const open = await boot({server});
+  await open.settle();
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  signal.on = false;
+  const first = await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#ffd400'});
+  const second = await sendMark({attachment: 'PDF1', picked: {...PICKED, offset: 90, rects: [[100, 660, 280, 672]]},
+                                 kind: 'underline', colour: '#2ea8e5'});
+  assert.equal(first.held, true);
+  assert.equal(second.held, true);
+  const queue = [...open.window.indexedDB._stores.get('queue').values()];
+  assert.equal(queue.length, 2, `two marks are two marks (${queue.map(w => w.kind).join(', ')})`);
+  assert.deepEqual(queue.map(w => w.kind), ['mark', 'mark'], 'neither wrote over the other');
+  assert.match(open.document.getElementById('held').textContent, /2건/);
+
+  signal.on = true;
+  open.window.dispatchEvent(new open.window.Event('online'));
+  await open.settle(200);
+  const posts = server.sent.filter(r => r.method === 'POST' && r.path === '/users/16265664/items');
+  assert.equal(posts.length, 2, 'both went out, once each');
+  assert.deepEqual(posts.map(p => p.body[0].annotationType).sort(), ['highlight', 'underline']);
+  assert.equal(open.document.getElementById('held').hidden, true, 'and nothing is left waiting');
+});
+
+test('지운 표시는 지워지고, 신호가 없으면 지우라는 뜻이 남는다', async () => {
+  const signal = {on: true};
+  const server = fakeServer({children: MARKED, signal});
+  const open = await boot({server});
+  await open.settle();
+  const {clearMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  const gone = await clearMark({key: 'M1', version: 7});
+  assert.equal(gone.gone, true);
+  const sent = server.sent.find(r => r.method === 'DELETE');
+  assert.equal(sent.path, '/users/16265664/items/M1');
+  // Zotero refuses a delete that does not know what it is deleting.
+  assert.equal(sent.headers['If-Unmodified-Since-Version'], '7');
+
+  signal.on = false;
+  const kept = await clearMark({key: 'M2', version: 8});
+  assert.equal(kept.held, true, 'with no signal the intention is kept');
+  const queue = [...open.window.indexedDB._stores.get('queue').values()];
+  assert.deepEqual(queue.map(w => w.kind), ['unmark']);
+  assert.equal(queue[0].value.key, 'M2');
+
+  signal.on = true;
+  open.window.dispatchEvent(new open.window.Event('online'));
+  await open.settle(200);
+  assert.ok(server.sent.some(r => r.method === 'DELETE' && r.path === '/users/16265664/items/M2'),
+    'and it is taken off once there is signal');
+});
+
+test('표시할 글이 없으면 아무것도 보내지 않고 그 까닭을 말한다', async () => {
+  const server = fakeServer({children: PDF_CHILD});
+  const open = await boot({server});
+  await open.settle();
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+  await assert.rejects(() => sendMark({attachment: '', picked: PICKED}), /PDF 첨부가 없어/);
+  await assert.rejects(() => sendMark({attachment: 'PDF1', picked: null}), /먼저 선택/);
+  await assert.rejects(() => sendMark({attachment: 'PDF1', picked: {...PICKED, rects: []}}), /먼저 선택/);
+  assert.equal(server.sent.filter(r => r.method === 'POST').length, 0, 'nothing reached the server');
+});
+
+test('선택한 글 위에 서는 막대는 선택을 가리지 않고, 화면 밖으로 나가지 않는다', async () => {
+  const {barPlace} = await import('../app.js');
+  const room = {width: 390, height: 844};
+  const bar = {width: 240, height: 76};
+  // Under the words, centred on them: iOS puts its own 복사 bar above a selection.
+  const under = barPlace({at: {left: 60, right: 300, top: 300, bottom: 340}, bar, room});
+  assert.equal(under.top, 352, 'twelve below the last line');
+  assert.equal(under.left, 60, 'centred on the selection: 180 - 120');
+  // Low on the screen there is no room below, so it goes above instead.
+  const above = barPlace({at: {left: 60, right: 300, top: 760, bottom: 800}, bar, room});
+  assert.equal(above.top, 760 - 76 - 12);
+  // And at either edge it is brought inside rather than hanging off.
+  assert.equal(barPlace({at: {left: 0, right: 40, top: 300, bottom: 340}, bar, room}).left, 8);
+  assert.equal(barPlace({at: {left: 350, right: 390, top: 300, bottom: 340}, bar, room}).left, 390 - 240 - 8);
+  // Nothing known about where it is about: the middle of the screen, and still on it.
+  const nowhere = barPlace({bar, room});
+  assert.equal(nowhere.left, 75);
+  assert.ok(nowhere.top >= 8 && nowhere.top + bar.height <= room.height);
+});
+
 test('a paper hands over a citation worth pasting', async () => {
   const open = await boot();
   await open.settle();
@@ -4107,4 +4247,103 @@ test('파일을 다시 찾아보는 때: 읽는 중에 25문장마다, 이미 �
   assert.equal(lookDue({status: 'paused', index: 0}, {saying: 'raw'}), false, 'a paper nobody is listening to can wait');
   assert.equal(lookDue({status: 'playing', index: 10}, {saying: 'raw', lookAt: 0}), false, 'ten sentences on is too soon');
   assert.equal(lookDue({status: 'playing', index: LOOK_EVERY}, {saying: 'raw', lookAt: 0}), true);
+});
+
+test('폰·iPad PDF 화면에서 그림·참고문헌·목차 내비게이터와 반응형 분할 레이아웃이 동작한다', async () => {
+  const open = await boot();
+  await open.settle();
+  const doc = open.document;
+  const guideBtn = doc.getElementById('paper-guide');
+  const nav = doc.getElementById('paper-nav');
+  assert.ok(guideBtn && nav, 'navigator button and panel exist in the PDF screen');
+  assert.equal(nav.hidden, true);
+  guideBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(nav.hidden, false, 'pressing the guide button opens the navigator');
+  assert.equal(guideBtn.getAttribute('aria-expanded'), 'true');
+  const tabs = [...doc.querySelectorAll('#paper-nav-tabs button')];
+  assert.deepEqual(tabs.map(b => b.textContent), ['그림·표', '참고문헌', '목차']);
+  assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
+  // Switching tabs updates aria-selected cleanly
+  tabs[1].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+  tabs[2].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(tabs[2].getAttribute('aria-selected'), 'true');
+  // Escape closes the navigator
+  open.window.dispatchEvent(Object.assign(new open.window.Event('keydown'), {key: 'Escape'}));
+  await open.settle();
+  assert.equal(nav.hidden, true);
+  assert.equal(guideBtn.getAttribute('aria-expanded'), 'false');
+
+  // Wide screen (iPad / landscape) switches stage to horizontal split and centres PDF pages inside remaining room
+  const css = read('app.css');
+  assert.match(css, /@media \(min-width:860px\) \{[\s\S]*\.paper-stage \{ flex-direction:row; \}/);
+  assert.match(css, /\.pdf-page \{[^}]*margin-inline:auto/);
+});
+
+test('폰에서 논문을 열면 자동으로 읽기 모드가 기본으로 켜지고, 읽기↔PDF 전환과 글자 크기 조절이 동작한다', async () => {
+  const {open} = await openPdf();
+  const {paperViewMode} = await import(new URL(`../app.js?boot=${boots}`, here));
+  assert.equal(paperViewMode(null), 'read', 'reader mode is the default on open');
+  assert.equal(paperViewMode('read'), 'read');
+  assert.equal(paperViewMode('pdf'), 'pdf');
+
+  const doc = open.document;
+  const modeBtns = [...doc.querySelectorAll('#paper-mode button')];
+  assert.deepEqual(modeBtns.map(b => b.textContent), ['읽기', 'PDF']);
+  assert.equal(modeBtns[0].getAttribute('aria-pressed'), 'true', 'starts on 읽기 by default');
+  assert.equal(doc.getElementById('paper-size').hidden, false, 'font stepper is visible in reader mode');
+
+  // Even when the PDF file could not be fetched (no Dropbox), Zotero fulltext offers one-tap reader mode
+  const fallback = doc.querySelector('#paper-msg [data-open-article]');
+  assert.ok(fallback, 'offers 읽기 모드로 보기 when indexed fulltext is present');
+  fallback.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  const article = doc.getElementById('paper-article');
+  assert.equal(article.hidden, false, 'article reader is displayed');
+  assert.equal(doc.getElementById('paper-view').hidden, true, 'raw PDF view stays hidden in reader mode');
+  assert.ok(article.querySelector('.art-title'), 'article header rendered');
+  assert.ok(article.querySelectorAll('.art-p').length >= 1, 'reflowed readable paragraphs rendered');
+
+  // Font size stepper updates --read and persists
+  doc.getElementById('paper-font-up').dispatchEvent(new open.window.Event('click'));
+  assert.equal(open.storage.get('np.read'), '1.15');
+  doc.getElementById('paper-font-down').dispatchEvent(new open.window.Event('click'));
+  assert.equal(open.storage.get('np.read'), '1');
+
+  // Switching to PDF mode hides the article & font controls and remembers the choice
+  modeBtns[1].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(article.hidden, true);
+  assert.equal(doc.getElementById('paper-view').hidden, false);
+  assert.equal(doc.getElementById('paper-size').hidden, true);
+  assert.equal(open.storage.get('np.paper.mode'), 'pdf');
+
+  // Switching back to 읽기 restores the mobile article view
+  modeBtns[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(article.hidden, false);
+  assert.equal(doc.getElementById('paper-view').hidden, true);
+  assert.equal(open.storage.get('np.paper.mode'), 'read');
+
+  // Escape dismisses #paper-lb -> #paper-cite -> #paper-pin -> #paper-finder one layer at a time
+  const lb = doc.getElementById('paper-lb');
+  const cite = doc.getElementById('paper-cite');
+  const pin = doc.getElementById('paper-pin');
+  const finder = doc.getElementById('paper-finder');
+  lb.hidden = false; cite.hidden = false; pin.hidden = false; finder.hidden = false;
+  const esc = () => open.window.dispatchEvent(Object.assign(new open.window.Event('keydown'), {key: 'Escape'}));
+  esc(); assert.equal(lb.hidden, true, '1st Esc closes lightbox'); assert.equal(cite.hidden, false);
+  esc(); assert.equal(cite.hidden, true, '2nd Esc closes citation popover'); assert.equal(pin.hidden, false);
+  esc(); assert.equal(pin.hidden, true, '3rd Esc closes pinned figure drawer'); assert.equal(finder.hidden, false);
+  esc(); assert.equal(finder.hidden, true, '4th Esc closes finder');
+
+  // Lightbox caption tap toggles compact class for taller figure display
+  const lbCap = doc.getElementById('paper-lb-cap');
+  lbCap.dispatchEvent(new open.window.Event('click'));
+  assert.equal(lbCap.classList.contains('lb-cap-compact'), true);
+  lbCap.dispatchEvent(new open.window.Event('click'));
+  assert.equal(lbCap.classList.contains('lb-cap-compact'), false);
 });

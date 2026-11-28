@@ -105,6 +105,30 @@ it over four ways: the DOI, the link, a line to paste under a slide, and BibTeX 
 Zotero actually holds, keyed by author, year and the first word of the title, with the title
 braced so a journal's capitals survive.
 
+**Marking the page.** A long press on the PDF puts the phone's own handles on a sentence, and a bar
+stands under them: 하이라이트, 밑줄, 복사, and Zotero's eight colours as dots — a tap on a dot is
+the mark itself, since choosing a colour and then choosing to use it is two taps for one intention.
+The mark appears under the finger, before the server has answered. A tap on one already made offers
+복사, 지우기, and another colour.
+
+What is written is the item Zotero itself would have written: a child of the **PDF attachment**, not
+of the paper; its place in the page's own coordinates, whose origin is the bottom left; and a sort
+index of the shape Zotero's validator demands (`\d{5}|\d{6}|\d{5}` — page, then how far into the
+page's words, then how far down it), so the mark lands beside the sentence it is on in the Mac's
+sidebar rather than at the end of the list. The words are tidied the way a paper read aloud is:
+`fif-\nty` is one word, `RNA-\nguided` keeps its hyphen, and the line breaks of a column are not
+the reader's.
+
+It reaches the Mac on its own. The Mac's Zotero holds a connection to Zotero's streaming API, so a
+library that moves on the server is pushed to it and it syncs in the background within seconds —
+a highlight made on a train is on the desk before the train stops. The other way round is a pull,
+not a push: a mark made on the Mac arrives on the phone when that paper is next opened.
+
+Selecting needs the words of the page, which a canvas has none of, so pdf.js's own text layer is
+laid over each drawn page — invisible, and only for the three pages that carry a canvas. Its spans
+are placed as a share of the page and sized by `--scale-factor`, so a pinch carries them with it
+without anything being laid out again.
+
 **Changing things.** Status and rating and notes, in the same places the desktop plugin reads:
 
 | | where it lives |
@@ -185,6 +209,7 @@ file moved inside the folder is found again by its name.
 | `read.js` | turning Zotero's indexed text into something worth listening to |
 | `play.js` | the player: a state machine over the sentences, with the watchdog |
 | `pdfview.js` | drawing the pages, the gestures, and the marks over them |
+| `marks.js` | making a mark: the page's own coordinates, Zotero's sort index, the item it posts |
 | `files.js` | where a paper's file is, and getting it from Zotero or Dropbox |
 | `net.js` | waiting out a busy server, and the queue of changes with no signal |
 | `sw.js` | the app shell, fetched fresh when there is signal and from the phone when there is not |
@@ -288,4 +313,5 @@ open.
 
 - Audio rendered on the Mac (Supertonic) for lock-screen listening in a nicer voice than the
   phone's own.
-- Selecting text on the PDF page itself. Searching it already works, through the indexed text.
+- Marks of the other kinds — a note pinned to a point, an area drawn round a figure. Highlighting
+  and underlining text are done (위의 **Marking the page**).

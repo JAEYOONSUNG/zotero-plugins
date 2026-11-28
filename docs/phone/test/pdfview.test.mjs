@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fitScale, nearestPage, nearby, pinchZoom, fingerGap, isDoubleTap, clampZoom, afterZoom,
-        markRects, markPlace, MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
+        markRects, markPlace, linkAt, trimCanvasBounds, MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
 
 const A4 = {width: 595, height: 842};
 
@@ -132,4 +132,36 @@ test('확대해도 보고 있던 자리에 그대로 있다', () => {
   assert.equal(home.top, 0);
   assert.equal(home.left, 0, 'a page that fits is not held off to one side');
   assert.deepEqual(afterZoom(), {top: 0, left: 0});
+});
+
+test('in-text figure and superscript citation links are hit-tested with a thumb cushion', () => {
+  const boxes = [
+    {link: {kind: 'figure', id: 'main:1'}, rect: {left: 20, top: 30, width: 8, height: 1.8}},
+    {link: {kind: 'ref', ids: ['ref:1', 'ref:2']}, rect: {left: 50, top: 30, width: 1.2, height: 1.0}}
+  ];
+  assert.equal(linkAt(boxes, {x: 24, y: 31}).link.id, 'main:1');
+  // Slight miss around a tiny superscript still hits cleanly
+  assert.deepEqual(linkAt(boxes, {x: 50.6, y: 31.3}).link.ids, ['ref:1', 'ref:2']);
+  assert.equal(linkAt(boxes, {x: 80, y: 80}), null);
+});
+
+test('trimCanvasBounds trims wasted white PDF margins around figures while sparing full-bleed or blank pages', () => {
+  const makeBuf = (w, h, rect) => {
+    const data = new Uint8ClampedArray(w * h * 4);
+    data.fill(255);
+    if (rect) {
+      for (let y = rect.y; y < rect.y + rect.h; y++) {
+        for (let x = rect.x; x < rect.x + rect.w; x++) {
+          const i = (y * w + x) * 4;
+          data[i] = 20; data[i + 1] = 40; data[i + 2] = 90; data[i + 3] = 255;
+        }
+      }
+    }
+    return data;
+  };
+  const b = trimCanvasBounds(makeBuf(200, 200, {x: 40, y: 50, w: 120, h: 90}), 200, 200, {pad: 8});
+  assert.ok(b, 'crops large white margins around centered figure');
+  assert.ok(b.width < 150 && b.height < 120);
+  assert.equal(trimCanvasBounds(makeBuf(200, 200, {x: 4, y: 4, w: 192, h: 192}), 200, 200, {pad: 8}), null);
+  assert.equal(trimCanvasBounds(makeBuf(200, 200, null), 200, 200, {pad: 8}), null);
 });

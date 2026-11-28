@@ -70,3 +70,17 @@ test('changing a paper twice while offline leaves one change, and notes all of t
   assert.equal(queue.find(w => w.kind === 'status' && w.key === 'A').value, 'reading', 'the last one wins');
   assert.equal(queue.filter(w => w.kind === 'note').length, 2, 'both notes are kept');
 });
+
+test('두 번 그은 줄은 두 개로 남고, 한 번 지우라는 뜻은 하나로 합쳐진다', () => {
+  /* Two highlights on one paper are two highlights: a queue that kept one of them would lose the
+     other on the train. Taking one off is different — it is said about one mark, and saying it
+     twice says nothing more. */
+  let queue = [];
+  queue = mergeQueue(queue, {kind: 'mark', key: 'PDF1:00002|000100|00050', value: {annotationType: 'highlight'}});
+  queue = mergeQueue(queue, {kind: 'mark', key: 'PDF1:00002|000400|00120', value: {annotationType: 'underline'}});
+  queue = mergeQueue(queue, {kind: 'unmark', key: 'M1', value: {key: 'M1'}});
+  queue = mergeQueue(queue, {kind: 'unmark', key: 'M1', value: {key: 'M1'}});
+  assert.equal(queue.filter(w => w.kind === 'mark').length, 2, 'both marks are waiting');
+  assert.equal(queue.filter(w => w.kind === 'unmark').length, 1, 'one mark taken off is one change');
+  assert.deepEqual(queue.map(w => w.kind), ['mark', 'mark', 'unmark']);
+});

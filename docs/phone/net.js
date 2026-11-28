@@ -60,9 +60,11 @@ export async function withRetry(run, {
 export function queueKey(write) { return `${write.kind}:${write.key}`; }
 
 /* One change per kind per paper: marking a paper read and then unread leaves one change, not two
-   fighting each other. A note is different — every note written is its own. */
+   fighting each other. Some are different — every note written is its own, and so is every mark
+   drawn on a page: two highlights on one paper are two highlights, not one that won. */
+export const EACH_ITS_OWN = new Set(['note', 'mark']);
 export function mergeQueue(queue, write) {
-  const out = queue.filter(held => held.kind === 'note' || queueKey(held) !== queueKey(write));
+  const out = queue.filter(held => EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
   out.push(write);
   return out;
 }

@@ -8,6 +8,9 @@
    The arithmetic is kept out of the drawing (fitScale, nearestPage, nearby) so it is checked
    without a canvas. */
 
+import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf} from './marks.js';
+import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems} from './figures.js';
+
 export const MAX_PIXELS = 4e6;   // one page's canvas, about an A4 at 200dpi: iOS gives up well above this
 export const ZOOMS = [1, 1.25, 1.5, 2, 3];
 export const ZOOM_MIN = 1, ZOOM_MAX = 5;
@@ -27,6 +30,60 @@ export function isDoubleTap(previous, tap, {within = 320, slop = 36} = {}) {
   if (!previous) return false;
   return tap.at - previous.at < within &&
          Math.abs(tap.x - previous.x) < slop && Math.abs(tap.y - previous.y) < slop;
+}
+
+/* Find tight non-white content bounds of an RGBA pixel buffer so wasted PDF page margins
+   never shrink figures on mobile or desktop. Crops only when >= minShrink (12%) whitespace
+   is removed while keeping >= 22% width and >= 18% height. */
+export function trimCanvasBounds(data, width, height, {pad = 12, threshold = 246, minShrink = 0.12} = {}) {
+  if (!data || !(width > 32) || !(height > 32) || data.length < width * height * 4) return null;
+  const step = width * height > 1.6e6 ? 3 : 2;
+  let minX = width, minY = height, maxX = -1, maxY = -1;
+  for (let y = 0; y < height; y += step) {
+    const row = y * width * 4;
+    for (let x = 0; x < width; x += step) {
+      const i = row + x * 4;
+      if (data[i + 3] < 20) continue;
+      if (data[i] < threshold || data[i + 1] < threshold || data[i + 2] < threshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) return null;
+  const x0 = Math.max(0, minX - pad), y0 = Math.max(0, minY - pad);
+  const x1 = Math.min(width, maxX + pad + step), y1 = Math.min(height, maxY + pad + step);
+  const cw = x1 - x0, ch = y1 - y0;
+  if (cw < width * 0.22 || ch < height * 0.18) return null;
+  if (cw * ch >= width * height * (1 - minShrink)) return null;
+  return {x: x0, y: y0, width: cw, height: ch};
+}
+
+export function trimCanvas(canvas, opts = {}) {
+  if (!canvas || !(canvas.width > 32) || !(canvas.height > 32)) return false;
+  try {
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx || typeof ctx.getImageData !== 'function') return false;
+    const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const b = trimCanvasBounds(img && img.data, canvas.width, canvas.height, opts);
+    if (!b) return false;
+    const owner = canvas.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!owner || typeof owner.createElement !== 'function') return false;
+    const tmp = owner.createElement('canvas');
+    tmp.width = b.width;
+    tmp.height = b.height;
+    const tctx = tmp.getContext && tmp.getContext('2d');
+    if (!tctx) return false;
+    tctx.drawImage(canvas, b.x, b.y, b.width, b.height, 0, 0, b.width, b.height);
+    canvas.width = b.width;
+    canvas.height = b.height;
+    ctx.clearRect(0, 0, b.width, b.height);
+    ctx.drawImage(tmp, 0, 0);
+    try { tmp.width = tmp.height = 0; } catch (_) {}
+    return true;
+  } catch (_) { return false; }
 }
 
 /* The scale to draw a page at: fit its width to the column, times the reader's zoom, times the
@@ -107,14 +164,37 @@ export function markPlace(annotation) {
     rects: place.rects,
     colour: String(data.annotationColor || '#ffd400'),
     kind: String(data.annotationType || 'highlight'),
-    text: String(data.annotationText || data.annotationComment || '')
+    text: String(data.annotationText || data.annotationComment || ''),
+    /* Which item it is, so a mark under the finger can be taken off again. The phone's own marks
+       are drawn before the server has given them a key, and one of those carries none. */
+    key: String((annotation && annotation.key) || data.key || ''),
+    version: Number((annotation && annotation.version) || data.version || 0)
   };
 }
 
+/* Which in-text link (figure mention or citation) a tap landed on, measured as shares of the page
+   with a touch-friendly vertical cushion so thin superscripts are easy to hit with a thumb. */
+export function linkAt(boxes, {x = 0, y = 0} = {}) {
+  let best = null, area = Infinity;
+  for (const box of boxes || []) {
+    if (!box || !box.rect) continue;
+    const {left, top, width, height} = box.rect;
+    const padX = Math.max(0.5, 1.4 - width / 2);
+    const padY = Math.max(0.4, 1.2 - height / 2);
+    if (x < left - padX || x > left + width + padX || y < top - padY || y > top + height + padY) continue;
+    const size = width * height;
+    if (size < area) { best = box; area = size; }
+  }
+  return best;
+}
+
 export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {}, onZoom = () => {},
+                              onSelect = () => {}, onMarkTap = () => {}, onLinkTap = () => {},
                               maxPixels = MAX_PIXELS} = {}) {
   if (!root) throw new Error('a root is required');
   let doc = null, frames = [], zoom = 1, page = 1, width = 0, density = 1, dead = false;
+  let labels = [];
+  let guide = null;
   const drawn = new Map();   // page number -> {canvas, task, scale}
 
   const measure = () => {
@@ -126,6 +206,9 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     root.textContent = '';
     frames = [];
     measure();
+    // What a page is NUMBERED, which is not what it is counted as: the sidebar on the Mac shows
+    // the printed number, and a paper that opens on page 41 says 41 there.
+    labels = await doc.getPageLabels().catch(() => null) || [];
     for (let n = 1; n <= doc.numPages; n++) {
       const view = await doc.getPage(n).then(p => p.getViewport({scale: 1}));
       const frame = document.createElement('div');
@@ -134,7 +217,26 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       // The shape is known before anything is drawn, so nothing jumps once it is.
       frame.style.aspectRatio = `${view.width} / ${view.height}`;
       root.appendChild(frame);
-      frames.push({n, frame, view});
+      frames.push({n, frame, view, base: 0, boxes: [], linkBoxes: []});
+    }
+    sizeFrames();
+  }
+
+  /* How big a page is drawn, as a multiple of its own PDF units, at zoom 1. The text laid over it
+     is positioned as a share of the page and sized by this one number, so it is measured once
+     here rather than read back from the page on every frame of a pinch — reading it there would
+     be a layout for each page for each finger movement. */
+  function sizeFrames() {
+    for (const slot of frames) {
+      const shown = slot.frame.clientWidth || 0;
+      if (shown > 0 && slot.view.width > 0) slot.base = shown / Math.max(0.001, zoom) / slot.view.width;
+    }
+    sizeText();
+  }
+  function sizeText() {
+    for (const slot of frames) {
+      if (!slot.textLayer || !slot.base) continue;
+      slot.textLayer.style.setProperty('--scale-factor', String(slot.base * zoom));
     }
   }
 
@@ -159,19 +261,206 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       await task.promise;
       if (dead) return;
       slot.frame.textContent = '';
+      slot.textLayer = null;
       slot.frame.appendChild(canvas);
       paintMarks(slot);
       slot.frame.classList.add('ready');
+      layText(slot, pageObject).catch(() => {});
     } catch (error) {
       if (!/cancel/i.test(String(error && error.message))) onStatus({type: 'error', error});
     }
     void css;
   }
 
+  /* The words of the page, invisible, over the picture of them — pdf.js's own text layer. Nothing
+     is read off it: it is there so a finger can take hold of a sentence, which is the one thing a
+     canvas cannot offer. It is built only for the pages that carry a canvas, so a long paper holds
+     three of these and not three hundred.
+
+     The divs in it are placed as a share of the page and sized by --scale-factor, so the layer
+     follows a pinch without being built again; the numbers that are measured against a font come
+     right at the next draw, 140 ms after the fingers lift. */
+  async function layText(slot, pageObject) {
+    if (!pdfjs || typeof pdfjs.TextLayer !== 'function' || dead) return;
+    const container = document.createElement('div');
+    container.className = 'pdf-text';
+    const viewport = pageObject.getViewport({scale: 1});
+    const layer = new pdfjs.TextLayer({
+      /* Flat spans, straight in the container: those are the ones pdf.js places as a share of the
+         page, which is what lets the layer follow a pinch. The marked-content wrappers would put
+         some of them in pixels instead. Unnormalized, as pdf.js's own viewer asks for it — the
+         glyph widths the layer is measured by are the unnormalized ones. */
+      textContentSource: pageObject.streamTextContent({includeMarkedContent: false, disableNormalization: true}),
+      container, viewport
+    });
+    slot.reading = layer;
+    await layer.render();
+    if (dead || slot.reading !== layer || !slot.frame.classList.contains('ready')) { try { layer.cancel(); } catch (_) {} return; }
+    slot.textLayer = container;
+    slot.words = layer.textContentItemsStr.join('');
+    slot.frame.appendChild(container);
+    sizeText();
+    paintLinks(slot);
+  }
+
+  /* Formal-paper cross-links over the page's text layer (Fig. 1A, Extended Data Fig. 2, Table 1,
+     superscript 1–5, bracketed [1–5], author-year citations). Drawn as percentages of the page
+     frame so a pinch carries them smoothly with zero per-frame relayout, and pointer-events:none
+     so long-press text selection stays native everywhere on the page. */
+  function paintLinks(slot) {
+    slot.linkBoxes = [];
+    const old = slot.frame.querySelector('.pdf-links');
+    if (old) old.remove();
+    if (!guide || !slot.textLayer || !slot.frame.classList.contains('ready')) return;
+    if (guide.refPages && guide.refPages.has(slot.n)) return;
+    const figs = guide.figures || [];
+    const refs = guide.references || [];
+    if (!figs.length && !refs.length) return;
+    const frameRect = slot.frame.getBoundingClientRect();
+    if (!frameRect || !(frameRect.width > 10) || !(frameRect.height > 10)) return;
+    const owner = slot.frame.ownerDocument;
+    if (!owner || typeof owner.createRange !== 'function') return;
+
+    // Walk text nodes in the text layer, inserting a virtual space at <br> boundaries so
+    // line-ending words never fuse with the next line's "Fig. 1B".
+    const nodes = [];
+    let raw = '';
+    const walk = node => {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          const val = String(child.nodeValue || '');
+          if (!val) continue;
+          const start = raw.length;
+          raw += val;
+          nodes.push({node: child, start, end: raw.length});
+        } else if (child.nodeType === 1) {
+          if (child.tagName === 'BR') { if (raw && !/\s$/.test(raw)) raw += ' '; }
+          else walk(child);
+        }
+      }
+    };
+    walk(slot.textLayer);
+    if (!nodes.length || !raw) return;
+
+    const norm = normalizeRun(raw);
+    const pointAt = (offset, endSide) => {
+      for (let i = 0; i < nodes.length; i++) {
+        const entry = nodes[i];
+        if (!endSide && offset >= entry.start && offset < entry.end) return {node: entry.node, offset: offset - entry.start};
+        if (endSide && offset > entry.start && offset <= entry.end) return {node: entry.node, offset: offset - entry.start};
+      }
+      return null;
+    };
+    const rectsForRange = (sNorm, eNorm) => {
+      const sRaw = rawOffset(norm.map, sNorm);
+      const eRaw = rawOffset(norm.map, eNorm);
+      const p1 = pointAt(sRaw, false);
+      const p2 = pointAt(eRaw, true);
+      if (!p1 || !p2) return [];
+      try {
+        const range = owner.createRange();
+        range.setStart(p1.node, p1.offset);
+        range.setEnd(p2.node, p2.offset);
+        return [...range.getClientRects()]
+          .filter(r => r && r.width > 1 && r.height > 1)
+          .map(r => ({
+            left: ((r.left - frameRect.left) / frameRect.width) * 100,
+            top: ((r.top - frameRect.top) / frameRect.height) * 100,
+            width: (r.width / frameRect.width) * 100,
+            height: (r.height / frameRect.height) * 100
+          }))
+          .filter(b => b.left >= -1 && b.top >= -1 && b.left + b.width <= 101 && b.top + b.height <= 101 && b.width > 0.2 && b.height > 0.2);
+      } catch (_) { return []; }
+    };
+
+    const placed = [];
+    const overlapsExisting = box => placed.some(p => {
+      const ox = Math.min(p.left + p.width, box.left + box.width) - Math.max(p.left, box.left);
+      const oy = Math.min(p.top + p.height, box.top + box.height) - Math.max(p.top, box.top);
+      return ox > 0 && oy > 0 && (ox * oy) / Math.max(0.01, box.width * box.height) > 0.4;
+    });
+
+    const layer = owner.createElement('div');
+    layer.className = 'pdf-links';
+    const addLinkBoxes = (rects, link) => {
+      for (const box of rects) {
+        if (overlapsExisting(box)) continue;
+        placed.push(box);
+        const bit = owner.createElement('div');
+        if (link.kind === 'ref') bit.className = 'pdf-link ref';
+        else bit.className = 'pdf-link fig';
+        bit.style.cssText = `left:${box.left.toFixed(3)}%;top:${box.top.toFixed(3)}%;width:${box.width.toFixed(3)}%;height:${box.height.toFixed(3)}%`;
+        layer.appendChild(bit);
+        slot.linkBoxes.push({link, rect: box});
+      }
+    };
+
+    if (figs.length) {
+      for (const hit of mentionSpans(norm.text, {tables: true})) {
+        const matched = matchMention(figs, hit);
+        if (!matched) continue;
+        addLinkBoxes(rectsForRange(hit.start, hit.end), {kind: 'figure', id: matched.id, label: hit.text});
+      }
+    }
+
+    if (refs.length) {
+      for (const hit of citationSpans(norm.text, refs)) {
+        addLinkBoxes(rectsForRange(hit.start, hit.end), {kind: 'ref', ids: hit.refIds, label: hit.text});
+      }
+      // Superscript numeric citations (e.g. Nature / bioRxiv / Science: "systems1–5", "BREX)6")
+      const byNum = new Map(refs.filter(r => r.num > 0).map(r => [r.num, r]));
+      const maxNum = refs.reduce((m, r) => Math.max(m, r.num || 0), 0);
+      if (maxNum > 0) {
+        const spans = [...slot.textLayer.querySelectorAll('span:not(.markedContent)')];
+        for (let i = 0; i < spans.length; i++) {
+          const sp = spans[i];
+          const text = normalizeRun(sp.textContent || '').text.trim();
+          if (!text || text.length > 14 || !/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(text)) continue;
+          const r = sp.getBoundingClientRect();
+          if (!r || !(r.width > 1) || !(r.height > 1)) continue;
+          // Look back across up to 4 non-empty spans for a larger/lower baseline body span on the same line
+          let prevText = '', isSup = false;
+          for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
+            const pText = normalizeRun(spans[j].textContent || '').text;
+            if (!pText.trim()) continue;
+            const pr = spans[j].getBoundingClientRect();
+            if (!pr || !(pr.height > 1)) continue;
+            if (!prevText) prevText = pText;
+            const sameBand = Math.abs((r.top + r.height / 2) - (pr.top + pr.height / 2)) < pr.height * 1.15;
+            if (sameBand && r.height < pr.height * 0.88 && (r.bottom < pr.bottom - pr.height * 0.14 || r.top < pr.top - pr.height * 0.06)) {
+              isSup = true;
+              prevText = pText;
+              break;
+            }
+            if (!sameBand) break;
+          }
+          if (!isSup) continue;
+          const nextText = spans[i + 1] ? normalizeRun(spans[i + 1].textContent || '').text : '';
+          if (!isSafeSupContext(text, prevText, maxNum, nextText)) continue;
+          const nums = expandNumericList(text, maxNum).filter(n => byNum.has(n));
+          if (!nums.length) continue;
+          const box = {
+            left: ((r.left - frameRect.left) / frameRect.width) * 100,
+            top: ((r.top - frameRect.top) / frameRect.height) * 100,
+            width: (r.width / frameRect.width) * 100,
+            height: (r.height / frameRect.height) * 100
+          };
+          addLinkBoxes([box], {kind: 'ref', ids: nums.map(n => byNum.get(n).id), label: text});
+        }
+      }
+    }
+
+    if (layer.childNodes.length) {
+      // Keep under .pdf-text (same z-index as .pdf-marks) so long-press selection stays native.
+      slot.frame.insertBefore(layer, slot.textLayer);
+    }
+  }
+
   /* The reader's own marks, laid over the page. They are shares of the page, so they need no
      redrawing when it is zoomed — only when the page itself is drawn again. */
   let marks = new Map();
   function paintMarks(slot) {
+    slot.boxes = [];
     const mine = marks.get(slot.n);
     if (!mine || !mine.length) return;
     const layer = document.createElement('div');
@@ -183,9 +472,25 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
         bit.style.cssText = `left:${box.left}%;top:${box.top}%;width:${box.width}%;height:${box.height}%;--mark:${mark.colour}`;
         if (mark.text) bit.title = mark.text.slice(0, 120);
         layer.appendChild(bit);
+        /* Where each box ended up, kept so a tap can be answered without asking the page: the
+           boxes carry no listeners and take no touches of their own, or they would be between the
+           finger and the words underneath. */
+        slot.boxes.push({mark, rect: box});
       }
     }
     if (layer.childNodes.length) slot.frame.appendChild(layer);
+  }
+
+  /* One page's marks drawn again, without the canvas being drawn again with them. */
+  function repaint(n) {
+    const slot = frames[n - 1];
+    if (!slot) return;
+    const layer = slot.frame.querySelector('.pdf-marks');
+    if (layer) layer.remove();
+    if (!slot.frame.classList.contains('ready')) return;
+    paintMarks(slot);
+    // The words stay on top of the marks, or a highlighted sentence cannot be selected again.
+    if (slot.textLayer) slot.frame.appendChild(slot.textLayer);
   }
 
   function release(n) {
@@ -195,7 +500,11 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     held.canvas.width = held.canvas.height = 0;   // iOS only frees canvas memory when it is emptied
     drawn.delete(n);
     const slot = frames[n - 1];
-    if (slot) { slot.frame.textContent = ''; slot.frame.classList.remove('ready'); }
+    if (!slot) return;
+    // The words go with the picture: a page that is not drawn is not one anybody can select on.
+    if (slot.reading) { try { slot.reading.cancel(); } catch (_) {} }
+    slot.reading = null; slot.textLayer = null; slot.words = ''; slot.linkBoxes = [];
+    slot.frame.textContent = ''; slot.frame.classList.remove('ready');
   }
 
   /* Everything on screen thrown away and drawn again — after a zoom, where every canvas is now
@@ -216,6 +525,94 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     if (at !== page) { page = at; onPage(page, frames.length); }
   };
 
+  /* ---- the words under the finger ---- */
+  /* The page a mark would go on, and where on it. A selection is the phone's own — a long press
+     puts the handles there, which is the gesture a reader of this app already knows — and all that
+     is done here is turning what it covers into the page's own coordinates.
+
+     A mark belongs to ONE page: a selection that runs over the foot of one page and onto the next
+     gives boxes in two frames, and only the first page's are made into a mark. The caller is told
+     that is what happened rather than left to wonder where the rest went. */
+  const labelOf = n => String((labels && labels[n - 1]) || n);
+  function readSelection() {
+    let picked = null;
+    try { picked = root.ownerDocument && root.ownerDocument.getSelection ? root.ownerDocument.getSelection() : null; }
+    catch (_) { return null; }
+    if (!picked || picked.isCollapsed || !picked.rangeCount) return null;
+    let range = null;
+    try { range = picked.getRangeAt(0); } catch (_) { return null; }
+    if (!range || !root.contains(range.commonAncestorContainer)) return null;
+    const words = markText(String(picked.toString() || ''));
+    if (!words) return null;
+    const boxes = [...range.getClientRects()].filter(r => r && r.width > 0.5 && r.height > 0.5);
+    if (!boxes.length) return null;
+    const pages = [];
+    for (const slot of frames) {
+      if (!slot.textLayer) continue;
+      const frame = slot.frame.getBoundingClientRect();
+      const mine = boxes.filter(r => {
+        const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        return x >= frame.left && x <= frame.right && y >= frame.top && y <= frame.bottom;
+      });
+      if (mine.length) pages.push({slot, frame, rects: mine});
+    }
+    if (!pages.length) return null;
+    const first = pages[0];
+    const rects = tidyRects(toPdfRects({frame: first.frame, rects: first.rects, view: first.slot.view}));
+    if (!rects.length) return null;
+    const near = first.rects.reduce((all, r) => ({
+      left: Math.min(all.left, r.left), right: Math.max(all.right, r.right),
+      top: Math.min(all.top, r.top), bottom: Math.max(all.bottom, r.bottom)
+    }), {left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity});
+    return {
+      page: first.slot.n, pageIndex: first.slot.n - 1, pageLabel: labelOf(first.slot.n),
+      text: words, rects, pageHeight: pageHeightOf(first.slot.view),
+      offset: offsetIn(first.slot.words || '', words),
+      spans: pages.length > 1, at: near
+    };
+  }
+
+  /* Which of the reader's own marks a tap landed on. The boxes carry no listeners and take no
+     touches: they lie over the words, and one that answered a touch would be between the finger
+     and the sentence it is trying to take hold of. */
+  function markUnder(x, y) {
+    for (const slot of frames) {
+      if (!slot.boxes || !slot.boxes.length) continue;
+      const frame = slot.frame.getBoundingClientRect();
+      if (!frame.width || !frame.height) continue;
+      if (x < frame.left || x > frame.right || y < frame.top || y > frame.bottom) continue;
+      const hit = markAt(slot.boxes, {x: ((x - frame.left) / frame.width) * 100, y: ((y - frame.top) / frame.height) * 100});
+      if (hit) return {mark: hit.mark, page: slot.n, at: {left: x - 1, right: x + 1, top: y - 1, bottom: y + 1}};
+    }
+    return null;
+  }
+
+  /* Which in-text link (figure mention or citation) a tap landed on. */
+  function linkUnder(x, y) {
+    for (const slot of frames) {
+      if (!slot.linkBoxes || !slot.linkBoxes.length) continue;
+      const frame = slot.frame.getBoundingClientRect();
+      if (!frame.width || !frame.height) continue;
+      if (x < frame.left || x > frame.right || y < frame.top || y > frame.bottom) continue;
+      const hit = linkAt(slot.linkBoxes, {x: ((x - frame.left) / frame.width) * 100, y: ((y - frame.top) / frame.height) * 100});
+      if (hit) return {link: hit.link, page: slot.n, at: {left: x - 1, right: x + 1, top: y - 1, bottom: y + 1}};
+    }
+    return null;
+  }
+
+  let sayingSelection = null, saidSelection = false;
+  const onSelectionChange = () => {
+    clearTimeout(sayingSelection);
+    // The handles are dragged a character at a time; the bar is told once the finger has stopped.
+    sayingSelection = setTimeout(() => {
+      const picked = readSelection();
+      if (!picked && !saidSelection) return;
+      saidSelection = !!picked;
+      onSelect(picked);
+    }, 90);
+  };
+  try { root.ownerDocument.addEventListener('selectionchange', onSelectionChange); } catch (_) {}
+
   let waiting = false;
   const onScroll = () => {
     if (waiting) return;
@@ -225,11 +622,14 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   root.addEventListener('scroll', onScroll, {passive: true});
 
   /* ---- the fingers ---- */
-  let pinch = null, lastTap = null, settle = null;
+  let pinch = null, lastTap = null, settle = null, touchStartAt = null, lastLinkTouch = 0;
   const onTouchStart = event => {
     if (event.touches && event.touches.length === 2) {
       pinch = {gap: fingerGap(event.touches), zoom};
+      touchStartAt = null;
       clearTimeout(settle);
+    } else if (event.touches && event.touches.length === 1) {
+      touchStartAt = {x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now()};
     }
   };
   const onTouchMove = event => {
@@ -247,13 +647,32 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     }
     const touch = event.changedTouches && event.changedTouches[0];
     if (!touch || (event.touches && event.touches.length)) return;
+    const started = touchStartAt;
+    touchStartAt = null;
     const tap = {at: Date.now(), x: touch.clientX, y: touch.clientY};
+    const quickTap = !started || (Math.hypot(tap.x - started.x, tap.y - started.y) < 12 && tap.at - started.at < 400);
+    // An in-text figure or citation link wins over marks and double-tap zoom on a clean tap.
+    if (quickTap && !readSelection()) {
+      const linkHit = linkUnder(tap.x, tap.y);
+      if (linkHit) { lastTap = null; lastLinkTouch = tap.at; onLinkTap(linkHit.link, linkHit); return; }
+    }
+    /* A tap on a mark the reader already made is about that mark, not about zooming: it is the
+       only way to take one off again on a phone, so it wins over the double tap. */
+    const hit = markUnder(tap.x, tap.y);
+    if (hit) { lastTap = null; onMarkTap(hit.mark, hit); return; }
     if (isDoubleTap(lastTap, tap)) { api.setZoom(zoom > 1.01 ? 1 : 2); lastTap = null; }
     else lastTap = tap;
+  };
+  // Trackpad / mouse click on iPad or Mac Safari: answer link taps cleanly without double-firing touch.
+  const onClick = event => {
+    if (Date.now() - lastLinkTouch < 600 || readSelection()) return;
+    const linkHit = linkUnder(event.clientX, event.clientY);
+    if (linkHit) { onLinkTap(linkHit.link, linkHit); return; }
   };
   root.addEventListener('touchstart', onTouchStart, {passive: true});
   root.addEventListener('touchmove', onTouchMove, {passive: false});
   root.addEventListener('touchend', onTouchEnd, {passive: true});
+  root.addEventListener('click', onClick);
 
   const api = {
     async open(bytes, options = {}) {
@@ -298,6 +717,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       } : null;
       zoom = next;
       root.style.setProperty('--pdf-zoom', String(zoom));
+      sizeText();   // arithmetic, not a measurement: a pinch must not cost a layout per frame
       onZoom(zoom);
       if (draw) redraw();
       if (held && slot) {
@@ -319,23 +739,115 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
         if (!marks.has(place.page)) marks.set(place.page, []);
         marks.get(place.page).push(place);
       }
-      for (const slot of frames) {
-        const layer = slot.frame.querySelector('.pdf-marks');
-        if (layer) layer.remove();
-        if (slot.frame.classList.contains('ready')) paintMarks(slot);
-      }
+      for (const slot of frames) repaint(slot.n);
       return marks.size;
     },
     page: () => page,
     pages: () => frames.length,
-    resize() { measure(); redraw(); },
+    /* What a page is numbered, which is what Zotero writes beside a mark. */
+    label: n => labelOf(n),
+    /* What the reader has hold of, asked for rather than waited for: the bar's buttons work from
+       this, so a mark is made from the selection as it is at the moment the button is pressed. */
+    selection: () => readSelection(),
+    clearSelection() {
+      try { const picked = root.ownerDocument.getSelection(); if (picked) picked.removeAllRanges(); } catch (_) {}
+      saidSelection = false;
+    },
+    /* A mark the reader has just made, drawn before the server has answered. */
+    addMark(annotation) {
+      const place = markPlace(annotation);
+      if (!place || !place.rects.length) return 0;
+      if (!marks.has(place.page)) marks.set(place.page, []);
+      marks.get(place.page).push(place);
+      repaint(place.page);
+      return place.page;
+    },
+    /* And one taken off. A mark the server never took has no key; it is dropped by its place. */
+    dropMark(key) {
+      let gone = 0;
+      for (const [page, list] of marks) {
+        const left = list.filter(mark => !(key && mark.key === key));
+        if (left.length === list.length) continue;
+        gone += list.length - left.length;
+        marks.set(page, left);
+        repaint(page);
+      }
+      return gone;
+    },
+    /* Paper guide (figures, tables, references) for in-text links: painted immediately on ready pages. */
+    setGuide(nextGuide) {
+      guide = nextGuide || null;
+      for (const slot of frames) paintLinks(slot);
+    },
+    /* Extract line-grouped text from every page of the open PDF + page aspect sizes + PDF bookmarks. */
+    async extractTexts() {
+      const pages = new Map();
+      const pageSizes = new Map();
+      const bookmarks = [];
+      if (!doc || dead) return {pages, pageSizes, bookmarks};
+      for (let n = 1; n <= doc.numPages; n++) {
+        if (dead || !doc) return {pages, pageSizes, bookmarks};
+        try {
+          const p = await doc.getPage(n);
+          const view = typeof p.getViewport === 'function' ? p.getViewport({scale: 1}) : {width: 612, height: 792};
+          if (view && view.width > 0 && view.height > 0) pageSizes.set(n, {width: view.width, height: view.height});
+          const content = await p.getTextContent();
+          pages.set(n, orderPageItems((content && content.items) || [], view && view.width));
+        } catch (_) {}
+      }
+      try {
+        const raw = typeof doc.getOutline === 'function' ? await doc.getOutline() : null;
+        const walkOutline = async (items, level) => {
+          for (const entry of items || []) {
+            if (dead || !doc) return;
+            let pageNum = 0;
+            try {
+              const dest = typeof entry.dest === 'string' ? await doc.getDestination(entry.dest) : entry.dest;
+              if (Array.isArray(dest) && dest[0]) {
+                const idx = await doc.getPageIndex(dest[0]);
+                if (Number.isFinite(idx)) pageNum = idx + 1;
+              }
+            } catch (_) {}
+            if (entry && entry.title && pageNum >= 1) bookmarks.push({heading: String(entry.title), page: pageNum, level});
+            if (entry && Array.isArray(entry.items) && entry.items.length) await walkOutline(entry.items, level + 1);
+          }
+        };
+        if (Array.isArray(raw) && raw.length) await walkOutline(raw, 1);
+      } catch (_) {}
+      return {pages, pageSizes, bookmarks};
+    },
+    /* Render a single page cleanly into an offscreen/preview canvas (thumbnails, pinned split, lightbox). */
+    async renderPageTo(n, canvas, {maxWidth = 900, maxPixels: cap = MAX_PIXELS, trim = false} = {}) {
+      if (!doc || !canvas || dead) return false;
+      const num = Math.max(1, Math.min(doc.numPages, Math.round(Number(n) || 1)));
+      try {
+        const pageObject = await doc.getPage(num);
+        if (dead) return false;
+        const view = pageObject.getViewport({scale: 1});
+        const dpr = Math.min(2, (typeof devicePixelRatio === 'number' && devicePixelRatio) || 1);
+        const {canvas: scale} = fitScale(view, maxWidth, {zoom: 1, density: dpr, maxPixels: cap});
+        const viewport = pageObject.getViewport({scale});
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        const ctx = canvas.getContext('2d', {alpha: false});
+        if (!ctx) return false;
+        await pageObject.render({canvasContext: ctx, viewport}).promise;
+        if (!dead && trim) trimCanvas(canvas, {pad: Math.max(10, Math.round(8 * dpr))});
+        return !dead;
+      } catch (_) { return false; }
+    },
+    resize() { measure(); redraw(); sizeFrames(); },
     destroy() {
       dead = true;
+      guide = null;
       clearTimeout(settle);
+      clearTimeout(sayingSelection);
+      try { root.ownerDocument.removeEventListener('selectionchange', onSelectionChange); } catch (_) {}
       root.removeEventListener('scroll', onScroll);
       root.removeEventListener('touchstart', onTouchStart);
       root.removeEventListener('touchmove', onTouchMove);
       root.removeEventListener('touchend', onTouchEnd);
+      root.removeEventListener('click', onClick);
       for (const n of [...drawn.keys()]) release(n);
       try { doc && doc.destroy(); } catch (_) {}
       doc = null; frames = []; root.textContent = '';
