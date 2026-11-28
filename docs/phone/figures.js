@@ -1484,5 +1484,7 @@ export function majorSectionsOf(article, guide) {
   if (refs.length) {
     push({id: 'jump-refs', kind: 'refs', label: 'References', page: refs[0].page || 1, targetId: ''});
   }
-  return out;
+  // Keep exact reading order even when a section came from PDF outline fallback (abstract first, refs last).
+  const rank = x => (x.kind === 'abstract' ? 0 : x.kind === 'refs' ? 2 : 1);
+  return out.sort((a, b) => (rank(a) - rank(b)) || ((a.page || 1) - (b.page || 1)));
 }
