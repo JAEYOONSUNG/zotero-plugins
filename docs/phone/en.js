@@ -182,6 +182,13 @@ export default {
   '읽기 모드로 보기': 'Read in reader mode',
   '이 PDF는 텍스트가 없어 원본 PDF로 보여 줍니다': 'This PDF has no extractable text, showing the original PDF',
   '본문에서 직접 언급되지 않은 그림': 'Additional figures',
+  '그림 바로가기': 'Quick figures',
+  '그림·참고문헌 정리 중…': 'Preparing figures & references…',
+  '연구팀 소속': 'Affiliations',
+  '교신': 'Corr.',
+  '외 {0}': '+{0}',
+  '소속 불러오는 중…': 'Loading affiliations…',
+  '소속 정보를 찾지 못했습니다': 'No affiliations found',
 
   /* ---- settings ---- */
   '설정': 'Settings',

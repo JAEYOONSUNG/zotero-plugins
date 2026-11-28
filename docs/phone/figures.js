@@ -169,6 +169,19 @@ export function matchMention(items, hit) {
   return null;
 }
 
+export function shortFigLabel(fig) {
+  if (!fig) return '';
+  const code = fig.code || (fig.number > 0 ? String(fig.number) : '');
+  if (fig.group === 'table') {
+    if (/^table:ext:/i.test(fig.id || '')) return code ? `Ext. Tab. ${code}` : (fig.label || 'Table');
+    if (/^table:supp:/i.test(fig.id || '')) return code ? `Tab. ${code}` : (fig.label || 'Table');
+    return code ? `Table ${code}` : (fig.label || 'Table');
+  }
+  if (fig.group === 'extended') return code ? `Ext. ${code}` : (fig.label || 'Ext.');
+  if (fig.group === 'supp') return code ? `Fig. ${/^S/i.test(code) ? code : 'S' + code}` : (fig.label || 'Supp.');
+  return code ? `Fig. ${code}` : (fig.label || 'Fig.');
+}
+
 export function stepTo(items, held, delta) {
   const list = items || [];
   if (!list.length) return null;
@@ -322,7 +335,7 @@ export function citationSpans(text, refs) {
 }
 
 /* ---- Whole-paper guide extraction from PDF page texts + optional readable() structure ------- */
-const REF_HEAD_RE = /^\s*(?:\d{1,5}\s+)?(?:\d+\.?\s*)?(references?|bibliography|literature cited|works cited)\s*:?\s*$/i;
+const REF_HEAD_RE = /^\s*(?:\d{1,5}\s+)?(?:\d+\.?\s*)?(references?(?:\s+and\s+notes)?|bibliography|literature cited|works cited)\s*:?\s*$/i;
 const BACK_STOP_RE = /^\s*(?:\d{1,5}\s+)?(?:\d+\.?\s*)?(methods?|materials and methods|extended data|supplementary (?:information|figures?|tables?|material)|figure legends?|figures?|tables?|acknowledg?ements?|author contributions?)\s*:?\s*$/i;
 const SECTION_HEAD_RE = /^\s*(?:\d{1,5}\s+)?(?:(?:\d+(?:\.\d+){0,2}|[IVX]+)[.)]?\s+)?(abstract|introduction|background|results?(?:\s+and\s+discussion)?|discussion|conclusions?|methods?|materials\s+and\s+methods|experimental(?:\s+procedures)?|references?|bibliography|acknowledg?ements?|extended\s+data|supplementary\s+(?:information|material))\s*:?\s*$/i;
 
@@ -430,16 +443,26 @@ export function extractPaperGuide(pageTexts, {readablePaper = null, bookmarks = 
   const firstRefPage = refPages.size ? Math.min(...refPages) : 0;
   const lastBody = firstRefPage > 1 ? firstRefPage - 1 : Math.max(0, Math.floor(pages.length * 0.65));
 
-  const capRe = /(?:^|\s)(?:\d{1,5}\s+)?((?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:figure|fig\.|table)\s*(?:S?\d{1,3}))\s*([|.:–—])\s+([^]{12,700}?)(?=\s+(?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:figure|fig\.|table)\s*(?:S?\d{1,3})\s*[|.:–—]|$)/gi;
   for (const {page, text} of pages) {
     if (refPages.has(page)) continue;
-    const blocks = text.split(/\n\s*\n/).map(b => b.replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const rawBlocks = text.split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
     const pageHits = [];
-    for (const cleaned of blocks) {
-      capRe.lastIndex = 0;
-      let m;
-      while ((m = capRe.exec(cleaned))) {
-        const candidate = parseCaptionText(`${m[1]} ${m[2]} ${m[3]}`, page);
+    for (const block of rawBlocks) {
+      const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
+      const chunks = [];
+      let cur = '';
+      for (const line of lines) {
+        if (CAPTION_HEAD_RE.test(line)) {
+          if (cur) chunks.push(cur);
+          cur = line;
+        } else if (cur) {
+          cur += ' ' + line;
+        }
+      }
+      if (cur) chunks.push(cur);
+      for (const chunk of chunks) {
+        const cleaned = chunk.replace(/\s+/g, ' ').trim();
+        const candidate = parseCaptionText(cleaned.length > 900 ? `${cleaned.slice(0, 899)}…` : cleaned, page);
         if (!candidate) continue;
         pageHits.push(candidate);
       }
@@ -1252,4 +1275,143 @@ export function tokenizeParagraph(text, guide) {
   }
   if (cursor < source.length) tokens.push({type: 'text', text: source.slice(cursor)});
   return tokens;
+}
+
+/* ---- Research Team Affiliations (OpenAlex JSON + Page-1 Fulltext Fallback) ------------------ */
+const COUNTRY_HINTS = [
+  [/\b(?:united states(?: of america)?|u\.?s\.?a\.?)\b/i, 'US'],
+  [/\b(?:united kingdom|u\.?k\.?|(?<!new\s+)england|scotland|wales|northern ireland)\b/i, 'GB'],
+  [/\b(?:south korea|republic of korea|korea)\b/i, 'KR'],
+  [/\b(?:germany|deutschland)\b/i, 'DE'],
+  [/\bfrance\b/i, 'FR'],
+  [/\bjapan\b/i, 'JP'],
+  [/\b(?:china|p\.?r\.?\s*china)\b/i, 'CN'],
+  [/\bswitzerland\b/i, 'CH'],
+  [/\bisrael\b/i, 'IL'],
+  [/\bcanada\b/i, 'CA'],
+  [/\baustralia\b/i, 'AU'],
+  [/\b(?:netherlands|the netherlands)\b/i, 'NL'],
+  [/\bsweden\b/i, 'SE'],
+  [/\bdenmark\b/i, 'DK'],
+  [/\bspain\b/i, 'ES'],
+  [/\bitaly\b/i, 'IT'],
+  [/\bsingapore\b/i, 'SG'],
+  [/\bindia\b/i, 'IN'],
+  [/\bbelgium\b/i, 'BE'],
+  [/\baustria\b/i, 'AT'],
+  [/\bnorway\b/i, 'NO'],
+  [/\bfinland\b/i, 'FI'],
+  [/\bbrazil\b/i, 'BR'],
+  [/\bireland\b/i, 'IE'],
+  [/\btaiwan\b/i, 'TW']
+];
+const AFF_INST_RE = /\b(?:university|universit[éä]|institute|institut|department|school|centre|center|laborator(?:y|ies)|hospital|college|faculty|division|consortium|biolabs|labs|medical|biosciences|biochemistry|biology|genetics|microbiology|chemistry|engineering|academy|clinic|mrc|cnrs|inserm|max planck|eth|embl|mit|caltech|scripps|broad|sanger|pasteur|weizmann|riken|kaist|postech)\b/i;
+const AFF_STOP_RE = /^\s*(?:abstract|summary|introduction|background|keywords?|key words|significance|highlights|correspondence|communicating authors?|\*\s*correspond|#\s*these authors|these authors contributed|present address|e-?mail|received|accepted)\b/i;
+const AFF_SKIP_RE = /\b(?:biorxiv preprint|medrxiv preprint|copyright holder|all rights reserved|creative commons|cc-by|not certified by peer review|https?:\/\/doi\.org)\b|[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i;
+
+function inferCountry(line) {
+  for (const [re, code] of COUNTRY_HINTS) if (re.test(line)) return code;
+  return '';
+}
+
+export function extractAffiliationsFromText(fulltext) {
+  const firstPage = String(fulltext || '').split('\f')[0] || '';
+  if (!firstPage.trim()) return [];
+  const rawLines = firstPage.replace(/\r/g, '').split('\n').map(l => l.trim());
+  const chunks = [];
+  let cur = '';
+  let inAffBlock = false;
+  const flush = () => {
+    const cleaned = cur.replace(/https?:\/\/\S+/g, '').replace(/\s+,/g, ',').replace(/\s{2,}/g, ' ').replace(/[.,;\s]+$/, '').trim();
+    if (cleaned.length >= 12 && cleaned.length <= 280 && AFF_INST_RE.test(cleaned) && !AFF_SKIP_RE.test(cleaned)) {
+      chunks.push(cleaned);
+    }
+    cur = '';
+  };
+  for (const raw of rawLines) {
+    if (!raw) { if (cur && cur.length > 40) flush(); continue; }
+    if (AFF_SKIP_RE.test(raw)) { flush(); continue; }
+    // Stop once we reach Abstract/Introduction/footnote markers after collecting affiliations
+    if (AFF_STOP_RE.test(raw)) {
+      flush();
+      if (chunks.length || /^(?:abstract|summary|introduction)\b/i.test(raw)) break;
+      continue;
+    }
+    // Catch "Affiliations" heading even with corrupt ffi ligature (e.g. "AƯiliations")
+    if (/^a.{1,4}iliations?:?$/i.test(raw)) { flush(); inAffBlock = true; continue; }
+    // Numbered affiliation start: "1DNA-Protein...", "2 Department of...", "3. School of..."
+    const numStart = /^(\d{1,2})[.)]?\s*([A-Z\u00C0-\u024F].*)$/.exec(raw);
+    if (numStart && (inAffBlock || AFF_INST_RE.test(numStart[2]) || Number(numStart[1]) <= 15)) {
+      const rest = numStart[2].trim();
+      // Ignore author lines like "12 Shaw..." or margin line numbers on prose
+      if (rest.length >= 8 && !/^[\p{Lu}\p{L}'-]+\s+[\p{Lu}]\.\s*[\p{Lu}]/u.test(rest)) {
+        if (inAffBlock || AFF_INST_RE.test(rest)) {
+          flush();
+          inAffBlock = true;
+          cur = rest;
+          continue;
+        }
+      }
+    }
+    if (cur) {
+      // Continuation line of the current numbered affiliation
+      if (/^[†‡§¶#*]\s*/.test(raw) || /^\d{1,4}$/.test(raw)) { flush(); continue; }
+      cur += ' ' + raw;
+    } else if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && raw.length >= 16 && raw.length <= 220) {
+      cur = raw;
+    }
+  }
+  flush();
+
+  const seen = new Set();
+  const out = [];
+  for (const text of chunks) {
+    const key = text.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const c = inferCountry(text);
+    out.push(c ? {n: text, c} : {n: text});
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function parseOpenAlexAffiliations(work) {
+  const list = Array.isArray(work && work.authorships) ? work.authorships : [];
+  if (!list.length) return [];
+  const byName = new Map();
+  for (const a of list) {
+    if (!a || typeof a !== 'object') continue;
+    const lead = !!a.is_corresponding;
+    const rawName = String((a.author && a.author.display_name) || a.raw_author_name || '').trim();
+    const surname = rawName ? rawName.split(/\s+/).slice(-1)[0] : '';
+    const insts = Array.isArray(a.institutions) && a.institutions.length
+      ? a.institutions
+      : (Array.isArray(a.raw_affiliation_strings) ? a.raw_affiliation_strings.map(s => ({display_name: s})) : []);
+    for (const inst of insts) {
+      const name = String((inst && (inst.display_name || inst.institution)) || '').replace(/\s+/g, ' ').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      const cc = String((inst && inst.country_code) || inferCountry(name) || '').trim().toUpperCase();
+      let rec = byName.get(key);
+      if (!rec) {
+        rec = {n: name.slice(0, 120), c: /^[A-Z]{2}$/.test(cc) ? cc : '', l: 0, count: 0, who: []};
+        byName.set(key, rec);
+      }
+      rec.count += 1;
+      if (lead) rec.l = 1;
+      if (!rec.c && /^[A-Z]{2}$/.test(cc)) rec.c = cc;
+      if (surname && !rec.who.includes(surname) && rec.who.length < 4) rec.who.push(surname);
+    }
+  }
+  return [...byName.values()]
+    .sort((a, b) => (b.l - a.l) || (b.count - a.count) || a.n.localeCompare(b.n))
+    .slice(0, 10)
+    .map(r => {
+      const entry = {n: r.n};
+      if (r.c) entry.c = r.c;
+      if (r.l) entry.l = 1;
+      if (r.who.length) entry.who = r.who;
+      return entry;
+    });
 }

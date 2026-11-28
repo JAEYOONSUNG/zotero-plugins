@@ -23,14 +23,15 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
         inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY} from './files.js';
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
-import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo} from './figures.js';
+import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
+        extractAffiliationsFromText, parseOpenAlexAffiliations} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v30';
+export const BUILD = 'nonmun-v31';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -1746,6 +1747,55 @@ function leftDetail() {
   requestAnimationFrame(() => { $('list').scrollTop = state.at || 0; });
 }
 
+const affCache = new Map();
+async function resolveAffiliations(item) {
+  if (!item) return [];
+  if (affCache.has(item.key)) return affCache.get(item.key);
+  const fact = factsFor(item.key);
+  if (fact && Array.isArray(fact.affs) && fact.affs.length) {
+    affCache.set(item.key, fact.affs);
+    return fact.affs;
+  }
+  let found = [];
+  const doi = clean(item.data && item.data.DOI);
+  if (doi && typeof fetch === 'function') {
+    try {
+      const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}?select=authorships`;
+      const res = await fetch(url, {headers: {Accept: 'application/json'}});
+      if (res && res.ok) {
+        const json = await res.json().catch(() => null);
+        found = parseOpenAlexAffiliations(json);
+      }
+    } catch (_) {}
+  }
+  if (!found.length) {
+    try {
+      const {text} = await bodyToRead(item);
+      if (text) found = extractAffiliationsFromText(text);
+    } catch (_) {}
+  }
+  if (found.length) affCache.set(item.key, found);
+  return found;
+}
+
+function renderAffiliationRows(list, panel) {
+  panel.textContent = '';
+  if (!list || !list.length) {
+    el('p', {class: 'muted small', text: '소속 정보를 찾지 못했습니다'}, panel);
+    return;
+  }
+  for (const a of list) {
+    const row = el('div', {class: 'aff-row'}, panel);
+    const flag = flagOf(a.c);
+    if (flag) el('span', {class: 'aff-flag', text: flag, 'aria-hidden': 'true'}, row);
+    const col = el('div', {class: 'aff-body'}, row);
+    const top = el('div', {class: 'aff-name'}, col);
+    el('span', {text: a.n}, top);
+    if (a.l) el('span', {class: 'aff-lead', text: '교신'}, top);
+    if (Array.isArray(a.who) && a.who.length) el('p', {class: 'aff-who', text: a.who.join(' · ')}, col);
+  }
+}
+
 async function openDetail(key) {
   const item = state.items.find(x => x.key === key);
   if (!item) return;
@@ -1793,6 +1843,39 @@ async function openDetail(key) {
   bib.addEventListener('click', async () => {
     try { await navigator.clipboard.writeText(bibtexOf(item)); toast('BibTeX를 복사했습니다'); }
     catch (_) { toast('복사하지 못했습니다'); }
+  });
+
+  // Expandable research team affiliations right inside the title card.
+  const knownAffs = (factsFor(key) && Array.isArray(factsFor(key).affs) && factsFor(key).affs.length)
+    ? factsFor(key).affs : (affCache.get(key) || []);
+  const affBox = el('div', {class: 'aff-box'}, head);
+  const affBtn = el('button', {class: 'aff-toggle', type: 'button', 'aria-expanded': 'false'}, affBox);
+  el('span', {class: 'aff-label', text: '연구팀 소속'}, affBtn);
+  const affPrev = el('span', {class: 'aff-preview'}, affBtn);
+  const paintAffPreview = list => {
+    if (!list || !list.length) { affPrev.textContent = ''; return; }
+    const first = `${flagOf(list[0].c) ? flagOf(list[0].c) + ' ' : ''}${list[0].n}`;
+    affPrev.textContent = list.length > 1 ? `${first} ${T('외 {0}', list.length - 1)}` : first;
+  };
+  paintAffPreview(knownAffs);
+  el('span', {class: 'aff-chev', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>'}, affBtn);
+  const affPanel = el('div', {class: 'aff-panel', hidden: true}, affBox);
+  let affLoaded = false;
+  affBtn.addEventListener('click', async () => {
+    const open = affPanel.hidden;
+    affPanel.hidden = !open;
+    affBtn.setAttribute('aria-expanded', String(open));
+    if (!open || affLoaded) return;
+    affLoaded = true;
+    if (knownAffs.length) {
+      renderAffiliationRows(knownAffs, affPanel);
+      return;
+    }
+    affPanel.textContent = '';
+    el('p', {class: 'muted small', text: '소속 불러오는 중…'}, affPanel);
+    const list = await resolveAffiliations(item);
+    paintAffPreview(list);
+    renderAffiliationRows(list, affPanel);
   });
 
   // Listening to the paper: the text Zotero indexed, body only.
@@ -3059,7 +3142,8 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                artObserver: null, renderedFigs: new Set(), figQueue: [], figBusy: false, pdfError: false,
                // Figures/tables, references and outline extracted from the open PDF.
                guide: null, guideLoading: false, navTab: 'figs', navQuery: '',
-               pins: [], activePin: null, lbFig: null, lbZoom: 1, thumbRendered: new Set()};
+               pins: [], activePin: null, lbFig: null, lbZoom: 1, thumbRendered: new Set(),
+               lbOpenedAt: 0, pinOpenedAt: 0, activeCiteKey: '', activeSection: '', artLastTop: 0};
 
 export function paperViewMode(held) {
   return held === 'pdf' ? 'pdf' : 'read';
@@ -3097,10 +3181,12 @@ function showPaperMessage(on) {
     $('paper-view').hidden = true;
     $('paper-article').hidden = true;
     $('paper-progress').hidden = true;
+    $('paper-strip').hidden = true;
   } else {
     $('paper-article').hidden = paper.viewMode !== 'read';
     $('paper-view').hidden = paper.viewMode === 'read';
     $('paper-progress').hidden = paper.viewMode !== 'read';
+    renderPaperStrip();
   }
 }
 
@@ -3122,10 +3208,13 @@ function leftPaper() {
   paper.bytes = null;   // it is in IndexedDB; holding it in memory too is just weight
   paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.articlePage = 1; paper.pdfError = false;
   paper.guide = null; paper.guideLoading = false; paper.pins = []; paper.activePin = null; paper.lbFig = null;
+  paper.lbOpenedAt = 0; paper.pinOpenedAt = 0; paper.activeCiteKey = ''; paper.activeSection = ''; paper.artLastTop = 0;
   paper.thumbRendered.clear();
   $('paper-view').classList.remove('with-player');
   $('paper-article').classList.remove('with-player');
   $('paper-article').textContent = '';
+  $('paper-strip').hidden = true;
+  $('paper-strip').textContent = '';
   if (listen.player && $('listen').hidden) listen.player.stop();
   holdScreen(false);
 }
@@ -3138,6 +3227,7 @@ async function openPaper(item, {at = 0} = {}) {
   paper.attachment = null;
   paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.pdfError = false;
   paper.guide = null; paper.guideLoading = false; paper.pins = []; paper.activePin = null; paper.lbFig = null;
+  paper.lbOpenedAt = 0; paper.pinOpenedAt = 0; paper.activeCiteKey = ''; paper.activeSection = ''; paper.artLastTop = 0;
   paper.navQuery = ''; paper.thumbRendered.clear();
   paper.viewMode = paperViewMode(localStorage.getItem(KEYS.paperMode));
   paper.initialPage = at > 0 ? at : Number(localStorage.getItem(KEYS.page + item.key)) || 1;
@@ -3164,6 +3254,8 @@ async function openPaper(item, {at = 0} = {}) {
   $('paper-title').textContent = clean(item.data.title) || '논문';
   $('paper-view').textContent = '';
   $('paper-article').textContent = '';
+  $('paper-strip').hidden = true;
+  $('paper-strip').textContent = '';
   $('paper-view').classList.remove('with-player');
   $('paper-article').classList.remove('with-player');
   $('paper-count').textContent = '';
@@ -3207,12 +3299,12 @@ async function openPaper(item, {at = 0} = {}) {
       /* A tap on an in-text Fig. / Table / Reference citation link opens the pinned figure or citation popover. */
       onLinkTap: (link) => { markTapped = Date.now(); handlePaperLinkTap(link); }
     });
-    await paper.viewer.open(bytes.slice(0), PDF_ASSETS);   // pdf.js takes the buffer over; the kept copy must survive
+    await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: paper.viewMode === 'read'});   // pdf.js takes the buffer over; the kept copy must survive
     paper.bytes = bytes;
     // The marks go on after the pages exist to put them on; they may have arrived while it loaded.
     if (paper.marks.length) paper.viewer.setMarks(paper.marks);
     const back = paper.initialPage;
-    if (back > 1) paper.viewer.goto(back);
+    if (paper.viewMode === 'pdf' && back > 1) paper.viewer.goto(back);
     // Extract figures, tables, references, outline & mobile-readable article asynchronously.
     buildPaperGuide(item).catch(() => {});
     /* A gesture nobody knows about is a gesture nobody has, and a long press on a PDF has never
@@ -3243,6 +3335,7 @@ function reportPaperPage(n, total) {
     localStorage.setItem(KEYS.page + paper.item.key, String(page));
     if (pages) localStorage.setItem(KEYS.of + paper.item.key, String(pages));
   }
+  highlightNearStripFigures();
 }
 
 /* The player on the PDF screen: the same one the transcript uses, so a paper carries on from
@@ -3653,6 +3746,14 @@ function updateArticlePageFromScroll() {
     artScrollWait = false;
     const host = $('paper-article');
     if (!host || host.hidden || !paper.article) return;
+    const nowTop = host.scrollTop || 0;
+    const prevTop = paper.artLastTop || 0;
+    paper.artLastTop = nowTop;
+    // Scrolling back to the top or upward deliberately restores the paper bar out of bare mode.
+    if ($('paper').classList.contains('bare') && (nowTop <= 20 || (prevTop - nowTop) > 72)) {
+      $('paper').classList.remove('bare');
+      showPageNow(false);
+    }
     updateArticleProgress(host);
     const topEdge = host.getBoundingClientRect ? host.getBoundingClientRect().top : 0;
     const eye = topEdge + (host.clientHeight || 600) * 0.25;
@@ -3664,6 +3765,17 @@ function updateArticlePageFromScroll() {
     if (found !== paper.articlePage) {
       paper.articlePage = found;
       reportPaperPage(found, paper.pages || (paper.article && paper.article.meta.pages) || 0);
+      highlightNearStripFigures();
+    }
+    let curSec = '';
+    for (const sec of host.querySelectorAll('.art-sec[data-sec-title]')) {
+      const r = sec.getBoundingClientRect ? sec.getBoundingClientRect() : null;
+      if (r && r.top <= eye) curSec = sec.dataset.secTitle || curSec;
+    }
+    if (curSec !== paper.activeSection) {
+      paper.activeSection = curSec;
+      const secBtn = $('paper-strip') && $('paper-strip').querySelector('.strip-sec');
+      if (secBtn) secBtn.textContent = curSec || t('목차');
     }
   });
 }
@@ -3673,7 +3785,7 @@ function appendRichParagraph(text, parent, page) {
   const tokens = tokenizeParagraph(text, paper.guide);
   for (const tok of tokens) {
     if (tok.type === 'fig') {
-      const btn = el('button', {class: 'art-fig-link', type: 'button', text: tok.text}, p);
+      const btn = el('button', {class: 'art-fig-link', type: 'button', 'data-fig-id': tok.id, text: tok.text}, p);
       btn.addEventListener('click', () => handlePaperLinkTap({kind: 'figure', id: tok.id, label: tok.label}));
     } else if (tok.type === 'cite') {
       const btn = tok.sup
@@ -3690,10 +3802,11 @@ function appendRichParagraph(text, parent, page) {
 function renderInlineFigureCard(fig, parent) {
   const card = el('figure', {class: 'art-fig', 'data-page': String(fig.page || 1)}, parent);
   const head = el('div', {class: 'art-fig-head'}, card);
-  el('span', {class: 'nav-label', text: fig.label}, head);
+  const titleBtn = el('button', {class: 'art-fig-title', type: 'button', text: fig.label}, head);
+  titleBtn.addEventListener('click', () => openLightbox(fig));
   el('span', {class: 'muted small grow', text: T('{0}쪽', fig.page)}, head);
   const pinBtn = el('button', {class: 'pill', type: 'button', text: '고정'}, head);
-  pinBtn.addEventListener('click', () => pinFigure(fig));
+  pinBtn.addEventListener('click', () => pinFigure(fig, {toggle: true}));
   const lbBtn = el('button', {class: 'pill', type: 'button', text: '전체 화면'}, head);
   lbBtn.addEventListener('click', () => openLightbox(fig));
   const pdfBtn = el('button', {class: 'pill', type: 'button', text: 'PDF로 보기'}, head);
@@ -3720,10 +3833,10 @@ async function drainArticleFigQueue() {
       const canvas = paper.figQueue.shift();
       if (!canvas || !canvas.isConnected) continue;
       const ok = await paper.viewer.renderPageTo(Number(canvas.dataset.figPage) || 1, canvas, {maxWidth: 960, maxPixels: 2.6e6, trim: true}).catch(() => false);
-      if (ok && canvas.isConnected) {
-        if (canvas.width > 0 && canvas.height > 0) canvas.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
+      if (canvas.isConnected) {
+        if (ok && canvas.width > 0 && canvas.height > 0) canvas.style.aspectRatio = `${canvas.width} / ${canvas.height}`;
         canvas.classList.remove('art-fig-loading');
-        canvas.classList.add('art-fig-ready');
+        if (ok) canvas.classList.add('art-fig-ready');
       }
     }
   } finally {
@@ -3744,6 +3857,10 @@ function observeArticleFigures() {
     paper.figQueue.push(canvas);
     drainArticleFigQueue();
   };
+  // Eagerly draw the first two figures immediately so they never wait for IntersectionObserver timing on iOS.
+  for (const c of canvases.slice(0, 2)) queueOne(c);
+  const rest = canvases.slice(2);
+  if (!rest.length) return;
   if (typeof IntersectionObserver === 'function') {
     paper.artObserver = new IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -3751,10 +3868,10 @@ function observeArticleFigures() {
         queueOne(entry.target);
         if (paper.artObserver) paper.artObserver.unobserve(entry.target);
       }
-    }, {root: host, rootMargin: '420px 0px'});
-    for (const c of canvases) paper.artObserver.observe(c);
+    }, {root: host, rootMargin: '600px 0px'});
+    for (const c of rest) paper.artObserver.observe(c);
   } else {
-    for (const c of canvases.slice(0, 3)) queueOne(c);
+    for (const c of rest.slice(0, 2)) queueOne(c);
   }
 }
 
@@ -3785,7 +3902,7 @@ function renderPaperArticle() {
   }
 
   for (const sec of art.sections || []) {
-    const wrap = el('section', {class: 'art-sec', 'data-page': String(sec.page || 1)}, inner);
+    const wrap = el('section', {class: 'art-sec', 'data-page': String(sec.page || 1), 'data-sec-title': sec.heading || ''}, inner);
     if (sec.heading) {
       const row = el('div', {class: 'art-sec-head'}, wrap);
       if (sec.level > 1) el('h3', {class: 'art-h3', text: sec.heading}, row);
@@ -3811,6 +3928,75 @@ function renderPaperArticle() {
   if (prevTop > 0) host.scrollTop = prevTop;
   updateArticleProgress(host);
   observeArticleFigures();
+  renderPaperStrip();
+  syncActiveFigureUI();
+}
+
+function renderPaperStrip() {
+  const strip = $('paper-strip');
+  if (!strip) return;
+  if ($('paper-stage').hidden) { strip.hidden = true; return; }
+  const figs = (paper.guide && paper.guide.figures) || [];
+  const outline = (paper.guide && paper.guide.outline) || [];
+  strip.textContent = '';
+  if (!figs.length && !outline.length) {
+    if (paper.guideLoading) {
+      el('span', {class: 'strip-note', text: '그림·참고문헌 정리 중…'}, strip);
+      strip.hidden = false;
+    } else {
+      strip.hidden = true;
+    }
+    return;
+  }
+  if (outline.length) {
+    const secBtn = el('button', {class: 'strip-sec', type: 'button', text: paper.activeSection || t('목차')}, strip);
+    secBtn.addEventListener('click', () => {
+      paper.navTab = 'outline';
+      togglePaperNav(true);
+    });
+  }
+  for (const fig of figs) {
+    const chip = el('button', {
+      class: 'strip-fig', type: 'button', 'data-fig-id': fig.id,
+      title: fig.label, text: shortFigLabel(fig)
+    }, strip);
+    chip.addEventListener('click', () => openFigureSmart(fig));
+  }
+  strip.hidden = false;
+  syncActiveFigureUI();
+  highlightNearStripFigures();
+}
+
+function highlightNearStripFigures() {
+  const strip = $('paper-strip');
+  if (!strip || strip.hidden || !paper.guide) return;
+  const page = paper.viewMode === 'read' ? paper.articlePage : (paper.viewer ? paper.viewer.page() : 1);
+  const figs = paper.guide.figures || [];
+  const nearIds = new Set(figs.filter(f => f.page === page || (f.mentionPages || []).includes(page)).map(f => f.id));
+  for (const btn of strip.querySelectorAll('.strip-fig')) {
+    btn.classList.toggle('near', nearIds.has(btn.dataset.figId));
+  }
+}
+
+function syncActiveFigureUI() {
+  const lb = $('paper-lb');
+  const pin = $('paper-pin');
+  const openId = (lb && !lb.hidden && paper.lbFig) ? paper.lbFig.id
+    : (pin && !pin.hidden && paper.activePin) ? paper.activePin.id : '';
+  const strip = $('paper-strip');
+  if (strip) {
+    for (const btn of strip.querySelectorAll('.strip-fig')) {
+      const on = !!openId && btn.dataset.figId === openId;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+  }
+  const host = $('paper-article');
+  if (host) {
+    for (const btn of host.querySelectorAll('.art-fig-link')) {
+      btn.classList.toggle('on', !!openId && btn.dataset.figId === openId);
+    }
+  }
 }
 
 function closePaperOverlays() {
@@ -3818,9 +4004,17 @@ function closePaperOverlays() {
   if (nav) nav.hidden = true;
   if (pin) pin.hidden = true;
   if (cite) cite.hidden = true;
-  if (lb) lb.hidden = true;
+  if (lb) {
+    lb.hidden = true;
+    lb.classList.remove('lb-dragging');
+    lb.style.opacity = '';
+  }
+  const card = $('paper-lb-card');
+  if (card) card.style.transform = '';
+  paper.activeCiteKey = '';
   const btn = $('paper-guide');
   if (btn) btn.setAttribute('aria-expanded', 'false');
+  syncActiveFigureUI();
 }
 
 function resizeViewerSoon() {
@@ -3831,6 +4025,7 @@ function resizeViewerSoon() {
 async function buildPaperGuide(item) {
   if (!paper.viewer || paper.item !== item) return;
   paper.guideLoading = true;
+  renderPaperStrip();
   if (!$('paper-nav').hidden) renderPaperNav();
   const {pages, pageSizes, bookmarks} = await paper.viewer.extractTexts();
   if (!paper.viewer || paper.item !== item || $('paper').hidden) return;
@@ -3859,6 +4054,8 @@ async function buildPaperGuide(item) {
       if (paper.initialPage > 1) scrollArticleToPage(paper.initialPage);
       else reportPaperPage(1, paper.pages || paper.article.meta.pages);
     }
+  } else {
+    renderPaperStrip();
   }
 }
 
@@ -3918,7 +4115,10 @@ function renderPaperNav() {
       for (const fig of items) {
         const card = el('div', {class: 'nav-card'}, body);
         const thumb = el('canvas', {class: 'nav-thumb'}, card);
-        thumb.addEventListener('click', () => pinFigure(fig));
+        thumb.addEventListener('click', () => {
+          openFigureSmart(fig);
+          if (window.innerWidth < 860) togglePaperNav(false);
+        });
         if (paper.viewer) paper.viewer.renderPageTo(fig.page, thumb, {maxWidth: 600, maxPixels: 1.2e6, trim: true}).catch(() => {});
         const meta = el('div', {class: 'nav-meta'}, card);
         el('span', {class: 'nav-label', text: fig.label}, meta);
@@ -4001,41 +4201,77 @@ function renderRefCard(ref, parent, {inNav = false} = {}) {
   });
 }
 
+function openFigureSmart(fig) {
+  if (!fig) return;
+  $('paper-cite').hidden = true;
+  paper.activeCiteKey = '';
+  const wide = typeof window !== 'undefined' && (window.innerWidth || 0) >= 860;
+  if (wide) {
+    pinFigure(fig, {toggle: true});
+    return;
+  }
+  // On phone portrait, tapping a figure toggles a crisp floating popup (or dismisses an already-pinned same figure).
+  if (!$('paper-pin').hidden && paper.activePin && paper.activePin.id === fig.id) {
+    closePinnedFigures();
+    return;
+  }
+  openLightbox(fig);
+}
+
 function handlePaperLinkTap(link) {
   if (!link || !paper.guide) return;
   if (link.kind === 'figure') {
     const fig = (paper.guide.figures || []).find(f => f.id === link.id);
-    if (fig) {
-      $('paper-cite').hidden = true;
-      pinFigure(fig);
-    }
+    if (fig) openFigureSmart(fig);
     return;
   }
   if (link.kind === 'ref') {
-    const ids = new Set(link.ids || []);
-    const refs = (paper.guide.references || []).filter(r => ids.has(r.id));
-    if (refs.length) openCitationPopover(link.label || '', refs);
+    const ids = link.ids || [];
+    const key = ids.join(',');
+    if (!$('paper-cite').hidden && paper.activeCiteKey === key) {
+      $('paper-cite').hidden = true;
+      paper.activeCiteKey = '';
+      return;
+    }
+    const idSet = new Set(ids);
+    const refs = (paper.guide.references || []).filter(r => idSet.has(r.id));
+    if (refs.length) openCitationPopover(link.label || '', refs, key);
   }
 }
 
-function pinFigure(fig) {
+function closePinnedFigures() {
+  paper.pins = [];
+  paper.activePin = null;
+  const pane = $('paper-pin');
+  if (pane) pane.hidden = true;
+  if (!$('paper-nav').hidden) renderPaperNav();
+  syncActiveFigureUI();
+  resizeViewerSoon();
+}
+
+function pinFigure(fig, {toggle = false} = {}) {
   if (!fig) return;
+  const pane = $('paper-pin');
+  if (toggle && !pane.hidden && paper.activePin && paper.activePin.id === fig.id) {
+    closePinnedFigures();
+    return;
+  }
   if (!paper.pins.some(p => p.id === fig.id)) paper.pins = [...paper.pins, fig].slice(-6);
   paper.activePin = fig;
-  const pane = $('paper-pin');
+  paper.pinOpenedAt = Date.now();
   const wasHidden = pane.hidden;
   pane.hidden = false;
   renderPinnedFigure();
   if (!$('paper-nav').hidden) renderPaperNav();
+  syncActiveFigureUI();
   if (wasHidden) resizeViewerSoon();
 }
 
 function unpinFigure(id) {
   paper.pins = paper.pins.filter(p => p.id !== id);
   if (!paper.pins.length) {
-    paper.activePin = null;
-    $('paper-pin').hidden = true;
-    resizeViewerSoon();
+    closePinnedFigures();
+    return;
   } else if (paper.activePin && paper.activePin.id === id) {
     paper.activePin = paper.pins[paper.pins.length - 1];
     renderPinnedFigure();
@@ -4043,6 +4279,7 @@ function unpinFigure(id) {
     renderPinnedFigure();
   }
   if (!$('paper-nav').hidden) renderPaperNav();
+  syncActiveFigureUI();
 }
 
 function renderPinnedFigure() {
@@ -4059,7 +4296,7 @@ function renderPinnedFigure() {
   if (paper.pins.length > 1) {
     for (const item of paper.pins) {
       const chip = el('button', {class: `pin-chip${item.id === fig.id ? ' on' : ''}`, type: 'button', text: item.label}, tabs);
-      chip.addEventListener('click', () => { paper.activePin = item; renderPinnedFigure(); });
+      chip.addEventListener('click', () => { paper.activePin = item; renderPinnedFigure(); syncActiveFigureUI(); });
     }
   }
   const all = (paper.guide && paper.guide.figures) || [];
@@ -4070,9 +4307,10 @@ function renderPinnedFigure() {
   if (paper.viewer && canvas) paper.viewer.renderPageTo(fig.page, canvas, {maxWidth: 1080, maxPixels: 2.8e6, trim: true}).catch(() => {});
 }
 
-function openCitationPopover(label, refs) {
+function openCitationPopover(label, refs, key = '') {
   const pop = $('paper-cite');
   if (!pop) return;
+  paper.activeCiteKey = key;
   $('paper-cite-title').textContent = label || t('참고문헌');
   const body = $('paper-cite-body');
   body.textContent = '';
@@ -4080,13 +4318,37 @@ function openCitationPopover(label, refs) {
   pop.hidden = false;
 }
 
+function closeLightbox() {
+  const lb = $('paper-lb');
+  const card = $('paper-lb-card');
+  if (lb) {
+    lb.hidden = true;
+    lb.classList.remove('lb-dragging');
+    lb.style.opacity = '';
+  }
+  if (card) card.style.transform = '';
+  paper.lbFig = null;
+  paper.lbZoom = 1;
+  syncActiveFigureUI();
+}
+
 function openLightbox(fig) {
   if (!fig) return;
+  const lb = $('paper-lb');
+  if (!lb.hidden && paper.lbFig && paper.lbFig.id === fig.id) {
+    closeLightbox();
+    return;
+  }
   paper.lbFig = fig;
   paper.lbZoom = 1;
-  const lb = $('paper-lb');
+  paper.lbOpenedAt = Date.now();
+  const card = $('paper-lb-card');
+  if (card) card.style.transform = '';
+  lb.classList.remove('lb-dragging');
+  lb.style.opacity = '';
   lb.hidden = false;
   renderLightbox();
+  syncActiveFigureUI();
 }
 
 function renderLightbox() {
@@ -4102,8 +4364,11 @@ function renderLightbox() {
   $('paper-lb-prev').disabled = idx <= 0;
   $('paper-lb-next').disabled = idx < 0 || idx >= all.length - 1;
   const canvas = $('paper-lb-canvas');
+  const stage = $('paper-lb-stage');
+  const zoomed = (paper.lbZoom || 1) > 1.01;
+  if (stage) stage.classList.toggle('lb-zoomed', zoomed);
   canvas.style.width = `${Math.round(paper.lbZoom * 100)}%`;
-  $('paper-lb-out').disabled = paper.lbZoom <= 1.01;
+  $('paper-lb-out').disabled = !zoomed;
   if (paper.viewer) paper.viewer.renderPageTo(fig.page, canvas, {maxWidth: Math.round(1400 * paper.lbZoom), maxPixels: 3.8e6, trim: true}).catch(() => {});
 }
 
@@ -4755,15 +5020,10 @@ function wire() {
     const into = document.activeElement;
     const typing = into && (into.tagName === 'INPUT' || into.tagName === 'TEXTAREA' || into.isContentEditable);
     if (event.key === 'Escape') {
-      if (!$('paper-lb').hidden) { $('paper-lb').hidden = true; return; }
-      if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; return; }
+      if (!$('paper-lb').hidden) { closeLightbox(); return; }
+      if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
       if (!$('paper-menu').hidden) { showMenu(false); return; }
-      if (!$('paper-pin').hidden) {
-        paper.pins = []; paper.activePin = null; $('paper-pin').hidden = true;
-        if (!$('paper-nav').hidden) renderPaperNav();
-        resizeViewerSoon();
-        return;
-      }
+      if (!$('paper-pin').hidden) { closePinnedFigures(); return; }
       if (!$('paper-nav').hidden) { togglePaperNav(false); return; }
       if (!$('paper-finder').hidden || !$('paper-jump').hidden) {
         $('paper-finder').hidden = true; $('paper-jump').hidden = true; return;
@@ -4856,6 +5116,7 @@ function wire() {
     openPaper(listen.item, {at: unit && unit.page ? unit.page : 0});
   });
   $('paper-back').addEventListener('click', () => closeSheet('paper'));
+  $('paper-bare-back').addEventListener('click', () => closeSheet('paper'));
   $('paper-in').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(1); });
   $('paper-out').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(-1); });
   // A long paper is walked with the slider rather than a hundred flicks.
@@ -4891,7 +5152,7 @@ function wire() {
   }, {passive: true});
   $('paper-article').addEventListener('click', event => {
     showMenu(false);
-    if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; return; }
+    if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
     if (!$('paper-finder').hidden || !$('paper-jump').hidden) {
       $('paper-finder').hidden = true;
       $('paper-jump').hidden = true;
@@ -4935,7 +5196,7 @@ function wire() {
        chrome: the bar stands over the page, and the tap that dismisses it would otherwise take
        the toolbar with it. */
     if (Date.now() - markTapped < 500) return;
-    if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; return; }
+    if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
     if (!$('paper-mark').hidden) { hideMarkBar(); return; }
     if (!$('paper-finder').hidden || !$('paper-jump').hidden) {
       $('paper-finder').hidden = true;
@@ -4953,11 +5214,26 @@ function wire() {
   $('paper-guide').addEventListener('click', () => togglePaperNav());
   $('paper-nav-close').addEventListener('click', () => togglePaperNav(false));
   $('paper-nav-q').addEventListener('input', event => { paper.navQuery = event.target.value; renderPaperNav(); });
-  $('paper-pin-close').addEventListener('click', () => {
-    paper.pins = []; paper.activePin = null; $('paper-pin').hidden = true;
-    if (!$('paper-nav').hidden) renderPaperNav();
-    resizeViewerSoon();
-  });
+  $('paper-pin-close').addEventListener('click', closePinnedFigures);
+  $('paper-pin-grab').addEventListener('click', closePinnedFigures);
+  let pinDrag = null;
+  $('paper-pin').addEventListener('touchstart', event => {
+    const t0 = event.touches && event.touches[0];
+    if (!t0) return;
+    const on = event.target;
+    if (on && typeof on.closest === 'function' && on.closest('.pin-head, .pin-grab, .pin-tabs')) {
+      pinDrag = {x: t0.clientX, y: t0.clientY, at: Date.now()};
+    } else {
+      pinDrag = null;
+    }
+  }, {passive: true});
+  $('paper-pin').addEventListener('touchend', event => {
+    const t0 = event.changedTouches && event.changedTouches[0];
+    if (!t0 || !pinDrag) return;
+    const dx = t0.clientX - pinDrag.x, dy = t0.clientY - pinDrag.y, dt = Date.now() - pinDrag.at;
+    pinDrag = null;
+    if (dy < -42 && Math.abs(dy) > Math.abs(dx) * 1.3 && dt < 480) closePinnedFigures();
+  }, {passive: true});
   $('paper-pin-prev').addEventListener('click', () => {
     const next = stepTo((paper.guide && paper.guide.figures) || [], paper.activePin, -1);
     if (next) pinFigure(next);
@@ -4969,32 +5245,95 @@ function wire() {
   $('paper-pin-zoom').addEventListener('click', () => { if (paper.activePin) openLightbox(paper.activePin); });
   $('paper-pin-canvas').addEventListener('click', () => { if (paper.activePin) openLightbox(paper.activePin); });
   $('paper-pin-go').addEventListener('click', () => { if (paper.activePin) gotoPaperPage(paper.activePin.page, {preferPdf: true}); });
-  $('paper-cite-close').addEventListener('click', () => { $('paper-cite').hidden = true; });
-  $('paper-lb-close').addEventListener('click', () => { $('paper-lb').hidden = true; });
+  $('paper-cite-close').addEventListener('click', () => { $('paper-cite').hidden = true; paper.activeCiteKey = ''; });
+  $('paper-lb-close').addEventListener('click', closeLightbox);
+  $('paper-lb-grab').addEventListener('click', closeLightbox);
+  $('paper-lb').addEventListener('click', event => {
+    if (event.target === $('paper-lb') && Date.now() - paper.lbOpenedAt > 360) closeLightbox();
+  });
+  $('paper-lb-pin').addEventListener('click', () => {
+    const fig = paper.lbFig;
+    closeLightbox();
+    if (fig) pinFigure(fig);
+  });
+  $('paper-lb-go').addEventListener('click', () => {
+    const fig = paper.lbFig;
+    closeLightbox();
+    if (fig) gotoPaperPage(fig.page, {preferPdf: true});
+  });
   $('paper-lb-cap').addEventListener('click', () => { $('paper-lb-cap').classList.toggle('lb-cap-compact'); });
-  $('paper-lb-stage').addEventListener('click', event => { if (event.target === $('paper-lb-stage')) $('paper-lb').hidden = true; });
-  /* Lightbox touch ergonomics: two-finger pinch zoom (1x-3.5x), double-tap zoom toggle (1x <-> 2.2x),
-     and single-finger horizontal swipe (when at 1x) to step between figures smoothly. */
-  let lbPinch = null, lbSwipe = null, lbLastTap = null, lbSettle = null;
+  /* Lightbox touch & click ergonomics:
+     - Tap backdrop or figure at 1x -> dismisses cleanly ("누르면 떳다가 꺼지고")
+     - Swipe down at 1x -> live drag-follow and dismiss
+     - Swipe left/right at 1x -> step previous/next figure
+     - Double-tap / pinch -> smooth zoom (1x <-> 2.2x / 1x-3.5x) */
+  let lbPinch = null, lbSwipe = null, lbLastTap = null, lbTapTimer = null, lbSettle = null, lbLastTouchEnd = 0;
+  $('paper-lb-stage').addEventListener('click', event => {
+    if (Date.now() - lbLastTouchEnd < 600) return;
+    if (Date.now() - paper.lbOpenedAt < 360) return;
+    if (event.target === $('paper-lb-stage')) {
+      clearTimeout(lbTapTimer);
+      closeLightbox();
+      return;
+    }
+    if (event.target === $('paper-lb-canvas') && (paper.lbZoom || 1) <= 1.05) {
+      const now = Date.now();
+      const tap = {at: now, x: event.clientX || 0, y: event.clientY || 0};
+      if (isDoubleTap(lbLastTap, tap)) {
+        clearTimeout(lbTapTimer);
+        lbLastTap = null;
+        paper.lbZoom = 2.2;
+        renderLightbox();
+      } else {
+        lbLastTap = tap;
+        clearTimeout(lbTapTimer);
+        lbTapTimer = setTimeout(() => { lbLastTap = null; if (!$('paper-lb').hidden && (paper.lbZoom || 1) <= 1.05) closeLightbox(); }, 230);
+      }
+    }
+  });
+  $('paper-lb-stage').addEventListener('dblclick', () => {
+    if (Date.now() - lbLastTouchEnd < 600) return;
+    clearTimeout(lbTapTimer);
+    lbLastTap = null;
+    paper.lbZoom = (paper.lbZoom || 1) > 1.05 ? 1 : 2.2;
+    renderLightbox();
+  });
   $('paper-lb-stage').addEventListener('touchstart', event => {
     if (event.touches && event.touches.length === 2) {
       lbPinch = {gap: fingerGap(event.touches), zoom: paper.lbZoom || 1};
       lbSwipe = null;
       clearTimeout(lbSettle);
     } else if (event.touches && event.touches.length === 1) {
-      lbSwipe = {x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now()};
+      const stage = $('paper-lb-stage');
+      lbSwipe = {x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now(), drag: false, topAtStart: (stage && stage.scrollTop) || 0};
     }
   }, {passive: true});
   $('paper-lb-stage').addEventListener('touchmove', event => {
-    if (!lbPinch || !event.touches || event.touches.length !== 2) return;
-    event.preventDefault();
-    const g = fingerGap(event.touches);
-    if (!lbPinch.gap || !g) return;
-    paper.lbZoom = Math.max(1, Math.min(3.5, Math.round(lbPinch.zoom * (g / lbPinch.gap) * 20) / 20));
-    $('paper-lb-canvas').style.width = `${Math.round(paper.lbZoom * 100)}%`;
-    $('paper-lb-out').disabled = paper.lbZoom <= 1.01;
+    if (lbPinch && event.touches && event.touches.length === 2) {
+      event.preventDefault();
+      const g = fingerGap(event.touches);
+      if (!lbPinch.gap || !g) return;
+      paper.lbZoom = Math.max(1, Math.min(3.5, Math.round(lbPinch.zoom * (g / lbPinch.gap) * 20) / 20));
+      $('paper-lb-stage').classList.toggle('lb-zoomed', paper.lbZoom > 1.01);
+      $('paper-lb-canvas').style.width = `${Math.round(paper.lbZoom * 100)}%`;
+      $('paper-lb-out').disabled = paper.lbZoom <= 1.01;
+      return;
+    }
+    if (!lbSwipe || !event.touches || event.touches.length !== 1 || (paper.lbZoom || 1) > 1.05 || lbSwipe.topAtStart > 2) return;
+    const dx = event.touches[0].clientX - lbSwipe.x;
+    const dy = event.touches[0].clientY - lbSwipe.y;
+    if (!lbSwipe.drag && dy > 12 && dy > Math.abs(dx) * 1.2) lbSwipe.drag = true;
+    if (lbSwipe.drag) {
+      event.preventDefault();
+      const pull = Math.max(0, dy);
+      const lb = $('paper-lb'), card = $('paper-lb-card');
+      lb.classList.add('lb-dragging');
+      if (card) card.style.transform = `translateY(${Math.round(pull)}px)`;
+      lb.style.opacity = String(Math.max(0.28, 1 - pull / 340));
+    }
   }, {passive: false});
   $('paper-lb-stage').addEventListener('touchend', event => {
+    lbLastTouchEnd = Date.now();
     if (lbPinch && (!event.touches || event.touches.length < 2)) {
       lbPinch = null;
       clearTimeout(lbSettle);
@@ -5005,31 +5344,49 @@ function wire() {
     if (!touch || !lbSwipe || (event.touches && event.touches.length)) return;
     const dx = touch.clientX - lbSwipe.x, dy = touch.clientY - lbSwipe.y;
     const elapsed = Date.now() - lbSwipe.at;
+    const wasDrag = lbSwipe.drag;
     lbSwipe = null;
-    if ((paper.lbZoom || 1) <= 1.05 && elapsed < 500 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+    if (wasDrag) {
+      const lb = $('paper-lb'), card = $('paper-lb-card');
+      lb.classList.remove('lb-dragging');
+      if (dy > 68 || (dy > 36 && elapsed < 240)) {
+        closeLightbox();
+      } else {
+        if (card) card.style.transform = '';
+        lb.style.opacity = '';
+      }
+      lbLastTap = null;
+      return;
+    }
+    if ((paper.lbZoom || 1) <= 1.05 && elapsed < 500 && Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
       const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, dx < 0 ? 1 : -1);
-      if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); }
+      if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI(); }
       lbLastTap = null;
       return;
     }
     if (Math.hypot(dx, dy) < 14 && elapsed < 360) {
       const tap = {at: Date.now(), x: touch.clientX, y: touch.clientY};
       if (isDoubleTap(lbLastTap, tap)) {
+        clearTimeout(lbTapTimer);
         paper.lbZoom = (paper.lbZoom || 1) > 1.05 ? 1 : 2.2;
         renderLightbox();
         lbLastTap = null;
       } else {
         lbLastTap = tap;
+        if ((paper.lbZoom || 1) <= 1.05 && Date.now() - paper.lbOpenedAt > 360) {
+          clearTimeout(lbTapTimer);
+          lbTapTimer = setTimeout(() => { lbLastTap = null; if (!$('paper-lb').hidden && (paper.lbZoom || 1) <= 1.05) closeLightbox(); }, 230);
+        }
       }
     }
   }, {passive: true});
   $('paper-lb-prev').addEventListener('click', () => {
     const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, -1);
-    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); }
+    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI(); }
   });
   $('paper-lb-next').addEventListener('click', () => {
     const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, 1);
-    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); }
+    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI(); }
   });
   $('paper-lb-in').addEventListener('click', () => { paper.lbZoom = Math.min(3.5, Math.round((paper.lbZoom + 0.5) * 10) / 10); renderLightbox(); });
   $('paper-lb-out').addEventListener('click', () => { paper.lbZoom = Math.max(1, Math.round((paper.lbZoom - 0.5) * 10) / 10); renderLightbox(); });

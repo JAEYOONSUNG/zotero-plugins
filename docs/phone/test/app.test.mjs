@@ -4346,4 +4346,83 @@ test('폰에서 논문을 열면 자동으로 읽기 모드가 기본으로 켜�
   assert.equal(lbCap.classList.contains('lb-cap-compact'), true);
   lbCap.dispatchEvent(new open.window.Event('click'));
   assert.equal(lbCap.classList.contains('lb-cap-compact'), false);
+
+  // Quick figure strip & responsive tap-to-open / tap-to-close figure popup
+  const strip = doc.getElementById('paper-strip');
+  assert.ok(strip, 'quick figure strip exists in the paper header');
+  const stripFigs = [...strip.querySelectorAll('.strip-fig')];
+  assert.ok(stripFigs.length >= 1, 'extracted figure appears in the quick figure strip');
+  // Tapping a figure chip on phone opens the floating figure popup (lightbox)
+  open.window.innerWidth = 390;
+  stripFigs[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(lb.hidden, false, 'tapping a figure chip pops up the figure modal');
+  assert.equal(stripFigs[0].classList.contains('on'), true, 'active figure chip highlights');
+  // Tapping the same figure chip again closes it cleanly
+  stripFigs[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(lb.hidden, true, 'tapping the same figure chip again toggles the modal closed');
+  assert.equal(stripFigs[0].classList.contains('on'), false);
+  // Opening and tapping the grabber or backdrop dismisses immediately
+  stripFigs[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(lb.hidden, false);
+  doc.getElementById('paper-lb-grab').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(lb.hidden, true, 'grabber tap dismisses figure popup');
+  // Pin button inside the popup switches smoothly to pinned split drawer, and pin grabber closes it
+  stripFigs[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  doc.getElementById('paper-lb-pin').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(lb.hidden, true, 'popup closes when switching to split pin');
+  assert.equal(pin.hidden, false, 'split pin drawer opens');
+  doc.getElementById('paper-pin-grab').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(pin.hidden, true, 'pin grabber tap closes split drawer');
+
+  // Always-reachable bare-mode exit button closes the paper sheet cleanly
+  doc.getElementById('paper').classList.add('bare');
+  doc.getElementById('paper-bare-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(doc.getElementById('paper').hidden, true, 'bare-mode back button exits the paper');
+});
+
+test('논문 상세 화면의 연구팀 소속 확장란을 누르면 소속 기관과 국기가 바로 펼쳐진다', async () => {
+  const zotero = fakeServer();
+  const factsWithAffs = {
+    ...FACTS,
+    papers: {
+      ...FACTS.papers,
+      AAA: {...FACTS.papers.AAA, affs: [{n: 'University of Bristol', c: 'GB', l: 1}, {n: 'Durham University', c: 'GB'}]}
+    }
+  };
+  const dropbox = factsDropbox(factsWithAffs);
+  const server = {sent: zotero.sent, fetchImpl: async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+    return /dropboxapi\.com|dropbox\.com/.test(url) ? dropbox.handle(url, init) : zotero.fetchImpl(input, init);
+  }};
+  const open = await boot({server, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), ...DROPBOX_LINKED}});
+  await open.settle();
+  await open.settle();
+
+  open.document.querySelector('#list .row.paper[data-key="AAA"]').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle();
+  const toggle = open.document.querySelector('#detail .aff-toggle');
+  const panel = open.document.querySelector('#detail .aff-panel');
+  assert.ok(toggle && panel, 'expandable affiliations section exists in detail card');
+  assert.equal(panel.hidden, true, 'starts folded until tapped');
+  assert.match(toggle.textContent, /University of Bristol/, 'preview names the lead institution');
+  toggle.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(panel.hidden, false, 'expands on tap');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  const rows = [...panel.querySelectorAll('.aff-row')];
+  assert.equal(rows.length, 2, 'shows every institution');
+  assert.match(rows[0].textContent, /🇬🇧/);
+  assert.match(rows[0].textContent, /University of Bristol/);
+  assert.match(rows[0].textContent, /교신/);
+  // Tapping again collapses cleanly
+  toggle.dispatchEvent(new open.window.Event('click'));
+  assert.equal(panel.hidden, true);
 });

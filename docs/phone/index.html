@@ -193,6 +193,7 @@
         <button id="paper-font-up" class="pill" type="button" aria-label="글자 크게">가+</button>
       </div>
     </div>
+    <div id="paper-strip" class="art-strip" role="navigation" aria-label="그림 바로가기" hidden></div>
   </header>
   <div id="paper-menu" class="menu" hidden>
     <button id="paper-night" class="menu-row" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13A8 8 0 0 1 11 4a8 8 0 1 0 9 9z"/></svg><span>야간 모드</span></button>
@@ -230,6 +231,7 @@
       </div>
       <div class="pin-media"><canvas id="paper-pin-canvas" class="pin-canvas"></canvas></div>
       <p id="paper-pin-cap" class="pin-cap" hidden></p>
+      <div id="paper-pin-grab" class="pin-grab" aria-hidden="true"><i></i></div>
     </aside>
   </div>
   <!-- Floating inline citation popover -->
@@ -240,19 +242,26 @@
     </div>
     <div id="paper-cite-body" class="cite-body"></div>
   </div>
-  <!-- Full-screen figure lightbox -->
+  <!-- Responsive floating figure popup: tap figure/backdrop or swipe down to dismiss -->
   <div id="paper-lb" class="paper-lb" role="dialog" aria-label="전체 화면" hidden>
-    <div class="lb-bar">
-      <span id="paper-lb-title" class="nav-label grow"></span>
-      <button id="paper-lb-prev" class="icon-btn" type="button" aria-label="이전 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
-      <button id="paper-lb-next" class="icon-btn" type="button" aria-label="다음 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
-      <button id="paper-lb-out" class="icon-btn" type="button" aria-label="축소"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg></button>
-      <button id="paper-lb-in" class="icon-btn" type="button" aria-label="확대"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-3.5-3.5"/></svg></button>
-      <button id="paper-lb-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <div id="paper-lb-card" class="lb-card">
+      <div id="paper-lb-grab" class="lb-grab" aria-hidden="true"><i></i></div>
+      <div class="lb-bar">
+        <span id="paper-lb-title" class="nav-label grow"></span>
+        <button id="paper-lb-prev" class="icon-btn" type="button" aria-label="이전 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
+        <button id="paper-lb-next" class="icon-btn" type="button" aria-label="다음 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button id="paper-lb-pin" class="pill" type="button">고정</button>
+        <button id="paper-lb-go" class="pill" type="button">쪽 이동</button>
+        <button id="paper-lb-out" class="icon-btn" type="button" aria-label="축소"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg></button>
+        <button id="paper-lb-in" class="icon-btn" type="button" aria-label="확대"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-3.5-3.5"/></svg></button>
+        <button id="paper-lb-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div id="paper-lb-stage" class="lb-stage"><canvas id="paper-lb-canvas" class="lb-canvas"></canvas></div>
+      <p id="paper-lb-cap" class="lb-cap" hidden></p>
     </div>
-    <div id="paper-lb-stage" class="lb-stage"><canvas id="paper-lb-canvas" class="lb-canvas"></canvas></div>
-    <p id="paper-lb-cap" class="lb-cap" hidden></p>
   </div>
+  <!-- Always-reachable exit button when full-screen bare reading mode hides the top bar -->
+  <button id="paper-bare-back" class="bare-back" type="button" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
   <!-- where you are, shown while the page is moving and whenever the bar is out of the way -->
   <span id="paper-now" class="page-now" aria-hidden="true" hidden></span>
   <!-- What to do with the words under the finger: the two kinds of mark, the eight colours, and

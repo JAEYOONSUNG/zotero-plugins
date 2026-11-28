@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import {
   normalizeRun, rawOffset, mentionSpans, matchMention,
   parseCaptionText, extractPaperGuide, citationSpans,
-  isSafeSupContext, expandNumericList, stepTo,
-  orderPageItems, buildArticle, tokenizeParagraph
+  isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
+  orderPageItems, buildArticle, tokenizeParagraph,
+  extractAffiliationsFromText, parseOpenAlexAffiliations
 } from '../figures.js';
 
 test('ligatures and typographic minuses match mentions while mapping back to raw offsets', () => {
@@ -200,4 +201,48 @@ test('orderPageItems splits short 2-column headings from opposite right-column p
   assert.ok(!text.includes('INTRODUCTION (Rousset'), 'short left heading must not fuse with right column');
   assert.ok(text.indexOf('INTRODUCTION') < text.indexOf('Left col finishes cleanly here.'));
   assert.ok(text.indexOf('Left col finishes cleanly here.') < text.indexOf('(Rousset et al., 2022)'));
+});
+
+test('extractPaperGuide captures long (>700-char) Nature captions, ignores mid-sentence Fig mentions, and parses Science REFERENCES AND NOTES', () => {
+  const longBody = 'a '.repeat(420) + 'Source data are provided as a Source Data file.';
+  const pages = new Map([
+    [1, `Fig. 1 | Defensome analysis across habitats. ${longBody}\n\nAs shown in Supplementary Fig. 10. Significance was tested by Mann-Whitney.`],
+    [2, 'REFERENCES AND NOTES\n1. A. Author, Science 370, 12 (2021).\n2. B. Writer, Nature 600, 44 (2022).']
+  ]);
+  const guide = extractPaperGuide(pages);
+  assert.deepEqual(guide.figures.map(f => f.id), ['main:1'], 'long Fig. 1 captured without phantom Supplementary Fig. 10');
+  assert.equal(guide.references.length, 2, 'REFERENCES AND NOTES parsed');
+  assert.equal(shortFigLabel({group: 'main', code: '1', number: 1}), 'Fig. 1');
+  assert.equal(shortFigLabel({group: 'extended', code: '2', number: 2}), 'Ext. 2');
+  assert.equal(shortFigLabel({group: 'supp', code: 'S3', number: 3}), 'Fig. S3');
+  assert.equal(shortFigLabel({group: 'table', id: 'table:1', code: '1', number: 1}), 'Table 1');
+});
+
+test('extractAffiliationsFromText and parseOpenAlexAffiliations extract clean team affiliations & flags', () => {
+  const page1 = `bioRxiv preprint doi: https://doi.org/10.64898/2026.09.23.753747; not certified by peer review.
+Dual ATPase-activated DNA hemimethylation
+Steven J. Shaw1,2, Tim R. Blower2,3, Mark D. Szczelkun1,2
+AƯiliations
+1DNA-Protein Interactions Unit, School of Biochemistry, University of Bristol, Bristol, UK.
+2Department of Biosciences, Durham University, Durham, UK.
+3New England Biolabs, Ipswich, MA, USA.
+#These authors contributed equally
+Abstract
+Bacterial defence systems are diverse.\fPage 2 body.`;
+  const fromPdf = extractAffiliationsFromText(page1);
+  assert.equal(fromPdf.length, 3);
+  assert.match(fromPdf[0].n, /University of Bristol/);
+  assert.equal(fromPdf[0].c, 'GB');
+  assert.equal(fromPdf[2].c, 'US');
+
+  const fromOA = parseOpenAlexAffiliations({
+    authorships: [
+      {is_corresponding: false, author: {display_name: 'Sam Went'}, institutions: [{display_name: 'Durham University', country_code: 'GB'}]},
+      {is_corresponding: true, author: {display_name: 'Mark Szczelkun'}, institutions: [{display_name: 'University of Bristol', country_code: 'GB'}]}
+    ]
+  });
+  assert.deepEqual(fromOA, [
+    {n: 'University of Bristol', c: 'GB', l: 1, who: ['Szczelkun']},
+    {n: 'Durham University', c: 'GB', who: ['Went']}
+  ]);
 });

@@ -209,15 +209,22 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     // What a page is NUMBERED, which is not what it is counted as: the sidebar on the Mac shows
     // the printed number, and a paper that opens on page 41 says 41 there.
     labels = await doc.getPageLabels().catch(() => null) || [];
-    for (let n = 1; n <= doc.numPages; n++) {
-      const view = await doc.getPage(n).then(p => p.getViewport({scale: 1}));
-      const frame = document.createElement('div');
-      frame.className = 'pdf-page';
-      frame.dataset.page = String(n);
-      // The shape is known before anything is drawn, so nothing jumps once it is.
-      frame.style.aspectRatio = `${view.width} / ${view.height}`;
-      root.appendChild(frame);
-      frames.push({n, frame, view, base: 0, boxes: [], linkBoxes: []});
+    for (let start = 1; start <= doc.numPages; start += 8) {
+      const batch = [];
+      for (let n = start; n < Math.min(doc.numPages + 1, start + 8); n++) {
+        batch.push(doc.getPage(n).then(p => ({n, view: p.getViewport({scale: 1})})));
+      }
+      const views = await Promise.all(batch);
+      if (dead) return;
+      for (const {n, view} of views) {
+        const frame = document.createElement('div');
+        frame.className = 'pdf-page';
+        frame.dataset.page = String(n);
+        // The shape is known before anything is drawn, so nothing jumps once it is.
+        frame.style.aspectRatio = `${view.width} / ${view.height}`;
+        root.appendChild(frame);
+        frames.push({n, frame, view, base: 0, boxes: [], linkBoxes: []});
+      }
     }
     sizeFrames();
   }
@@ -676,15 +683,16 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
 
   const api = {
     async open(bytes, options = {}) {
+      const {deferDraw = false, ...docOptions} = options || {};
       onStatus({type: 'loading'});
-      const task = pdfjs.getDocument({data: bytes, ...options});
+      const task = pdfjs.getDocument({data: bytes, ...docOptions});
       doc = await task.promise;
       if (dead) return 0;
       await layout();
       page = 1;
       onPage(1, doc.numPages);
       onStatus({type: 'ready', pages: doc.numPages});
-      look();
+      if (!deferDraw) look();
       return doc.numPages;
     },
     goto(n) {
@@ -785,15 +793,23 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       const pageSizes = new Map();
       const bookmarks = [];
       if (!doc || dead) return {pages, pageSizes, bookmarks};
-      for (let n = 1; n <= doc.numPages; n++) {
+      for (let start = 1; start <= doc.numPages; start += 6) {
         if (dead || !doc) return {pages, pageSizes, bookmarks};
-        try {
-          const p = await doc.getPage(n);
-          const view = typeof p.getViewport === 'function' ? p.getViewport({scale: 1}) : {width: 612, height: 792};
-          if (view && view.width > 0 && view.height > 0) pageSizes.set(n, {width: view.width, height: view.height});
-          const content = await p.getTextContent();
-          pages.set(n, orderPageItems((content && content.items) || [], view && view.width));
-        } catch (_) {}
+        const nums = [];
+        for (let n = start; n < Math.min(doc.numPages + 1, start + 6); n++) nums.push(n);
+        const rows = await Promise.all(nums.map(async n => {
+          try {
+            const p = await doc.getPage(n);
+            const view = typeof p.getViewport === 'function' ? p.getViewport({scale: 1}) : {width: 612, height: 792};
+            const content = await p.getTextContent();
+            return {n, view, text: orderPageItems((content && content.items) || [], view && view.width)};
+          } catch (_) { return null; }
+        }));
+        for (const row of rows) {
+          if (!row) continue;
+          if (row.view && row.view.width > 0 && row.view.height > 0) pageSizes.set(row.n, {width: row.view.width, height: row.view.height});
+          pages.set(row.n, row.text);
+        }
       }
       try {
         const raw = typeof doc.getOutline === 'function' ? await doc.getOutline() : null;
