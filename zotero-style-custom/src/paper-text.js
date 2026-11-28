@@ -1542,27 +1542,33 @@
      that begins "Figure 2 shows" by the label being bold, the block being set
      smaller than the body, or the separator being a bar, colon or full stop
      followed by a capital. */
+  const MARGIN_NUM_CAPTION = /^\s*\d{1,5}\s+(?=(?:(?:supplementary|supplemental|extended data|source data)\s+)?(?:fig(?:ure)?s?|table)\s*\.?\s*(?:S?\d+|[IVX]{1,4})\b\s*[.:|–—])/i;
+
   function captionStart(b, f, bodySize) {
-    const m = CAPTION_RE.exec(f.text);
+    const raw = f.text;
+    const stripped = raw.replace(MARGIN_NUM_CAPTION, '');
+    const hadLineNum = stripped !== raw;
+    const text = hadLineNum ? stripped : raw;
+    const m = CAPTION_RE.exec(text);
     if (!m) return null;
     const firstPart = b.lines[0].parts.find(p => p.str.trim());
     // when fonts are known only by id, a label in another font than the legend after it stands for bold
     const restPart = firstPart && b.lines[0].parts.find(q => q.str.trim() && q.font !== firstPart.font && nsLen(q.str) >= 4);
     const labelBold = !!(firstPart && (firstPart.bold || (!realFontName(firstPart.font) && restPart && b.lines[0].parts.indexOf(restPart) > 0)));
     const sep = m[4] || ' ';
-    const after = f.text.slice(m[0].length);
+    const after = text.slice(m[0].length);
     const strongSep = /[|:–—]/.test(sep) || (sep === '.' && /^\s*(?:\p{Lu}|\(\p{L}{1,2}\)|\p{Ll}{1,4}\p{Lu})/u.test(after));
     const small = f.size < bodySize * 0.985;
-    const cap = /^(?:supplementary|supplemental|extended data|source data|table|scheme)/i.test(f.text);
+    const cap = /^(?:supplementary|supplemental|extended data|source data|table|scheme)/i.test(text);
     // a label in capitals ("FIGURE 2", "TABLE 1") needs no bold to be one
-    const capsLabel = /^(?:FIGURE|FIG\.?|TABLE|SCHEME)\b/.test(f.text);
+    const capsLabel = /^(?:FIGURE|FIG\.?|TABLE|SCHEME)\b/.test(text);
     const ok = sep === '|' || (capsLabel && (strongSep || sep === ' '))
       || (labelBold && (strongSep || cap || sep === ' '))
       || (small && (strongSep || cap || sep === ' '))
       || (strongSep && !SHOWS.test(after.slice(0, 40)) && b.lines.length <= 14 && f.size <= bodySize * 1.02);
     if (!ok) return null;
-    const label = f.text.slice(0, m[0].length).replace(/[.:|–—\s]+$/, '').replace(/\s+/g, ' ');
-    return {kind: /table/i.test(m[2]) ? 'table' : 'figure', label};
+    const label = text.slice(0, m[0].length).replace(/[.:|–—\s]+$/, '').replace(/\s+/g, ' ');
+    return {kind: /table/i.test(m[2]) ? 'table' : 'figure', label, text};
   }
 
   /* A heading is a short block that is a known section name, a numbered title,
@@ -1994,17 +2000,17 @@
         continue;
       }
       if (b.lines.every(l => l.title)) { out.title = (out.title ? out.title + ' ' : '') + f.text; note(b.page, 'title', 'title block', f.text, b); continue; }
-      if (b.lines.every(l => l.tab)) { skipBlock(b, f, 'tables', 'table', 'aligned short cells'); continue; }
 
       const cap = captionStart(b, f, bodySize);
       if (cap) {
         seenKept.add(b.group);
-        out.captions.push({kind: cap.kind, label: cap.label, text: f.text, page: b.page});
-        note(b.page, 'caption', cap.label, f.text, b);
+        out.captions.push({kind: cap.kind, label: cap.label, text: cap.text || f.text, page: b.page});
+        note(b.page, 'caption', cap.label, cap.text || f.text, b);
         capOpen = {size: f.size, group: b.group, page: b.page, col: b.lines[0].col, startTop: b.lines[0].top, x0: b.lines[0].x0, last: b.lines[b.lines.length - 1].baseline, labelOnly: f.nWords <= 4};
         interposed++;
         continue;
       }
+      if (b.lines.every(l => l.tab)) { skipBlock(b, f, 'tables', 'table', 'aligned short cells'); continue; }
       if (capOpen && capOpen.labelOnly && capOpen.group === b.group && b.lines[0].baseline - capOpen.last < 2.2 * (b.lines[0].typPitch || 12)) {
         // a caption whose label stands alone on its line carries on in the block after it
         const c = out.captions[out.captions.length - 1];

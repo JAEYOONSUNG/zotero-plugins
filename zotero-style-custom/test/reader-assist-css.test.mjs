@@ -71,8 +71,11 @@ for(const [scheme,root] of Object.entries(THEMES)){
  });
 }
 test('the button reset has no class weight',()=>{
- assert.match(css,/:where\(\.sc-ra\) button\{/);
+ // :where() keeps the reset at zero specificity, so every .sc-ra-* rule after it still wins. The
+ // figure window takes the same reset, and has to take it the same weightless way.
+ assert.match(css,/:where\(\.sc-ra,\.sc-fig\) button\{/);
  assert.doesNotMatch(css,/(^|\})\s*\.sc-ra button\{/);
+ assert.doesNotMatch(css,/(^|\})\s*\.sc-fig button\{/);
 });
 
 test('one set of spacing tokens: card padding, the gap between blocks, the gap between rows; one pill corner, also in the selection popup',async()=>{
@@ -136,4 +139,15 @@ test('the question box has a focus ring that can be seen, and what Enter does is
  const px=v=>Number((/(-?[\d.]+)px/.exec(String(v||''))||[])[1]);
  assert.ok(px(hint['font-size'])>=11,'the hint is at least 11px, like every other text in the panel');
  assert.equal(hint['padding-inline-start'],'11px','lined up with the text inside the box (10px padding + 1px border)');
+});
+
+test('every top-level overlay respects its own hidden attribute (display:none !important)',()=>{
+ /* Each top-level overlay sets display:flex (specificity 0,1,0), which overrides Gecko's UA [hidden]{display:none}.
+    Without .sc-xxx[hidden]{display:none !important}, closed modals (lightbox, pin drawer, citation popover,
+    left navigator rail) render on top of every PDF tab at startup. */
+ const allRules=rules(css);
+ for(const cls of ['sc-ra','sc-fig','sc-pin','sc-lb','sc-cite-pop']){
+  const hideRule=allRules.find(r=>r.sel===`.${cls}[hidden]`&&/^none\s*!important$/i.test(String(r.decls.display||'')));
+  assert.ok(hideRule,`.${cls}[hidden] must declare display:none !important`);
+ }
 });

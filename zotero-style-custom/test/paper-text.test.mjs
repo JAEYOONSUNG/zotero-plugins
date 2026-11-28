@@ -969,3 +969,13 @@ test("a name with a number range or a product code is not taken for a glued cita
   assert.equal(PT.spokenOf("8 μl of DAPI and FM4-64 stain mix (5 μg/ml FM4-64) were spotted."), "8 μl of DAPI and FM4-64 stain mix (5 μg/ml FM4-64) were spotted.");
   assert.equal(PT.spokenOf("the Native Barcoding Kit (SQK-NBD112-24) and FF520-Di01-25, as before."), "the Native Barcoding Kit (SQK-NBD112-24) and FF520-Di01-25, as before.");
 });
+
+test("a bioRxiv figure caption prefixed with a margin line number is captured as a caption", () => {
+  const items = [
+    item("1. Introduction", 72, 80, 13, { bold: true }),
+    ...para(72, 110, 468, prose(1, 6)).items,
+    item("1369 Figure 2 | Inverted site repeats stimulate phage restriction by MANTIS.", 72, 620, 10, { bold: true }),
+  ];
+  const res = PT.structure({ pages: [page(0, items)] });
+  assert.ok(res.captions.some(c => c.kind === "figure" && c.label === "Figure 2"), "margin-numbered caption captured");
+});

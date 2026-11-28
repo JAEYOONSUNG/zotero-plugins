@@ -109,17 +109,24 @@ function fixture({prefs={},settings={},structured=paper(),withSpeech=true,voices
   stop(){service.stop();}};
 }
 
-test('the toolbar gets two buttons, one to open the panel and one to listen; opening moves the reader over and closing puts it back',async()=>{
+test('the toolbar gets panel, listen and navigator buttons; opening moves the reader over and closing puts it back',async()=>{
  const f=fixture();await f.sync();
  const buttons=[...f.container.querySelectorAll('button')];
- assert.equal(buttons.length,2);
- assert.equal(buttons[0].getAttribute('data-safe'),'view');assert.equal(buttons[1].getAttribute('data-opens'),'audio','the ▶ button says it plays audio');
+ assert.equal(buttons.length,3);
+ assert.equal(buttons[0].getAttribute('data-safe'),'view');
+ assert.equal(buttons[1].getAttribute('data-opens'),'audio','the ▶ button says it plays audio');
+ assert.equal(buttons[2].getAttribute('data-safe'),'view','the navigator rail button is view-only');
  assert.equal(f.panel().hidden,true);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'');
  f.press(buttons[0]);await settle();
  assert.equal(f.panel().hidden,false);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'372px');
  assert.equal(buttons[0].getAttribute('aria-pressed'),'true');
  f.press(f.byText('Close panel'));await settle();
  assert.equal(f.panel().hidden,true);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'');
+ f.press(buttons[2]);await settle(20);
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'toolbar navigator button opens left rail directly');
+ assert.equal(buttons[2].getAttribute('aria-pressed'),'true');
+ f.press(buttons[2]);await settle(20);
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,true);
  f.toolbar.remove();assert.equal(f.container.querySelectorAll('button').length,0);
  f.stop();assert.equal(f.panel(),null);
 });
@@ -1176,6 +1183,327 @@ test('the paper is fitted to the room the view really has, not to the width pdf.
  f.stop();
 });
 
+/* A preprint in the extraction module's shape: eight pages of text, then the figures one to a page
+   after the references, which is what bioRxiv, medRxiv and arXiv all do. Pages from zero. */
+const preprint=()=>({title:'Retron defence across genomes',abstract:'We mapped retrons.',
+ sections:[
+  {heading:'Introduction',level:1,page:0,kind:'body',paragraphs:[para(0,'Retrons defend bacteria against phage.','We mapped the operon (Fig. 1a) across 300 genomes.')]},
+  {heading:'Results',level:1,page:2,kind:'body',paragraphs:[para(2,'Activity rose with temperature, as Fig. 2 shows.','The variants behaved the same way.')]},
+  {heading:'Discussion',level:1,page:5,kind:'body',paragraphs:[para(5,'This leaves the mechanism open.')]},
+  {heading:'References',level:'back',page:7,kind:'back',paragraphs:[para(7,'Seo H. 2019. Something, see Fig. 9 therein.')]}],
+ captions:[
+  {kind:'figure',label:'Figure 1',text:'Figure 1. The operon.',page:9},
+  {kind:'figure',label:'Figure 2',text:'Figure 2. Activity against temperature.',page:10},
+  {kind:'figure',label:'Figure 3',text:'Figure 3. Variants.',page:11}],
+ references:[{text:'Seo H. 2019.',page:7}],footnotes:[],
+ skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:[]},stats:{pages:12}});
+
+test('뷰어가 늦게 떠도 본문 링크는 살아 있다 — 밑줄만 그려지고 눌리지 않던 자리',async()=>{
+ /* The adversarial review found this and the reader had already felt it: the links were DRAWN from
+    pagerendered but WIRED from a single timer 1.5 s after the session was ready. A viewer that
+    finishes loading after that — a background tab, a cold start, a PDF that asked for a password, a
+    reload — got the blue underlines and no listener, so every one of them was dead. */
+ const f=fixture();
+ const view=f.core._primaryView;
+ const late=view._iframeWindow;
+ view._iframeWindow=null;                       // viewer.html has not loaded yet
+ await f.sync();
+ await new Promise(r=>setTimeout(r,1900));      // past LINKS_AFTER, with no viewer document to wire to
+ assert.equal(f.sessionOf().figClick,null,'nothing to wire to yet');
+
+ view._iframeWindow=late;                        // now it loads
+ f.service.sync(f.win,[f.reader],'t1');
+ await settle(20);
+ assert.ok(f.sessionOf().figClick,'the viewer appearing is what wires the links');
+
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const link=f.viewDoc.createElement('div');link.setAttribute('data-sc-ra-fig','1');page.appendChild(link);
+ link.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true}));
+ await settle(20);
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'and pressing one opens the figure');
+ f.stop();
+});
+
+test('그림 링크는 pointerup에서 답한다 — Zotero가 먼저 페이지를 끌고 가기 전에',async()=>{
+ /* Zotero's own PDF view listens for pointerup on the viewer's WINDOW and navigates the reader to
+    whatever it finds under the pointer (reader.js: PDFView._init / _handlePointerUp). A bubble
+    listener on the window is the last thing a pointerup reaches, so a capture listener on the
+    document is the first: answer there, stop the event, and the paper stays where the reader left
+    it. A link that waited for `click` would be answered after the reader had already scrolled away. */
+ const f=fixture();
+ await f.sync();
+ await new Promise(r=>setTimeout(r,1900));
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const link=f.viewDoc.createElement('div');link.setAttribute('data-sc-ra-fig','1');page.appendChild(link);
+
+ const up=new f.viewDoc.defaultView.Event('pointerup',{bubbles:true,cancelable:true});
+ link.dispatchEvent(up);
+ await settle(20);
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'pointerup alone opened the figure');
+ assert.equal(up.defaultPrevented,true,'and the event was taken, so Zotero does not navigate on it');
+
+ // The click that follows the same press must not do the whole thing over again.
+ const label=f.doc.querySelector('.sc-fig-label').textContent;
+ const click=new f.viewDoc.defaultView.Event('click',{bubbles:true,cancelable:true});
+ link.dispatchEvent(click);
+ await settle(20);
+ assert.equal(click.defaultPrevented,true,'the click of the same press is swallowed');
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,label,'and nothing was done twice');
+ f.stop();
+});
+
+test('셀프체크가 누르는 방식도 진짜 손가락과 같다 — click만 보내면 안 깨지는 쪽만 본다',async()=>{
+ /* The live check's own press (diagnose().pressLink) sent a bare `click`. That is the one event
+    Zotero's PDF view does not act on, so the check was green on a build where the real gesture —
+    pointerup, which Zotero answers first by navigating away — was broken. It presses the way a
+    finger does now, and reports whether the event was taken. */
+ const f=fixture();
+ await f.sync();
+ await new Promise(r=>setTimeout(r,1900));
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const link=f.viewDoc.createElement('div');link.setAttribute('data-sc-ra-fig','1');page.appendChild(link);
+
+ // Zotero's own listener: pointerup on the viewer's WINDOW, in the bubble phase (reader.js PDFView._init).
+ let zoteroSaw=0;
+ f.viewDoc.defaultView.addEventListener('pointerup',()=>{zoteroSaw++;});
+
+ const diag=f.service.diagnose(f.reader,{fresh:false});
+ const pressed=diag.pressLink(1);
+ await settle(20);
+ assert.ok(pressed&&pressed.pressed,'the link was found and pressed');
+ assert.equal(pressed.way,'pointerup','pressed with the event Zotero acts on, not click');
+ assert.equal(pressed.taken,true,'and the press was taken, so Zotero does not navigate on it');
+ assert.equal(zoteroSaw,0,'Zotero\u2019s own window listener never saw it');
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'the figure opened');
+ assert.equal(diag.pressLink(99),false,'a figure with no link on the page says so');
+ diag.release();
+ f.stop();
+});
+
+test('본문의 그림 링크를 누르면 패널을 열지 않아도 그 그림이 왼쪽에 뜬다',async()=>{
+ /* The reader pointed at "(Fig. 1B)" in the text and nothing happened: "본문에 링크 바로 해서 그림
+    바로보이게 해야 편하지". The figure window used to be reachable only through a button inside the
+    panel, so for a reader who never opens the panel the whole feature did not exist. The links are
+    laid on the page itself, a moment after the paper opens, with no panel involved.
+
+    linkedom has no Range.getClientRects, so the box a mention gets is stood in for here; where the
+    box goes is arithmetic checked in reader-figures.test.mjs. What is checked here is what happens
+    when one is pressed — the part that can silently do nothing. */
+ const f=fixture();
+ await f.sync();
+ assert.equal(f.panel().hidden,true,'the panel is not open, and is not going to be');
+ // The links are laid a moment after the paper, so opening it comes first.
+ await new Promise(r=>setTimeout(r,1900));
+ const session=f.sessionOf();
+ assert.equal((session.figures||[]).length,1,'the paper’s one figure was found without the panel');
+ assert.equal(session.figures[0].label,'Figure 1');
+
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const link=f.viewDoc.createElement('div');
+ link.setAttribute('data-sc-ra-fig','1');
+ page.appendChild(link);
+ link.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true}));
+ await settle(30);
+
+ const pane=f.doc.querySelector('.sc-fig');
+ assert.equal(pane.hidden,false,'pressing a figure in the text opens the figure window');
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 1');
+ assert.equal(session.figFollow,false,'pressing one names the figure, so it stops following the page');
+ // And the paper gives up a column for it rather than being covered by it.
+ const split=f.doc.querySelector('#split-view');
+ assert.notEqual(split.style.getPropertyValue('margin-inline-start'),'','the view made room on its left');
+ f.stop();
+});
+
+test('이 논문에 없는 그림 번호는 링크가 되지 않는다',async()=>{
+ /* A reference list says "see Fig. 9 therein" about someone else's paper. A link to a figure this
+    paper does not have would open nothing, which is worse than not being a link. */
+ const f=fixture();
+ await f.sync();
+ await new Promise(r=>setTimeout(r,1900));
+ const session=f.sessionOf();
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const link=f.viewDoc.createElement('div');
+ link.setAttribute('data-sc-ra-fig','9');
+ page.appendChild(link);
+ link.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true}));
+ await settle(20);
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,true,'nothing opened for a figure that is not there');
+ assert.ok(!session.figOpen);
+ f.stop();
+});
+
+test('프리프린트의 그림을 본문 왼쪽에 띄워 같이 본다 — 읽고 있는 쪽이 말하는 그림으로',async()=>{
+ /* A journal typesets a figure beside the paragraph that mentions it. bioRxiv does not: it puts
+    every figure after the references, so reading page 3 and wanting Figure 2 means scrolling eight
+    pages away, looking, and finding the sentence again. The reader asked for the figure to stand on
+    the LEFT of the text and be read with it.
+
+    Two things have to be true for that to be worth anything. The figure has to be the one the page
+    being read is talking about — page 3 says "as Fig. 2 shows", so Figure 2, which is physically on
+    page 11, not Figure 1. And the pane has to take a column rather than lie over the text, which is
+    the whole complaint this panel was fixed for at the other end. */
+ const f=fixture({structured:preprint()});
+ const split=f.doc.querySelector('#split-view');
+ await f.open();
+ assert.equal(split.style.getPropertyValue('margin-inline-start'),'','no figure column until one is asked for');
+ const pane=f.doc.querySelector('.sc-fig');
+ assert.ok(pane,'the pane is built with the panel');
+ assert.equal(pane.hidden,true,'and starts out of the way');
+
+ f.press(f.sessionOf().ui.figureBtn);
+ await settle(20);
+ assert.equal(pane.hidden,false,'the figure window is up');
+ const width=Number(String(split.style.getPropertyValue('margin-inline-start')).replace('px',''));
+ assert.ok(width>=260,`the view gives up a column of ${width}px at its start`);
+ assert.equal(String(pane.style.getPropertyValue('--sc-fig-w')),width+'px','the pane is exactly that column');
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 2',
+  'the figure the page being read is talking about, not the first one in the paper');
+ assert.match(f.doc.querySelector('.sc-fig-caption').textContent,/Activity against temperature/,
+  'the legend comes with it: that is most of what a figure says');
+
+ // Stepping by hand, and the step stops asking the text what to show.
+ const head=[...f.doc.querySelectorAll('.sc-fig-head button')];
+ const [prev,next]=head;
+ f.press(next);await settle(10);
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 3');
+ assert.equal(f.sessionOf().figFollow,false,'stepping by hand is a choice, and it is kept');
+ f.press(prev);await settle(10);
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 2');
+ f.press(prev);await settle(10);
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 1');
+ f.press(prev);await settle(10);
+ assert.equal(f.doc.querySelector('.sc-fig-label').textContent,'Figure 1','the first stays the first');
+
+ // Closed: the column goes back to the paper.
+ f.press(head[head.length-1]);
+ await settle(20);
+ assert.equal(pane.hidden,true);
+ assert.equal(split.style.getPropertyValue('margin-inline-start'),'','the paper has its column back');
+ f.stop();
+});
+
+test('그림 창과 오른쪽 패널이 함께 열려도 본문에 360px는 남는다',async()=>{
+ /* Two columns, one at each end. Neither may take the paper's last 360 px, and the one asked for
+    second is the one that gives way — the figure window is sized against what the panel already
+    has, and the panel is sized again against what the figure window took. */
+ const f=fixture({structured:preprint()});
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1100,configurable:true});
+ const split=f.doc.querySelector('#split-view');
+ split.getBoundingClientRect=()=>({left:0,right:1100,top:41,bottom:941,width:1100,height:900});
+ await f.open();
+ f.press(f.sessionOf().ui.figureBtn);
+ await settle(20);
+ const fig=Number(String(split.style.getPropertyValue('margin-inline-start')).replace('px',''))||0;
+ const panel=Number(String(split.style.getPropertyValue('inset-inline-end')).replace('px',''))||0;
+ assert.ok(fig>0&&panel>0,`both columns are there (figure ${fig}, panel ${panel})`);
+ assert.ok(1100-fig-panel>=360,`the paper keeps ${1100-fig-panel}px, which is at least 360`);
+ f.stop();
+});
+
+test('아이프레임에 우리가 남긴 픽셀 폭은 남지 않는다 — Zotero가 다시 재 주지 못해도',async()=>{
+ /* The live self-check found the view stuck at 1146px of a 1740px reader after the panel had closed
+    and its inset had been put back. Zotero sets that iframe to a PIXEL width, and a pixel width
+    measured for one column outlives the column.
+
+    What this panel can promise is only this much: it never LEAVES one. The inline width is cleared
+    before Zotero is asked to set it, so when Zotero sets it the number is the current one — and
+    when Zotero cannot be asked at all, the iframe is left on reader.css's width:100%, which follows
+    its container by itself. That second case is the one a test can hold, because the first is
+    Zotero's own arithmetic and a fake of it is always right by construction. */
+ const f=fixture();
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1920,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const inset=()=>Number(String(split.style.getPropertyValue('inset-inline-end')).replace('px',''))||0;
+ const room=()=>1920-180-inset();
+ split.getBoundingClientRect=()=>({left:180,right:1920-inset(),top:41,bottom:1012,width:room(),height:971});
+ const view=f.core._primaryView;
+ view._container={get clientWidth(){return room();},get clientHeight(){return 971;}};
+ // An iframe already pinned at a width measured for a column that no longer exists.
+ const style={width:'1146px',height:'971px',removeProperty(k){delete this[k];},setProperty(k,v){this[k]=v;}};
+ view._iframe={style,getBoundingClientRect:()=>({left:180,right:1920-inset(),top:41,bottom:1012,width:room(),height:971})};
+ // This Zotero has no such method — an older build, or one that renamed it.
+ view._resizeIframeImmediate=undefined;
+ const win=view._iframeWindow;win.Event=f.win.Event;win.dispatchEvent=()=>{};
+
+ await f.open();await new Promise(r=>setTimeout(r,1200));
+ assert.equal(inset(),372,'the panel took its column');
+ assert.equal(style.width,undefined,'the stale pin is gone, so the iframe is back on width:100%');
+ f.press(f.byText('Close panel'));await new Promise(r=>setTimeout(r,1200));
+ assert.equal(inset(),0,'the inset is back');
+ assert.equal(style.width,undefined,'and nothing of ours was left pinned on it');
+ f.stop();
+});
+
+test('패널이 열리면 본문이 좁아진 폭 안에서 가운데로 간다',async()=>{
+ /* What the reader asked for, in their own words: the right panel slides out, the left column narrows
+    by that much, "그 안에서 중간으로 가야지" — the paper goes to the middle of what is left.
+
+    Bringing the zoom down is not centring, and it is not always available: a page wider than its column
+    cannot be centred by pdf.js at all. The page carries margin:auto, which centres a page that FITS and
+    does nothing for one that overflows; the reader is then shown whichever edge the horizontal scroll
+    was at — the left one, with the rest of the line running off under the panel, which is what the
+    reader called 가린다. At a named zoom there is no scale for this panel to bring down either, pdf.js
+    owns that. So the middle of the page is put over the middle of the column by hand.
+
+    A landscape figure page in a paper whose first page is portrait is exactly this: pdf.js fits the
+    width of the page it was asked about and the wide one still runs over. */
+ const f=fixture();
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1920,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const inset=()=>Number(String(split.style.getPropertyValue('inset-inline-end')).replace('px',''))||0;
+ const room=()=>1920-171-inset();                                  // 171 px of reader sidebar, then the view
+ split.getBoundingClientRect=()=>({left:171,right:1920-inset(),top:41,bottom:941,width:room(),height:900});
+ const view=f.core._primaryView;
+ view._container={get clientWidth(){return room();}};
+ view._iframe={style:{width:'100%'},getBoundingClientRect:()=>({left:171,right:1920-inset(),top:41,bottom:941,width:room(),height:900})};
+ view._resizeIframeImmediate=()=>{};
+ const WIDE=2400;   // the landscape page, which overflows the column whatever the column is here
+ const pv={currentScaleValue:'page-width',currentScale:1,container:{
+  get clientWidth(){return room();},
+  get scrollWidth(){return Math.max(room(),WIDE);},
+  scrollLeft:0,
+  querySelector:sel=>sel==='.page'?{getBoundingClientRect:()=>({left:0,right:WIDE,top:0,bottom:1000,width:WIDE,height:1000})}:null}};
+ const win=view._iframeWindow;win.PDFViewerApplication={pdfViewer:pv};win.Event=f.win.Event;win.dispatchEvent=()=>{};
+
+ await f.open();await new Promise(r=>setTimeout(r,1200));
+ assert.equal(split.style.getPropertyValue('inset-inline-end'),'372px','the column gives up its 372');
+ const over=pv.container.scrollWidth-pv.container.clientWidth;
+ assert.ok(over>0,'this page still does not fit, which is the case centring is for');
+ assert.equal(pv.container.scrollLeft,Math.round(over/2),
+  `the paper sits in the middle of its column: ${pv.container.scrollLeft} of ${over}`);
+
+ // Closing gives the column back, and the paper is put in the middle of the wider one.
+ f.press(f.byText('Close panel'));await new Promise(r=>setTimeout(r,1200));
+ assert.equal(split.style.getPropertyValue('inset-inline-end'),'0px');
+ const back=pv.container.scrollWidth-pv.container.clientWidth;
+ assert.equal(pv.container.scrollLeft,Math.round(back/2),'and in the middle of it again once it is back');
+ f.stop();
+});
+
+test('가운데로 보내는 일은 이 패널이 폭을 바꿀 때만 한다 — 읽는 사람이 옆으로 밀어 둔 자리는 그대로',async()=>{
+ /* A reader who has scrolled sideways to look at the right-hand edge of a figure has put the paper
+    where they want it. Centring runs off a width of OURS changing, so a panel standing still never
+    moves the paper: the scroll is the reader's, and only the column is this panel's. */
+ const f=fixture();
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1920,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const view=f.core._primaryView;
+ view._container={clientWidth:1377};
+ view._iframe={style:{width:'100%'},getBoundingClientRect:()=>({left:171,right:1548,top:41,bottom:941,width:1377,height:900})};
+ view._resizeIframeImmediate=()=>{};
+ const pv={currentScaleValue:'page-width',currentScale:1,container:{clientWidth:1377,scrollWidth:2000,scrollLeft:0,
+  querySelector:sel=>sel==='.page'?{getBoundingClientRect:()=>({left:0,right:1300,top:0,bottom:1000,width:1300,height:1000})}:null}};
+ const win=view._iframeWindow;win.PDFViewerApplication={pdfViewer:pv};win.Event=f.win.Event;win.dispatchEvent=()=>{};
+ await f.open();
+ // Every pass of the settle this panel schedules has had its moment before the reader touches anything.
+ await new Promise(r=>setTimeout(r,1400));
+ pv.container.scrollLeft=640;
+ await new Promise(r=>setTimeout(r,800));
+ assert.equal(pv.container.scrollLeft,640,'nothing moved it: this panel changed no width');
+ f.stop();
+});
+
 test('a narrow reader with the sidebar open keeps 360 px for the PDF: the panel narrows, folds to the rail, and comes back when there is room',async()=>{
  const f=fixture();const html=f.doc.documentElement,split=f.doc.querySelector('#split-view');
  let width=900;Object.defineProperty(html,'clientWidth',{get:()=>width,configurable:true});
@@ -2077,4 +2405,409 @@ test('a failed look for this Mac’s voices is tried again sooner than a good on
  assert.equal(ReaderAssist.voicesFresh(none,1000+5000),true,'but nothing is hammered either');
  assert.equal(ReaderAssist.voicesFresh(none,1000+11000),false,'a bridge started while Zotero runs shows up within ten seconds');
  assert.equal(ReaderAssist.voicesFresh(null,1),false);
+});
+
+/* ---- responsive resize (Zotero right pane + page-actual), Navigator Rail, Pin Drawer, Lightbox, Citation Popover ---- */
+test('Zotero 자체 우측 창이나 창 크기 변경에도 본문이 반응형으로 줄고 가운데 정렬된다',async()=>{
+ const f=fixture();
+ let total=1920;
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{get:()=>total,configurable:true});
+ const split=f.doc.querySelector('#split-view');
+ split.getBoundingClientRect=()=>({left:180,right:total,top:41,bottom:941,width:total-180,height:900});
+ const view=f.core._primaryView;
+ view._container={get clientWidth(){return total-180;}};
+ view._iframe={style:{width:'100%',height:'100%',removeProperty(k){delete this[k];}},getBoundingClientRect:()=>({left:180,right:total,top:41,bottom:941,width:total-180,height:900})};
+ const pv={currentScaleValue:'page-actual',currentScale:1,container:{
+  get clientWidth(){return total-180;},
+  get scrollWidth(){return Math.max(total-180,Math.round(1300*pv.currentScale));},
+  scrollLeft:0,
+  querySelector:sel=>sel==='.page'?{getBoundingClientRect:()=>{const w=1300*pv.currentScale;return {left:0,right:w,top:0,bottom:1000,width:w,height:1000};}}:null}};
+ const win=view._iframeWindow;win.PDFViewerApplication={pdfViewer:pv};win.Event=f.win.Event;win.dispatchEvent=()=>{};
+ await f.sync();
+ // Zotero's own right context pane opens, shrinking the reader iframe from 1920 -> 1300 while Paper Assistant stays closed.
+ total=1300;
+ f.win.dispatchEvent(new f.win.Event('resize'));
+ await new Promise(r=>setTimeout(r,260));
+ assert.ok(pv.currentScale<1,'page-actual scales down responsively when narrowed externally');
+ assert.equal(view._iframe.style.height,'100%','height:100% on PDFView iframe is never stripped');
+ // Re-widening restores scale back toward 1.0
+ total=1920;
+ f.win.dispatchEvent(new f.win.Event('resize'));
+ await new Promise(r=>setTimeout(r,260));
+ assert.equal(pv.currentScaleValue,'page-actual','restores original zoom when room comes back');
+ f.stop();
+});
+
+test('왼쪽 내비게이터 레일(그림·표/참고문헌/목차), 분할 고정 드로어, 확대 모달, 인용 팝오버가 정식 논문처럼 동작한다',async()=>{
+ const richPaper=()=>({
+  title:'Dual ATPase-activated MANTIS',
+  abstract:'We characterise MANTIS.',
+  sections:[
+   {heading:'Abstract',level:1,page:0,kind:'abstract',paragraphs:[para(0,'MANTIS defends bacteria.')]},
+   {heading:'Introduction',level:1,page:2,kind:'body',paragraphs:[para(2,'Antiviral systems [1] are widespread (Fig. 1A, Table 1).')]},
+   {heading:'Results',level:1,page:4,kind:'body',paragraphs:[para(4,'Activity depends on MtsA (Fig. 2) [1, 2].')]}
+  ],
+  captions:[
+   {kind:'figure',label:'Figure 1',text:'Figure 1 | Protein requirements for MANTIS.',page:9},
+   {kind:'figure',label:'Figure 2',text:'Figure 2 | Inverted repeats stimulate restriction.',page:10},
+   {kind:'table',label:'Table 1',text:'Table 1 | Cryo-EM statistics.',page:8}
+  ],
+  references:[
+   {page:7,text:'1. Tesson, F. et al. Systematic view of antiviral systems. Nat. Commun. 13, 2561 (2022).'},
+   {page:7,text:'2. Payne, L. J. et al. PADLOC web server. Nucleic Acids Res. 49 (2021).'}
+  ],
+  footnotes:[],skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:[]},stats:{pages:12}
+ });
+ const f=fixture({structured:richPaper()});
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1600,configurable:true});
+ // Simulate Zotero's left sidebar open at 210px so left rail sits beside it instead of covering it.
+ f.doc.body.classList.add('sidebar-open');
+ const sidebar=f.doc.createElement('div');sidebar.id='sidebarContainer';
+ sidebar.getBoundingClientRect=()=>({left:0,right:210,top:41,bottom:941,width:210,height:900});
+ f.doc.body.appendChild(sidebar);
+ await f.sync();
+
+ // Open Left Navigator Rail directly from toolbar button [2]
+ const navBtn=f.container.querySelectorAll('button')[2];
+ f.press(navBtn);await settle(30);
+ const rail=f.doc.querySelector('.sc-fig');
+ assert.equal(rail.hidden,false);
+ assert.equal(rail.style.getPropertyValue('--sc-sidebar-w'),'210px','left rail sits beside Zotero sidebar');
+ // Grouped figures & tables rendered as thumbnail cards
+ assert.equal(rail.querySelectorAll('.sc-thumb').length,3,'2 figures + 1 table card');
+
+ // Switch to References tab and verify entries & citation count sort
+ f.press(rail.querySelector('[data-fig-tab="refs"]'));await settle(10);
+ assert.equal(rail.querySelectorAll('.sc-ref-card').length,2);
+ // Switch to Outline tab and jump to Results
+ f.press(rail.querySelector('[data-fig-tab="outline"]'));await settle(10);
+ assert.ok(rail.querySelectorAll('.sc-outline-item').length>=3);
+
+ // Switch back to Figures, pin Figure 1 in bottom split, then switch to side split
+ f.press(rail.querySelector('[data-fig-tab="figures"]'));await settle(10);
+ const pinBtn=rail.querySelector('.sc-fig-active-actions button[aria-pressed]');
+ f.press(pinBtn);await settle(10);
+ const pinDrawer=f.doc.querySelector('.sc-pin');
+ const split=f.doc.querySelector('#split-view');
+ assert.equal(pinDrawer.hidden,false,'pin drawer opens');
+ assert.equal(pinDrawer.getAttribute('data-mode'),'bottom');
+ assert.notEqual(split.style.getPropertyValue('margin-bottom'),'','bottom pin reserves bottom room');
+ // Switch to side split
+ f.press(pinDrawer.querySelector('.sc-pin-tools button[title*="split"], .sc-pin-tools button[title*="분할"]'));await settle(10);
+ assert.equal(pinDrawer.getAttribute('data-mode'),'side');
+ assert.equal(split.style.getPropertyValue('margin-bottom'),'','bottom margin restored in side mode');
+
+ // Open Lightbox and step + close with Escape
+ f.press(rail.querySelector('.sc-fig-active-actions button'));await settle(10);
+ const lb=f.doc.querySelector('.sc-lb');
+ assert.equal(lb.hidden,false,'lightbox opens');
+ assert.match(lb.querySelector('.sc-lb-title').textContent,/Figure|Table/);
+ f.doc.dispatchEvent(Object.assign(new f.win.Event('keydown',{bubbles:true}),{key:'Escape'}));await settle(10);
+ assert.equal(lb.hidden,true,'Escape closes lightbox');
+
+ // Clicking an inline reference citation opens Citation Popover and jumps to References rail tab
+ const page=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const refLink=f.viewDoc.createElement('div');
+ refLink.setAttribute('data-sc-ra-ref','ref:1,ref:2');
+ refLink.setAttribute('data-sc-ra-ref-label','[1, 2]');
+ page.appendChild(refLink);
+ await f.sessionOf().figuresPromise;
+ // Ensure viewer link click listener is attached
+ const diag=f.service.diagnose(f.reader,{fresh:false});
+ await diag.drawLinks();
+ page.appendChild(refLink);
+ refLink.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true}));await settle(20);
+ const pop=f.doc.querySelector('.sc-cite-pop');
+ assert.equal(pop.hidden,false,'citation popover opens');
+ assert.match(pop.textContent,/Tesson, F\. et al\./);
+ // Click "Show in list" -> focuses reference in left rail and closes popover
+ const showInList=[...pop.querySelectorAll('button')].find(b=>/Show in list|목록에서 보기/.test(b.textContent));
+ assert.ok(showInList);
+ f.press(showInList);await settle(20);
+ assert.equal(pop.hidden,true);
+ assert.equal(rail.querySelector('[data-fig-tab="refs"]').getAttribute('aria-selected'),'true');
+
+ // Every button in rail, pin drawer, lightbox, popover carries data-safe/data-opens/data-writes
+ for(const host of [rail,pinDrawer,lb,pop]){
+  assert.deepEqual(ReaderAssist.unmarkedButtons(host),[],'all buttons marked in '+host.className);
+ }
+
+ diag.release();
+ f.stop();
+ assert.equal(f.doc.querySelectorAll('[data-sc-ra]').length,0,'every overlay removed on stop');
+});
+
+test('숨긴 창이나 백그라운드 탭에서는 슬라이드를 건너뛰고 page-width를 바로 다시 맞춘다',async()=>{
+ /* On a hidden Gecko window (`open -gj`), CSS transitions stay frozen at 0% (leaving the panel at
+    translateX(100%) off-screen) and content-window setTimeout is throttled past 1 s. Skipping the
+    slide on hidden documents, scheduling layout settle on unthrottled timers, and bridging a stale
+    inner container width during named-zoom refit keeps both panel position and page-width accurate. */
+ const f=fixture();
+ Object.defineProperty(f.doc,'hidden',{value:true,configurable:true});
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1512,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const inset=()=>Number(String(split.style.getPropertyValue('inset-inline-end')).replace('px',''))||0;
+ const room=()=>1512-180-inset();
+ split.getBoundingClientRect=()=>({left:180,right:1512-inset(),top:41,bottom:941,width:room(),height:900});
+ const view=f.core._primaryView;
+ view._container={get clientWidth(){return room();}};
+ view._iframe={style:{width:'100%'},getBoundingClientRect:()=>({left:180,right:1512-inset(),top:41,bottom:941,width:room(),height:900})};
+ // Simulate pdf.js container whose natural clientWidth lags at 1332 unless bridged by inline style.width.
+ let inlineW='';
+ const containerStyle={
+  get width(){return inlineW;},
+  set width(v){inlineW=String(v||'');},
+  getPropertyValue(k){return k==='width'?inlineW:'';},
+  getPropertyPriority(){return '';},
+  setProperty(k,v){if(k==='width')inlineW=String(v||'');},
+  removeProperty(k){if(k==='width')inlineW='';}
+ };
+ let currentScale=2.0,scaleValue='page-width',pageWidth=1292;
+ const pv={
+  container:{
+   style:containerStyle,
+   get clientWidth(){return inlineW?parseFloat(inlineW):1332;},
+   scrollWidth:1332,scrollLeft:0,
+   querySelector:sel=>sel==='.page'?{getBoundingClientRect:()=>({left:0,right:pageWidth,top:0,bottom:1000,width:pageWidth,height:1000})}:null
+  },
+  get currentScale(){return currentScale;},
+  set currentScale(v){currentScale=v;pageWidth=Math.round(646*v);},
+  get currentScaleValue(){return scaleValue;},
+  set currentScaleValue(v){
+   scaleValue=String(v);
+   if(scaleValue==='page-width'){
+    currentScale=(pv.container.clientWidth-40)/646;
+    pageWidth=Math.round(pv.container.clientWidth-40);
+   }
+  },
+  update(){}
+ };
+ const win=view._iframeWindow;win.PDFViewerApplication={pdfViewer:pv};win.Event=f.win.Event;win.dispatchEvent=()=>{};
+ // Wrap doc.defaultView with a throttled content-window setTimeout without mutating globalThis.setTimeout.
+ let contentTimers=0;
+ const contentWin=new Proxy(f.win,{
+  get(target,prop){
+   if(prop==='matchMedia')return ()=>({matches:false});
+   if(prop==='setTimeout')return ()=>{contentTimers++;return -999;};
+   if(prop==='clearTimeout')return ()=>{};
+   const v=Reflect.get(target,prop,target);
+   return typeof v==='function'?v.bind(target):v;
+  }
+ });
+ Object.defineProperty(f.doc,'defaultView',{configurable:true,get:()=>contentWin});
+ const diag=f.service.diagnose(f.reader,{fresh:true});
+ diag.slide(true);
+ diag.open();
+ // Slide is skipped on hidden doc: no frozen translateX(100%) or transition.
+ assert.equal(diag.panel().hidden,false);
+ assert.equal(diag.panel().style.transform,'');
+ await new Promise(r=>realSetTimeout(r,120));
+ assert.equal(contentTimers,0,'layout timers bypassed the throttled hidden content window');
+ assert.equal(scaleValue,'page-width','named zoom mode preserved');
+ assert.ok(pageWidth<=room()+1,`page shrank to ${pageWidth}px inside ${room()}px room`);
+ assert.equal(inlineW,'','temporary container width bridge restored cleanly');
+ diag.close();
+ await new Promise(r=>realSetTimeout(r,120));
+ assert.equal(diag.panel().hidden,true);
+ assert.equal(pageWidth,1292,'closing restores full page-width');
+ diag.release();
+ f.stop();
+});
+
+test('리사이저 드래그 중 iframe 포인터를 막고 전환을 끄며, 링크 재페인팅과 sync는 불필요한 흔들림을 만들지 않는다',async()=>{
+ const f=fixture();
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1360,configurable:true});
+ const split=f.doc.querySelector('#split-view');split.style.setProperty('inset-inline-end','0px');
+ const view=f.reader._internalReader._primaryView;
+ const iframeStyle={pointerEvents:'',removeProperty(k){if(k==='pointer-events')this.pointerEvents='';}};
+ view._iframe={style:iframeStyle,getBoundingClientRect:()=>({left:0,right:980,top:41,bottom:900,width:980,height:859})};
+ await f.open();await settle(30);
+ const panel=f.panel();
+ const handle=panel.querySelector('.sc-ra-resizer');
+ const down=new f.win.Event('pointerdown');down.button=0;down.clientX=988;down.pointerId=1;
+ handle.dispatchEvent(down);
+ assert.equal(panel.getAttribute('data-dragging'),'true','dragging disables panel transitions');
+ assert.equal(iframeStyle.pointerEvents,'none','iframe does not steal pointer during fast drag');
+ const move=new f.win.Event('pointermove');move.clientX=920;move.pointerId=1;
+ handle.dispatchEvent(move);
+ const up=new f.win.Event('pointerup');up.pointerId=1;
+ handle.dispatchEvent(up);
+ assert.equal(panel.getAttribute('data-dragging'),null,'drag state clears on release');
+ assert.equal(iframeStyle.pointerEvents,'','iframe pointer-events restored');
+
+ // Steady-state sync() must not reset split-view styles when nothing drifted
+ const beforeInset=split.style.getPropertyValue('inset-inline-end');
+ let setCalls=0;
+ const origSet=split.style.setProperty.bind(split.style);
+ split.style.setProperty=(k,v,p)=>{setCalls++;return origSet(k,v,p);};
+ await f.sync();
+ assert.equal(setCalls,0,'steady 1s sync does not touch layout styles when nothing drifted');
+ assert.equal(split.style.getPropertyValue('inset-inline-end'),beforeInset);
+ split.style.setProperty=origSet;
+
+ // Incremental link painting: already-stamped page links survive repeat pagerendered without flicker
+ const s=f.sessionOf();
+ s.figures=[{id:'main:1',kind:'figure',group:'main',label:'Figure 1',number:1,page:2,text:'Demo caption'}];
+ s.figItems=s.figures;
+ s.refs=[{id:'ref:1',num:1,label:'[1] Kim (2025)',text:'Kim et al. 2025.',raw:'1. Kim et al. 2025.',firstAuthor:'Kim',firstAuthorNorm:'kim',year:'2025',yearNum:'2025',page:4,citedPages:[],citeCount:0}];
+ const p3=f.viewDoc.querySelector('.page[data-page-number="3"]');
+ p3.getBoundingClientRect=()=>({left:0,top:0,width:600,height:800});
+ const layer=f.viewDoc.createElement('div');layer.className='textLayer';
+ const span=f.viewDoc.createElement('span');span.textContent='As shown in Fig. 1 and [1], it works.';
+ layer.appendChild(span);p3.appendChild(layer);
+ f.viewDoc.createRange=()=>({setStart(){},setEnd(){},getClientRects:()=>[{left:60,top:80,width:40,height:14}],detach(){}});
+ const busHandlers={};
+ view._iframeWindow.PDFViewerApplication={eventBus:{on:(n,fn)=>{(busHandlers[n]||=[]).push(fn);},off(){}}};
+ await f.sync();
+ for(const fn of busHandlers.pagerendered||[])fn();
+ const firstLink=p3.querySelector('[data-sc-ra-fig]');
+ assert.ok(firstLink,'figure link painted on first render');
+ for(const fn of busHandlers.pagerendered||[])fn();
+ assert.strictEqual(p3.querySelector('[data-sc-ra-fig]'),firstLink,'repeat pagerendered keeps existing link DOM node without flicker');
+
+ // Clicking neutral white space inside the PDF viewer dismisses an open citation popover
+ s.citePop.hidden=false;
+ const blankDown=new f.win.Event('pointerdown',{bubbles:true});
+ p3.dispatchEvent(blankDown);
+ assert.equal(s.citePop.hidden,true,'outside pointerdown in viewer dismisses citation popover');
+ f.stop();
+});
+
+test('20회 개선 검증: PDF iframe 안에서도 ESC 계층 닫기, Shift+클릭 직행 확대, 캡션 숨김, 흰 여백 자동 크롭, 핀 단축키·돌아가기 바가 동작한다',async()=>{
+ // 1. Smart whitespace auto-crop bounds (R6)
+ const makeRGBA=(w,h,rect)=>{
+  const buf=new Uint8ClampedArray(w*h*4);
+  buf.fill(255);
+  if(rect){
+   for(let y=rect.y;y<rect.y+rect.h;y++){
+    for(let x=rect.x;x<rect.x+rect.w;x++){
+     const i=(y*w+x)*4;
+     buf[i]=30;buf[i+1]=50;buf[i+2]=80;buf[i+3]=255;
+    }
+   }
+  }
+  return buf;
+ };
+ // A 200x200 page with figure content centered in 50..150 x 40..140 -> trimmed tightly!
+ const trimmed=ReaderAssist.findContentBounds(makeRGBA(200,200,{x:50,y:40,w:100,h:100}),200,200,{pad:10});
+ assert.ok(trimmed,'trims wasted white margins around a figure');
+ assert.ok(trimmed.x>=38&&trimmed.x<=42&&trimmed.width<=125&&trimmed.height<=125);
+ // Full-bleed figure (almost entire page covered) -> untouched!
+ assert.equal(ReaderAssist.findContentBounds(makeRGBA(200,200,{x:4,y:4,w:192,h:192}),200,200,{pad:10}),null);
+ // Completely blank white page -> untouched!
+ assert.equal(ReaderAssist.findContentBounds(makeRGBA(200,200,null),200,200,{pad:10}),null);
+
+ // 2. Full layered ESC stack from inside PDF viewer iframe (vdoc) + Shift+Click Lightbox + shortcuts + return bar
+ const richPaper=()=>({
+  title:'MANTIS defence',
+  abstract:'Summary.',
+  sections:[
+   {heading:'Introduction',level:1,page:2,kind:'body',paragraphs:[para(2,'As shown in Fig. 1A and Fig. 2 [1].')]},
+   {heading:'Results',level:1,page:4,kind:'body',paragraphs:[para(4,'Further data in Fig. 2.')]}
+  ],
+  captions:[
+   {kind:'figure',label:'Figure 1',text:'Figure 1 | Architecture of MANTIS.',page:9},
+   {kind:'figure',label:'Figure 2',text:'Figure 2 | Cryo-EM complex.',page:10}
+  ],
+  references:[
+   {page:7,text:'1. Tesson, F. et al. Antiviral systems. Nat. Commun. 13 (2022). doi:10.1038/s41467-022-30269-9'}
+  ],
+  footnotes:[],skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:[]},stats:{pages:12}
+ });
+ const f=fixture({structured:richPaper()});
+ const launched=[];f.Z.launchURL=url=>launched.push(url);
+ Object.defineProperty(f.doc.documentElement,'clientWidth',{value:1600,configurable:true});
+ await f.sync();
+ const s=f.sessionOf();
+ await s.figuresPromise;
+ const diag=f.service.diagnose(f.reader,{fresh:false});
+ await diag.drawLinks();
+
+ // Build an in-text figure link inside vdoc (the PDF viewer iframe)
+ const p1=f.viewDoc.querySelector('.page[data-page-number="1"]');
+ const figLink=f.viewDoc.createElement('div');
+ figLink.setAttribute('data-sc-ra-fig','1');
+ figLink.setAttribute('data-sc-ra-fig-id','main:1');
+ p1.appendChild(figLink);
+
+ // Plain click in vdoc -> opens Left Figure Rail -> pressing Escape IN vdoc immediately closes the Rail!
+ figLink.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true,cancelable:true}));
+ await settle(20);
+ assert.equal(s.figOpen,true,'clicking figure opens Left Rail');
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,false);
+ const escInVdoc=Object.assign(new f.viewDoc.defaultView.Event('keydown',{bubbles:true,cancelable:true}),{key:'Escape'});
+ f.viewDoc.dispatchEvent(escInVdoc);
+ await settle(10);
+ assert.equal(escInVdoc.defaultPrevented,true,'Escape inside PDF viewer iframe is captured');
+ assert.equal(s.figOpen,false,'Escape right after clicking a figure closes the figure window');
+ assert.equal(f.doc.querySelector('.sc-fig').hidden,true);
+
+ // Shift+Click on in-text Fig. 1 -> opens Full-Screen Lightbox directly!
+ s.figActedAt=0;
+ const shiftClick=Object.assign(new f.viewDoc.defaultView.Event('click',{bubbles:true,cancelable:true}),{shiftKey:true});
+ figLink.dispatchEvent(shiftClick);
+ await settle(15);
+ const lb=f.doc.querySelector('.sc-lb');
+ assert.equal(lb.hidden,false,'Shift+Click on Fig. 1 opens Lightbox directly');
+ assert.match(lb.querySelector('.sc-lb-count').textContent,/1 \/ 2/,'counter shows 1 / 2');
+
+ // Lightbox keyboard shortcuts: 'c' toggles caption, '+' zooms in, '0' resets, ']' steps to Fig 2, 'p' pins
+ const sendKey=(target,key)=>target.dispatchEvent(Object.assign(new f.win.Event('keydown',{bubbles:true,cancelable:true}),{key}));
+ assert.equal(lb.querySelector('.sc-lb-cap').hidden,false);
+ sendKey(f.doc,'c');
+ assert.equal(lb.querySelector('.sc-lb-cap').hidden,true,'C hides caption for 100% height');
+ sendKey(f.doc,'c');
+ assert.equal(lb.querySelector('.sc-lb-cap').hidden,false,'C restores caption');
+ sendKey(f.doc,'+');
+ assert.equal(s.lbZoom,1.25,'+ zooms in');
+ sendKey(f.doc,'0');
+ assert.equal(s.lbZoom,1,'0 resets zoom');
+ sendKey(f.doc,']');
+ assert.equal(s.lbItem.label,'Figure 2','] steps to next figure');
+ assert.match(lb.querySelector('.sc-lb-count').textContent,/2 \/ 2/);
+ sendKey(f.doc,'p');
+ assert.equal(s.pins.length,1,'P pins figure from Lightbox');
+ assert.equal(f.doc.querySelector('.sc-pin').hidden,false);
+
+ // Layered Escape stack: open Rail + search + Citation Popover + Pin + Lightbox -> each Escape peels one layer
+ f.press(f.container.querySelectorAll('button')[2]);await settle(15);
+ s.fig.search.value='MANTIS';
+ s.citePop.hidden=false;
+ sendKey(f.viewDoc,'Escape');assert.equal(lb.hidden,true,'1st Esc closes Lightbox');
+ sendKey(f.viewDoc,'Escape');assert.equal(s.citePop.hidden,true,'2nd Esc closes Citation Popover');
+ sendKey(f.viewDoc,'Escape');assert.equal(s.fig.search.value,'','3rd Esc clears Rail search');
+ sendKey(f.viewDoc,'Escape');assert.equal(s.pins.length,0,'4th Esc closes Pin Drawer');
+ assert.equal(s.figOpen,true,'Rail still open until next Esc');
+ sendKey(f.viewDoc,'Escape');assert.equal(s.figOpen,false,'5th Esc closes Left Rail');
+
+ // Pin Drawer prev/next + per-pin zoom + Return-to-page bar + DOI link in Citation Popover
+ f.press(f.container.querySelectorAll('button')[2]);await settle(15);
+ const goPageBtn=[...f.doc.querySelectorAll('.sc-fig-active-actions button')].at(-1);
+ f.press(goPageBtn);await settle(10);
+ assert.equal(s.fig.returnBar.hidden,false,'jumping to a figure page shows return-to-reading-page bar');
+ assert.match(s.fig.returnBtn.textContent,/p\. 3|p\.3/,'remembers reading page 3');
+ f.press(s.fig.returnBtn);await settle(10);
+ assert.equal(s.fig.returnBar.hidden,true,'clicking return bar hides it and jumps back');
+ assert.equal(f.navs.at(-1).pageIndex,2);
+
+ // DOI button inside Citation Popover launches https://doi.org/...
+ const refLink=f.viewDoc.createElement('div');
+ refLink.setAttribute('data-sc-ra-ref','ref:1');
+ refLink.setAttribute('data-sc-ra-ref-label','[1]');
+ p1.appendChild(refLink);
+ s.figActedAt=0;
+ refLink.dispatchEvent(new f.viewDoc.defaultView.Event('click',{bubbles:true,cancelable:true}));
+ await settle(20);
+ const doiBtn=f.doc.querySelector('.sc-cite-pop button[data-opens="network"]');
+ assert.ok(doiBtn,'DOI button present and marked data-opens=network');
+ f.press(doiBtn);await settle(5);
+ assert.deepEqual(launched,['https://doi.org/10.1038/s41467-022-30269-9']);
+
+ // Verify zero unmarked buttons across all overlays
+ for(const sel of ['.sc-ra','.sc-fig','.sc-pin','.sc-lb','.sc-cite-pop']){
+  assert.deepEqual(ReaderAssist.unmarkedButtons(f.doc.querySelector(sel)),[],'all buttons marked in '+sel);
+ }
+
+ diag.release();
+ f.stop();
 });

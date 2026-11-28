@@ -578,3 +578,83 @@ test('a Stop the bridge never hears fails the stop line (no 499), and the panel 
   assert.equal(report.ai.stop.lengthAfter2s, report.ai.stop.lengthAtStop, 'the panel itself shows nothing after Stop');
   t.f.service.stop();
 });
+
+test('a report with a value JSON.stringify refuses is still written, and a write that fails is said out loud', () => {
+  /* The run of 2026-11-28 ended with "→ /Users/.../style-custom-reader-check.json" and no such file:
+     one live object in a step's data defeated JSON.stringify, the throw was caught, and the only
+     record of it was a field nobody printed. The numbers are the point of the check. */
+  const node = {nodeType: 1, nodeName: 'DIV'};
+  const report = {steps: [{name: 'one', pass: true}], data: {el: node, later: Promise.resolve(1), how: () => 1}};
+  report.data.self = report;
+  assert.throws(() => JSON.stringify(report), /circular|Converting/i);
+  const written = Live.safeJSON(report);
+  const back = JSON.parse(written);
+  assert.equal(back.steps[0].name, 'one');
+  assert.equal(back.data.el, '[node DIV]');
+  assert.equal(back.data.later, '[promise]');
+  assert.equal(back.data.self, '[circular]');
+  assert.match(back.data.how, /^\[function/);
+  // And selfcheck.js says so when the write itself fails, rather than naming a path that is not there.
+  const source = fs.readFileSync(new URL('../src/selfcheck.js', import.meta.url), 'utf8');
+  assert.match(source, /report\.writeError \? ' \(NOT WRITTEN: ' \+ report\.writeError \+ '\)' : ''/);
+});
+
+test('a hidden window is waited for, and if it stays hidden the check says pdf.js painted nothing instead of blaming the panel', async () => {
+  /* The house rule starts Zotero with `open -gj`, hidden. A hidden window runs no refresh driver, so
+     pdf.js never gets the animation frame it asks for to finish a page (pdf.mjs
+     InternalRenderTask._scheduleNext) and #renderTextLayer() — which only runs once the canvas is
+     done — never runs. Three steps read that text layer. They used to read "the panel drew no link";
+     now the check waits for the window, and says which it was. */
+  let reads = 0;
+  const shown = f => {
+    const vdoc = f.reader._internalReader._primaryView._iframeWindow.document;
+    Object.defineProperty(vdoc, 'hidden', {configurable: true, get() { reads++; return reads <= 4; }});
+    return vdoc;
+  };
+  const f = liveFake();
+  shown(f);
+  const report = await Live.run(f.Z, f.runtime, {io: f.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT});
+  assert.ok(reads > 4, `the window was polled until it was shown (${reads} reads)`);
+  assert.equal(typeof report.waitedForWindow, 'number', 'and how long it waited is in the report');
+  const step = report.steps.find(s => /^render:/.test(s.name));
+  assert.ok(step, 'the run has a step for what pdf.js laid out');
+  // linkedom gives every box no size, so no span counts here; what is checked is that the check
+  // stopped waiting once the window was shown and measured it rather than excusing itself.
+  assert.match(step.detail, /document\.hidden false/, 'it measured a shown window');
+  assert.doesNotMatch(step.detail, /bring Zotero to the front/, 'and did not blame a hidden window for it');
+
+  // A window that never comes back: the step fails, and names the reason and what to do about it.
+  const g = liveFake();
+  const vdoc = g.reader._internalReader._primaryView._iframeWindow.document;
+  Object.defineProperty(vdoc, 'hidden', {configurable: true, get: () => true});
+  for (const el of vdoc.querySelectorAll('.textLayer')) el.remove();
+  const stuck = await Live.run(g.Z, g.runtime, {io: g.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 1000});
+  const blocked = stuck.steps.find(s => /^render:/.test(s.name));
+  assert.equal(blocked.pass, false, 'nothing laid out is not a pass');
+  assert.match(blocked.detail, /requestAnimationFrame/, 'the detail names the mechanism');
+  assert.match(blocked.detail, /bring Zotero to the front/, 'and the one thing that would fix the measurement');
+  assert.ok(stuck.notes.some(n => /window was hidden/.test(n)), 'and the report carries the note');
+});
+
+test('safeJSON survives Gecko DeadObject proxies that throw on every trap including toJSON', () => {
+  /* After cleanup() closes the check's reader tab, any cross-compartment object still held inside
+     report becomes a Gecko DeadObject proxy that throws TypeError("can't access dead object") on
+     EVERY operation — including JSON.stringify's own pre-replacer `toJSON` lookup. */
+  const die = () => { throw new TypeError("can't access dead object"); };
+  const dead = new Proxy({}, {
+    get: die, ownKeys: die, getOwnPropertyDescriptor: die, getPrototypeOf: die, has: die
+  });
+  assert.throws(() => JSON.stringify({dead}), /can't access dead object/);
+  const report = {
+    version: '0.59.64',
+    steps: [{name: 'fit', pass: true, data: {rect: dead, list: [1, dead, {nested: dead}], ok: 42}}],
+    topDead: dead
+  };
+  const text = Live.safeJSON(report);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.version, '0.59.64');
+  assert.equal(parsed.topDead, '[dead object]');
+  assert.equal(parsed.steps[0].data.rect, '[dead object]');
+  assert.deepEqual(parsed.steps[0].data.list, [1, '[dead object]', {nested: '[dead object]'}]);
+  assert.equal(parsed.steps[0].data.ok, 42);
+});

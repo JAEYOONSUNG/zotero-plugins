@@ -28,6 +28,75 @@
   const RENDERED = 3;   // pdf.js RenderingStates.FINISHED (viewer.mjs)
 
   const clean = value => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  /* JSON for a report built out of live objects: a cycle, a function, a DOM node, a Gecko DeadObject
+     whose compartment closed during cleanup, or anything else JSON.stringify refuses becomes a short
+     word about what it was, so one bad field never costs the whole report. JSON.stringify calls
+     value.toJSON() before a replacer ever runs, so a plain-JS walk sanitizes the tree first. */
+  function sanitizeJSON(held, ancestors = new Set(), depth = 0) {
+    if (held === null || held === undefined) return held;
+    let kind;
+    try { kind = typeof held; } catch (_) { return '[dead object]'; }
+    if (kind === 'boolean' || kind === 'string') return held;
+    if (kind === 'number') return Number.isFinite(held) ? held : null;
+    if (kind === 'bigint') { try { return String(held) + 'n'; } catch (_) { return '[bigint]'; } }
+    if (kind === 'symbol') return undefined;
+    if (kind === 'function') { try { return '[function ' + (held.name || 'anonymous') + ']'; } catch (_) { return '[dead object]'; } }
+    if (kind !== 'object') return undefined;
+    if (depth > 40) return '[deep]';
+    try { if (ancestors.has(held)) return '[circular]'; } catch (_) { return '[dead object]'; }
+    // Probe liveness before inspecting properties: a Gecko DeadObject throws on prototype/ownKeys/get.
+    try { Object.getPrototypeOf(held); } catch (_) { return '[dead object]'; }
+    let nodeType;
+    try { nodeType = held.nodeType; } catch (_) { return '[dead object]'; }
+    if (typeof nodeType === 'number') {
+      let name = nodeType;
+      try { name = held.nodeName || nodeType; } catch (_) {}
+      return '[node ' + name + ']';
+    }
+    let thenFn;
+    try { thenFn = held.then; } catch (_) { return '[dead object]'; }
+    if (typeof thenFn === 'function') return '[promise]';
+    let toJSON;
+    try { toJSON = held.toJSON; } catch (_) { return '[dead object]'; }
+    if (typeof toJSON === 'function') {
+      try {
+        const plain = toJSON.call(held);
+        if (plain !== held) return sanitizeJSON(plain, ancestors, depth + 1);
+      } catch (_) { return '[dead object]'; }
+    }
+    let isArr = false;
+    try { isArr = Array.isArray(held); } catch (_) { return '[dead object]'; }
+    ancestors.add(held);
+    try {
+      if (isArr) {
+        let len = 0;
+        try { len = Number(held.length) || 0; } catch (_) { return '[dead object]'; }
+        const out = [];
+        for (let i = 0; i < len; i++) {
+          let item;
+          try { item = held[i]; } catch (_) { out.push('[dead object]'); continue; }
+          const v = sanitizeJSON(item, ancestors, depth + 1);
+          out.push(v === undefined ? null : v);
+        }
+        return out;
+      }
+      let keys;
+      try { keys = Object.keys(held); } catch (_) { return '[dead object]'; }
+      const out = {};
+      for (const k of keys) {
+        let item;
+        try { item = held[k]; } catch (_) { out[k] = '[dead object]'; continue; }
+        const v = sanitizeJSON(item, ancestors, depth + 1);
+        if (v !== undefined) out[k] = v;
+      }
+      return out;
+    } finally {
+      ancestors.delete(held);
+    }
+  }
+  function safeJSON(value, space = 1) {
+    return JSON.stringify(sanitizeJSON(value), null, space);
+  }
   const truncate = (value, n = 120) => { const s = clean(value); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
   const message = error => String(error && error.message || error || 'failed');
 
@@ -486,7 +555,7 @@
     const PT = opts.paperText || root.StyleCustomPaperText || null;
     const started = now();
     const report = {version: runtime.version, when: new Date().toISOString(), attachment: null, mode: null, steps: [], timings: {}, blocked: [], guards: [], notes: []};
-    const add = (name, pass, detail, data) => report.steps.push({name, pass: !!pass, detail: String(detail == null ? '' : detail), ...(data ? {data} : {})});
+    const add = (name, pass, detail, data) => report.steps.push({name, pass: !!pass, detail: String(detail == null ? '' : detail), ...(data ? {data: sanitizeJSON(data)} : {})});
     // The timer behind every time limit (a test passes one that never fires, so its fast sleep is not a timeout).
     const after = opts.after || sleep;
     const limit = (promise, ms, what) => Promise.race([promise, after(ms).then(() => { throw new Error(`${what} took longer than ${Math.round(ms / 1000)} s`); })]);
@@ -620,8 +689,78 @@
         return out.filter(v => v.rect && v.rect.width > 0);
       };
 
+      /* pdf.js finishes a page in chunks and asks for the next one with requestAnimationFrame
+         (pdf.mjs: InternalRenderTask._scheduleNext, `this.#rAF = window.requestAnimationFrame(...)`,
+         taken whenever `_useRequestAnimationFrame` is true, which it is in a window). A hidden window
+         — Zotero started with `open -gj`, as the house rule asks — fires no animation frames, so a
+         page that pauses once never resumes, `#renderTextLayer()` (viewer.mjs, inside the
+         `_drawCanvas(...).then(...)`) never runs, and the text layer stays empty. Nothing the panel
+         does can draw a link on a page pdf.js has not laid out, so the check says which it is
+         rather than blaming the overlay. renderingState: 0 INITIAL, 1 RUNNING, 2 PAUSED, 3 FINISHED. */
+      const WINDOW_WAIT_MS = Number(opts.windowWaitMs) >= 0 ? Number(opts.windowWaitMs) : 45000;
+      let waitedForWindow = null;
+      const pageView = n => { try { const v = viewer(); return v && typeof v.getPageView === 'function' ? v.getPageView(n - 1) : null; } catch (ignored) { return null; } };
+      const renderState = () => {
+        let hidden = null; try { hidden = !!(vdoc() && vdoc().hidden); } catch (ignored) {}
+        const pages = [];
+        try { const v = viewer(); for (let n = 1; n <= Math.min(Number(v && v.pagesCount) || 0, 12); n++) {
+          const pv = pageView(n), box = pageBox(n);
+          pages.push({page: n, state: pv ? Number(pv.renderingState) : null, loaded: !!(pv && pv.pdfPage), spans: box ? textSpans(box.el).length : 0});
+        } } catch (ignored) {}
+        return {hidden, pages, finished: pages.filter(p => p.state === RENDERED).length, withText: pages.filter(p => p.spans > 0).length};
+      };
+      /* Asks pdf.js for these pages and waits for their text layers. forceRendering() is the viewer's
+         own entry point (pdf_viewer.js): it picks the highest-priority visible page, loads it and hands
+         it to the rendering queue. Where frames are flowing this finishes the page; where they are not
+         it at least starts it, and the report then says so with numbers. */
+      const paintPages = async (numbers, {tries = 40, each = 100} = {}) => {
+        const want = [...new Set(numbers.filter(n => n > 0))];
+        const spansOn = n => { const box = pageBox(n); return box ? textSpans(box.el).length : 0; };
+        /* The house rule starts Zotero hidden, and a hidden window runs no refresh driver: no animation
+           frames for pdf.js to finish a page with, and no word to the view's iframe that it changed
+           size. Nothing here can make a frame happen — but one glance at Zotero does, so the check
+           waits a while for the window rather than reporting the panel broken. It waits only when it
+           has to, and only once: the second call finds the window already there. */
+        if (waitedForWindow === null) {
+          waitedForWindow = 0;
+          const t = now();
+          for (let i = 0; i < Math.round(WINDOW_WAIT_MS / 250); i++) {
+            let hidden = true; try { hidden = !!(vdoc() && vdoc().hidden); } catch (ignored) {}
+            if (!hidden) break;
+            await sleep(250);
+          }
+          waitedForWindow = Math.round(now() - t);
+          report.waitedForWindow = waitedForWindow;
+        }
+        for (const n of want) {
+          try { const v = viewer(), pv = pageView(n);
+            if (v && pv && !pv.pdfPage && app.pdfDocument) { const page = await app.pdfDocument.getPage(n); if (!pv.pdfPage) pv.setPdfPage(page); }
+            if (own && v) v.currentPageNumber = n;
+            if (v && v.renderingQueue && pv && Number(pv.renderingState) !== RENDERED) v.renderingQueue.renderView(pv);
+          } catch (ignored) {}
+        }
+        const t = now();
+        for (let i = 0; i < tries && want.some(n => !spansOn(n)); i++) {
+          try { const v = viewer(); if (v && typeof v.forceRendering === 'function') v.forceRendering(); } catch (ignored) {}
+          await sleep(each);
+        }
+        return {...renderState(), waitedMs: Math.round(now() - t), waitedForWindow, asked: want, got: want.map(n => ({page: n, spans: spansOn(n)}))};
+      };
+
       handle.open();
       await sleep(250);
+      await check('render: pdf.js laid out the text of the page the links go on', async () => {
+        const first = extraction && extraction.units ? extraction.units.map(u => handle.pageNumberOf(u)).find(Boolean) : null;
+        const state = await paintPages([first || 1]);
+        const blocked = state.hidden && !state.withText;
+        if (blocked) report.notes.push('the window was hidden: pdf.js paints nothing, so every step that reads the text layer could not be measured');
+        report.painting = state;
+        return {pass: state.withText > 0, data: state,
+          detail: (blocked ? `the window stayed hidden for the ${Math.round(WINDOW_WAIT_MS / 1000)} s it was waited for, so pdf.js stopped mid-render and laid out no text (pdf.mjs InternalRenderTask._scheduleNext asks for the next chunk with requestAnimationFrame, which a hidden window never fires): bring Zotero to the front and run the check again · ` : '')
+            + (state.waitedForWindow ? `waited ${state.waitedForWindow} ms for the window to be shown · ` : '')
+            + `document.hidden ${state.hidden} · ${state.finished} of ${state.pages.length} page(s) finished, ${state.withText} with a text layer · waited ${state.waitedMs} ms · `
+            + state.pages.slice(0, 6).map(p => `p${p.page} state ${p.state}${p.spans ? ' ' + p.spans + ' spans' : ''}`).join(', ')};
+      }, WINDOW_WAIT_MS + 20000);
       await check('re-fit: page 1 fits the viewer narrowed by the panel', async () => {
         const mode = before.scaleValue;
         if (!/^(?:page-width|page-fit|auto)$/.test(String(mode))) return {pass: true, detail: `zoom is fixed at ${mode} (${before.scale}); a fixed zoom is not re-fitted`};
@@ -642,6 +781,14 @@
         data.views = views.map(v => ({name: v.name, right: Math.round(v.rect.right)}));
         if (!views.length) problems.push('no PDF view container found');
         for (const v of views) if (pr && !besideNotUnder(v.rect, pr)) problems.push(`the PDF view (${v.name}) reaches ${Math.round(v.rect.right)}px, under the panel that starts at ${Math.round(pr.left)}px (${Math.round(overlapRatio(pr, v.rect) * 100)}% of the panel covers the PDF)`);
+        // Every closed overlay root (lightbox, pin drawer, citation popover, closed figure rail) must actually compute display:none.
+        for (const sel of ['.sc-lb', '.sc-pin', '.sc-cite-pop', '.sc-fig']) {
+          const el = handle.doc && handle.doc.querySelector(sel);
+          if (el && el.hidden) {
+            const disp = (() => { try { return String(handle.win.getComputedStyle(el).display || ''); } catch (_) { return ''; } })();
+            if (disp && disp !== 'none') problems.push(`closed overlay ${sel}[hidden] is visible (display:${disp})`);
+          }
+        }
         const RA = root.CustomStyleReaderAssist;
         if (RA && typeof RA.unmarkedButtons === 'function') { const u = RA.unmarkedButtons(panel); if (u.length) problems.push('buttons without data-safe/data-opens/data-writes: ' + u.map(b => truncate(b.textContent || b.getAttribute('aria-label'), 20)).join(' | ')); }
         for (const id of ['ask', 'translate', 'listen']) {
@@ -717,6 +864,30 @@
           detail: problems.length ? problems.join(' ; ') : `inset ${before.layout.map(l => `${l.id}=${JSON.stringify(l.value)}${l.priority ? ' !' + l.priority : ''}`).join(', ') || 'none'} restored, zoom ${value} ${scale}`};
       });
 
+      /* The element the panel narrows, and whether an animation on it is still running. The push and
+         fit steps disagreed about the column coming back, and neither could say whether the inset had
+         been restored and not yet PRESENTED: a self-check runs in a background tab, and Zotero puts
+         unselected, non-speaking tabs to sleep (chrome/content/zotero/xpcom/reader.js), so a 240 ms
+         transition and a 240 ms setTimeout are two clocks that need not agree. This is the one
+         measurement that tells a column that never came back from one that was still on its way. */
+      const splitState = () => {
+        try {
+          const frame = reader._internalReader._primaryView._iframe;
+          const split = frame && frame.closest && frame.closest('#split-view, .split-view');
+          if (!split) return null;
+          const css = handle.win.getComputedStyle(split);
+          let animations = [];
+          try {
+            animations = (split.getAnimations ? split.getAnimations() : [])
+              .filter(a => a && a.transitionProperty)
+              .map(a => { let progress = null; try { progress = a.effect.getComputedTiming().progress; } catch (ignored) {} return {property: a.transitionProperty, pending: !!a.pending, progress}; });
+          } catch (ignored) {}
+          return {hidden: !!handle.doc.hidden, open: !!handle.session.open, inline: String(split.style.cssText || ''),
+                  box: rectOf(split), inset: css.insetInlineEnd, margin: css.marginInlineEnd,
+                  width: css.width, maxWidth: css.maxWidth, container: (handle.iframeInfo ? handle.iframeInfo().container : 0), animations};
+        } catch (ignored) { return null; }
+      };
+
       await check('push: at a fixed zoom, the slide moves the page over with the view', async () => {
         /* What the reader sees: a set zoom (not page-width, which refits by itself), the panel sliding in, and the page
            re-centred in the narrower view once the slide is over. Measured in the reader's own coordinates. */
@@ -735,7 +906,10 @@
         const a1 = area(), p1 = pageAt(), pr = rectOf(handle.panel());
         // The middle of what pdf.js lays pages out in, while the panel is open: the view less its vertical scrollbar.
         const inner1 = (() => { try { const c = vdoc().getElementById('viewerContainer'); return c ? Number(c.clientWidth) || 0 : 0; } catch (ignored) { return 0; } })();
+        const pinned1 = handle.iframeInfo ? handle.iframeInfo() : null;
         handle.close(); await sleep(900); handle.slide(false);
+        const pinned2 = handle.iframeInfo ? handle.iframeInfo() : null;
+        const split2 = splitState();
         const zoomAfter = Number(v.currentScale);
         try { v.currentScaleValue = keep; } catch (ignored) {}
         await sleep(200);
@@ -749,8 +923,17 @@
                 if (Math.abs((p1.left + p1.right) - (p0.left + p0.right)) < 2 && Math.abs(a1.right - a0.right) > 20) problems.push('the page did not move although the view narrowed');
         if (p1.left < a1.left - 1 || p1.right > a1.right + 1) problems.push(`the page (${r(p1.left)}–${r(p1.right)}) does not fit the narrowed view (${r(a1.left)}–${r(a1.right)}) although it fitted the full one`);
         if (Math.abs(zoomAfter - zoomBefore) > 1e-3) problems.push(`closing left the zoom at ${zoomAfter.toFixed(3)}, not ${zoomBefore.toFixed(3)}`);
-        return {pass: !problems.length, data: {a0, a1, p0, p1, panel: pr},
-          detail: (problems.length ? problems.join(' ; ') + ' · ' : '') + `view ${r(a0.left)}–${r(a0.right)} → ${r(a1.left)}–${r(a1.right)}, page ${r(p0.left)}–${r(p0.right)} → ${r(p1.left)}–${r(p1.right)}, panel from ${r(pr.left)} · zoom ${zoomBefore.toFixed(3)}, back to ${zoomAfter.toFixed(3)} on close`};
+        /* What the iframe is pinned to, open and closed: a column that does not come back is a pin
+           that outlived it, and this is the line that says so instead of the next step failing. */
+        if (pinned2 && pinned2.container > 0 && pinned2.rect && Math.abs(pinned2.rect.width - pinned2.container) > 2) {
+          problems.push(`after closing, the iframe is ${r(pinned2.rect.width)}px in a ${r(pinned2.container)}px container (inline "${pinned2.inline}")`);
+        }
+        if (split2) {
+          const running = split2.animations.filter(a => a.progress !== null && a.progress < 1);
+          if (running.length) problems.push(`after closing, ${running.map(a => a.property + ' is ' + Math.round(a.progress * 100) + '% through').join(' and ')}`);
+        }
+        return {pass: !problems.length, data: {a0, a1, p0, p1, panel: pr, pinned: {open: pinned1, closed: pinned2}, split: split2},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '') + (split2 ? `split inset ${split2.inset} w ${split2.width}${split2.hidden ? ' (tab hidden)' : ''} · ` : '') + `view ${r(a0.left)}–${r(a0.right)} → ${r(a1.left)}–${r(a1.right)}, page ${r(p0.left)}–${r(p0.right)} → ${r(p1.left)}–${r(p1.right)}, panel from ${r(pr.left)} · zoom ${zoomBefore.toFixed(3)}, back to ${zoomAfter.toFixed(3)} on close · iframe open ${pinned1 ? pinned1.rect && pinned1.rect.width : '?'}/${pinned1 ? pinned1.container : '?'}, closed ${pinned2 && pinned2.rect ? pinned2.rect.width : '?'}/${pinned2 ? pinned2.container : '?'}`};
       });
 
       await check('fit: a page-width zoom is laid out again for the narrowed view', async () => {
@@ -769,6 +952,8 @@
         try { v.currentScaleValue = 'page-width'; } catch (ignored) {}
         await sleep(500);
         const a0 = area(), p0 = pageAt();
+        const pinned0 = handle.iframeInfo ? handle.iframeInfo() : null;
+        const split0 = splitState();
         if (!p0 || !(p0.right - p0.left > 1)) { try { v.currentScaleValue = keep; } catch (ignored) {} return {pass: true, detail: 'the page lost its size under a page-width zoom (the reader is hidden); not probed'}; }
         handle.slide(true); handle.open();
         await sleep(1400);
@@ -781,8 +966,94 @@
         if (a1.right > pr.left + 2) problems.push(`the view still reaches ${r(a1.right)}px, under the panel from ${r(pr.left)}px`);
         if (p1.right > a1.right + 1) problems.push(`the page reaches ${r(p1.right)}px, past the narrowed view's edge at ${r(a1.right)}px: it was not laid out again`);
         if (p1.right - p1.left >= p0.right - p0.left - 4) problems.push(`the page is still ${r(p1.right - p1.left)}px wide (was ${r(p0.right - p0.left)}px): it did not shrink with the view`);
-        return {pass: !problems.length, data: {a0, a1, p0, p1},
-          detail: (problems.length ? problems.join(' ; ') + ' · ' : '') + `page-width: view ${r(a0.right - a0.left)} → ${r(a1.right - a1.left)}px, page ${r(p0.right - p0.left)} → ${r(p1.right - p1.left)}px, ends at ${r(p1.right)} with the panel from ${r(pr.left)}`};
+        /* A step that opens the panel and sees the view unchanged has not measured a refit that failed:
+           it has measured a panel that was already open, or a column that never came back from the
+           step before. Saying which is the difference between a bug and a sequence. */
+        if (Math.abs((a1.right - a1.left) - (a0.right - a0.left)) < 2) {
+          problems.length = 0;
+          return {pass: false, data: {a0, a1, p0, p1, pinned: pinned0, split: split0},
+            detail: `the view did not narrow when the panel opened (${r(a0.right - a0.left)}px before and after); `
+              + `it started this step at ${r(a0.right - a0.left)}px with the iframe inline "${pinned0 ? pinned0.inline : '?'}" in a ${pinned0 ? pinned0.container : '?'}px container`
+              + (split0 ? ` · split-view inline "${split0.inline}" computed inset ${split0.inset} margin ${split0.margin} width ${split0.width}`
+                 + `, ${split0.animations.length ? split0.animations.map(a => a.property + '@' + (a.progress === null ? '?' : Math.round(a.progress * 100) + '%')).join(' ') : 'no transition running'}`
+                 + `, panel ${split0.open ? 'open' : 'closed'}${split0.hidden ? ', tab hidden' : ''}` : '')};
+        }
+        /* A page that will not refit in a hidden window is not a bug in the panel. pdf.js works out a
+           named zoom when its own window is told it changed size, and that telling rides on the refresh
+           driver — the same clock that feeds requestAnimationFrame, and the same one a hidden window
+           does not run. The page divs keep the size they were given when the document was opened. */
+        const paint = report.painting;
+        const stalled = !!(split0 && split0.hidden) && !!paint && !paint.withText;
+        return {pass: !problems.length, data: {a0, a1, p0, p1, pinned: pinned0, split: split0, stalled},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
+            + (stalled ? 'the window is hidden: pdf.js has painted no page and is not told its own window changed size, so a named zoom is never worked out again · ' : '')
+            + `page-width: view ${r(a0.right - a0.left)} → ${r(a1.right - a1.left)}px, page ${r(p0.right - p0.left)} → ${r(p1.right - p1.left)}px, ends at ${r(p1.right)} with the panel from ${r(pr.left)}`
+            + ` · document.hidden ${split0 ? split0.hidden : '?'}`};
+      });
+
+      await check('figures: the paper\u2019s figures are found and the text links to them', async () => {
+        /* The reader pointed at "(Fig. 1B)" in a preprint and nothing happened, because the figure
+           window was reachable only through a button in a panel they had not opened. The links are on
+           the page itself now, so this measures the page: how many mentions became links, how wide
+           they are, and whether pressing one opens the figure it names. */
+        if (!handle.figures) return {pass: true, detail: 'this build has no figure window'};
+        const found = await handle.figures();
+        if (!found.list.length) return {pass: true, detail: 'this paper has no figure captions to link to'};
+        /* A link can only be drawn over text pdf.js has laid out. The body pages come first (a
+           preprint names its figures there), then the pages the figures themselves are on. */
+        const body = extraction && extraction.units ? [...new Set(extraction.units.map(u => handle.pageNumberOf(u)).filter(Boolean))] : [];
+        const paint = await paintPages([...body.slice(0, 3), ...found.list.map(f => f.page)].slice(0, 5));
+        const drawn = await handle.drawLinks();
+        const sample = handle.linkSample();
+        const problems = [];
+        if (!drawn && paint.hidden && !paint.withText) problems.push('pdf.js laid out no text at all (the window is hidden: no animation frames, so no page finishes)');
+        else if (!drawn) problems.push('no mention in the text became a link');
+        for (const one of sample) if (!(one.w > 2 && one.h > 2)) problems.push(`a link to figure ${one.figure} has no size (${one.w}x${one.h})`);
+        return {pass: !problems.length, data: {figures: found.list, atEnd: found.atEnd, drawn, sample, paint},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
+            + `${paint.withText} page(s) with text laid out · `
+            + `${found.list.length} figure(s) (${found.list.map(f => f.label + ' p.' + f.page).join(', ')})`
+            + `${found.atEnd ? ', kept at the end as a preprint does' : ''} · ${drawn} link(s) on the pages laid out`
+            + (sample.length ? ` · first ${sample.map(x => 'fig ' + x.figure + ' ' + x.w + 'x' + x.h).join(', ')}` : '')};
+      });
+
+      await check('figures: pressing a link opens the figure beside the text, not over it', async () => {
+        if (!handle.figures || !handle.pressLink) return {pass: true, detail: 'this build has no figure window'};
+        const found = await handle.figures();
+        if (!found.list.length) return {pass: true, detail: 'this paper has no figures'};
+        const want = found.list.find(f => f.number > 0) || found.list[0];
+        const body = extraction && extraction.units ? [...new Set(extraction.units.map(u => handle.pageNumberOf(u)).filter(Boolean))] : [];
+        await paintPages([...body.slice(0, 3), want.page].slice(0, 4));
+        await handle.drawLinks();
+        const pressed = handle.pressLink(want.number);
+        if (!pressed) {
+          /* No link on a page pdf.js has laid out is not a failure of the window: the figure may be
+             named only on pages that are not on screen. The window itself is opened and measured. */
+          handle.figureOpen(true);
+        }
+        await sleep(900);
+        const state = handle.figureState();
+        const views = handle.viewContainers().map(node => rectOf(node)).filter(Boolean);
+        const problems = [];
+        if (!state.open) problems.push('the figure window did not open');
+        if (!(state.pushed > 0)) problems.push('the view gave up no column for it');
+        if (state.rect && views.length) {
+          for (const v of views) if (v.width > 0 && v.left < state.rect.right - 2) problems.push(`the view starts at ${Math.round(v.left)}px, under the figure window ending at ${Math.round(state.rect.right)}px`);
+        }
+        if (pressed && state.held && want.number > 0 && state.held.label !== want.label) problems.push(`pressing ${want.label} showed ${state.held.label}`);
+        /* The pointerup must be taken here, or the same one reaches Zotero's listener on the viewer's
+           window and the paper scrolls to whatever was under the finger instead. */
+        if (pressed && pressed.taken === false) problems.push('the pointerup was not taken, so Zotero navigates on the same press');
+        handle.figureOpen(false);
+        await sleep(600);
+        const after = handle.figureState();
+        if (after.pushed > 0) problems.push('closing left the column taken');
+        if (after.start.some(value => value)) problems.push(`closing left a start margin: ${after.start.join(', ')}`);
+        return {pass: !problems.length, data: {state, after, pressed, want},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
+            + `${pressed ? 'pressed a link in the text with a real ' + (pressed.way || 'press') + (pressed.taken ? ' (taken, so Zotero does not navigate)' : '') : 'no link on a laid-out page, opened it by hand'}`
+            + ` · showed ${state.held ? state.held.label + ' (p. ' + state.held.page + ')' : 'nothing'}`
+            + ` · column ${state.pushed}px, window ${state.rect ? state.rect.width : '?'}px, back to ${after.pushed}px on close`};
       });
 
       await check('follow-along: the mark lies on the sentence in the text layer', async () => {
@@ -791,10 +1062,10 @@
         if (!unit) throw new Error('no body sentence with positions');
         const page = handle.pageNumberOf(unit);
         let box = pageBox(page), spans = textSpans(box && box.el);
-        if (!spans.length && own && viewer()) {
-          // Only on the check's own tab: bring the page into view so pdf.js lays out its text layer.
-          try { viewer().currentPageNumber = page; } catch (ignored) {}
-          for (let i = 0; i < 50 && !spans.length; i++) { await sleep(100); box = pageBox(page); spans = textSpans(box && box.el); }
+        if (!spans.length && viewer()) {
+          // Ask pdf.js for the page and wait for its text layer; on the check's own tab it is scrolled to as well.
+          await paintPages([page], {tries: 50});
+          box = pageBox(page); spans = textSpans(box && box.el);
         }
         if (!box || !box.el) throw new Error(`page ${page} has no element`);
         if (!spans.length) {
@@ -1032,14 +1303,19 @@
         report.closed = closed;
         if (io && paths && Zotero.DataDirectory) {
           report.path = paths.join(Zotero.DataDirectory.dir, REPORT_FILE);
-          try { await io.writeUTF8(report.path, JSON.stringify(report, null, 1)); } catch (error) { report.writeError = message(error); }
+          /* The run of 2026-11-28 said "→ /Users/.../style-custom-reader-check.json" and wrote no such
+             file: one `data` field held something JSON.stringify would not take, the throw was caught
+             here, and the only record of it was a field nobody read. The numbers are the whole point of
+             the check, so a value that cannot be written is replaced by a note of what it was, and a
+             write that still fails is said out loud in the step itself. */
+          try { await io.writeUTF8(report.path, safeJSON(report)); } catch (error) { report.writeError = message(error); }
         }
       }
       return report;
     }
   }
 
-  const api = {run, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
+  const api = {run, safeJSON, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
     percentToPx, overlayAgreement, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
     createSpies, guards, guardSpeech, isLocalURL, listenersOf, paddingBox, textSpans, truncate};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -209,7 +209,8 @@
       const live = root.CustomStyleSelfCheckReader || (typeof require === 'function' ? require('./selfcheck-reader.js') : null);
       if (!live || typeof live.run !== 'function') throw new Error('selfcheck-reader.js is not loaded');
       const report = await live.run(Zotero, runtime, {...(timeoutMs ? {timeoutMs} : {}), ai});
-      const where = report.path ? ' → ' + report.path : '';
+      // A report that could not be written is worth more said than lost: the detail is all that is left of it.
+      const where = (report.path ? ' → ' + report.path : '') + (report.writeError ? ' (NOT WRITTEN: ' + report.writeError + ')' : '');
       const failed = report.steps.filter(step => !step.pass);
       if (failed.length) throw new Error(`${failed.length} of ${report.steps.length} reader steps failed: ` + failed.map(step => `${step.name}: ${step.detail}`).join(' ; ') + where);
       return `${report.steps.length} reader steps passed on item ${report.attachment ? report.attachment.itemID : '?'} in ${report.timings.total} ms (${report.mode || 'no reader'}): `
