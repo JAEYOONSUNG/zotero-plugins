@@ -3,6 +3,7 @@
    full notice is in bridge/tts/LICENSE-supertonic. Changes: console output removed. The model weights
    are downloaded by bridge/install.sh under their own OpenRAIL-M licence and are not in this repository. */
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import * as ort from 'onnxruntime-node';
@@ -425,7 +426,10 @@ export function loadVoiceStyle(voiceStylePaths, verbose = false) {
  * Load text to speech components
  */
 export async function loadTextToSpeech(onnxDir, useGpu = false) {
-    const opts = {};
+    /* Cap ONNX threads so background baking never saturates every core and starves the bridge HTTP server. */
+    const cpus = Math.max(1, (os.cpus && os.cpus().length) || 4);
+    const intra = Number(process.env.STYLE_CUSTOM_ONNX_THREADS) || Math.max(2, Math.min(4, Math.floor(cpus / 3)));
+    const opts = { intraOpNumThreads: intra, interOpNumThreads: 1 };
     if (useGpu) {
         throw new Error('GPU mode is not supported yet');
     } else {

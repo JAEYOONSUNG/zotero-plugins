@@ -96,10 +96,50 @@ function readingOf({places = [], visited = 0, total = 0, seconds = 0, at = ''} =
   return Object.keys(out).length ? out : null;
 }
 
+/* The institutions (research teams) behind a paper, corresponding author's lab first, then by author
+   count. Compact ({n, c?, l?}) so 1,200 papers stay tiny while letting the phone show affiliations
+   directly on tap without hitting the network. */
+function affiliationsOf(people) {
+  const list = Array.isArray(people) ? people : [];
+  const byName = new Map();
+  for (const person of list) {
+    if (!person || typeof person !== 'object') continue;
+    const rawList = Array.isArray(person.institutions) && person.institutions.length
+      ? person.institutions
+      : (person.institution ? [{institution: person.institution, country: person.country}] : []);
+    const fallbackCC = String(person.country || '').trim().toUpperCase();
+    const lead = !!person.corresponding;
+    for (const inst of rawList) {
+      const name = String((inst && (inst.institution || inst.name)) || '').replace(/\s+/g, ' ').trim();
+      if (!name) continue;
+      const keyName = name.toLowerCase();
+      const cc = String((inst && inst.country) || fallbackCC || '').trim().toUpperCase();
+      let rec = byName.get(keyName);
+      if (!rec) {
+        rec = {n: name.slice(0, 100), count: 0, l: 0, c: /^[A-Z]{2}$/.test(cc) ? cc : ''};
+        byName.set(keyName, rec);
+      }
+      rec.count += 1;
+      if (lead) rec.l = 1;
+      if (!rec.c && /^[A-Z]{2}$/.test(cc)) rec.c = cc;
+    }
+  }
+  return [...byName.values()]
+    .sort((a, b) => (b.l - a.l) || (b.count - a.count) || a.n.localeCompare(b.n))
+    .slice(0, 8)
+    .map(r => {
+      const entry = {n: r.n};
+      if (r.c) entry.c = r.c;
+      if (r.l) entry.l = 1;
+      return entry;
+    });
+}
+
 /* One paper's facts, or null when there is nothing worth sending. */
 function factsFor({item = {}, work = {}, reading = null} = {}) {
   const metrics = item.metrics || {};
   const {countries, lead} = countriesOf(work.people);
+  const affs = affiliationsOf(work.people);
   const out = {};
   const jif = num(metrics.impactFactor);
   if (jif !== null) out.jif = round(jif);
@@ -110,6 +150,7 @@ function factsFor({item = {}, work = {}, reading = null} = {}) {
   if (year !== null) out.year = year;
   if (countries.length) out.from = countries;
   if (lead) out.lead = lead;
+  if (affs.length) out.affs = affs;
   if (num(item.seconds)) out.seconds = Math.round(item.seconds);
   // How far through it the reader got, and the colour it was marked with by hand.
   const read = reading && typeof reading === 'object' ? reading : null;
@@ -179,7 +220,7 @@ function bandOf(jif) {
   return 'low';
 }
 
-  const api = {libraryFacts, factsFor, countriesOf, readingOf, bandOf, BANDS, MARKS};
+  const api = {libraryFacts, factsFor, countriesOf, affiliationsOf, readingOf, bandOf, BANDS, MARKS};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CustomStyleLibraryFacts = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

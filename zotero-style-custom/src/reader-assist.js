@@ -1503,11 +1503,15 @@
     if(session.destroyed||!bake||!bake.id||!bake.config)return;
     try{
      const r=await Z.HTTP.request('GET',bake.config.base+'/v1/audio/book/'+bake.id,{headers:{Authorization:'Bearer '+bake.config.token},
-      responseType:'json',timeout:10000,successCodes:false,errorDelayMax:0});
+      responseType:'json',timeout:15000,successCodes:false,errorDelayMax:0});
      if(session.destroyed||session.bake!==bake)return;
-     if(r&&r.status===200&&r.response&&r.response.id)session.bake={...bake,...r.response};
+     if(r&&r.status===200&&r.response&&r.response.id)session.bake={...bake,...r.response,_pollFails:0};
      else if(r&&r.status===404)session.bake={...bake,state:'failed',error:t('만들던 작업이 사라졌습니다')};
-    }catch(error){session.bake={...bake,state:'failed',error:describe(error)};}
+    }catch(error){
+     const fails=(bake._pollFails||0)+1;
+     if(fails<3)session.bake={...bake,_pollFails:fails};
+     else session.bake={...bake,state:'failed',error:describe(error)};
+    }
     paintBake(session);
     if(['speaking','encoding','waiting'].includes(session.bake.state))pollBake(session);
    },BAKE_POLL);
@@ -1650,7 +1654,13 @@
    try{
     const config=runtime.assist&&typeof runtime.assist.bridge==='function'?await runtime.assist.bridge():null;
     if(config){
-     const r=await Z.HTTP.request('GET',config.base+'/v1/audio/voices',{headers:{Authorization:'Bearer '+config.token},responseType:'json',timeout:15000,successCodes:false,errorDelayMax:0});
+     const ask=()=>Z.HTTP.request('GET',config.base+'/v1/audio/voices',{headers:{Authorization:'Bearer '+config.token},responseType:'json',timeout:15000,successCodes:false,errorDelayMax:0});
+     let r=null;
+     try{r=await ask();}catch(_){r=null;}
+     if(!r||r.status!==200){
+      await new Promise(resolve=>setTimeout(resolve,1200));
+      try{r=await ask();}catch(_){r=null;}
+     }
      const body=r&&r.status===200?r.response:null;
      if(body&&body.available&&Array.isArray(body.models)&&body.models.length)value={config,models:body.models,out:body.bake&&body.bake.out||''};
     }

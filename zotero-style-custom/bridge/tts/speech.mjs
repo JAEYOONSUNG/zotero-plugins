@@ -65,8 +65,13 @@ export function create(dir = HERE) {
       listing = out;
       return out;
     },
-    /* Load every model now, so the first sentence a reader asks for does not also wait for the weights. */
-    async warm() { for (const mod of await models(dir)) { const e = await engineFor(mod.ID); if (e && e.load) await e.load(); } },
+    /* Warm the primary model (Supertonic) on startup; larger optional models load on first use so cold boot never stalls HTTP. */
+    async warm() {
+      const first = (await models(dir))[0];
+      if (!first) return;
+      const e = await engineFor(first.ID);
+      if (e && e.load) await e.load();
+    },
     async say({model, text, lang = 'en', voice = '', rate = 1}) {
       const engine = await engineFor(model);
       if (!engine) throw new Error('no speech model is installed');

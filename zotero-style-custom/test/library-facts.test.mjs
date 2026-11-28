@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import LF from '../src/library-facts.js';
-const {libraryFacts, factsFor, countriesOf, readingOf, bandOf, MARKS} = LF;
+const {libraryFacts, factsFor, countriesOf, affiliationsOf, readingOf, bandOf, MARKS} = LF;
 
 test('the countries a paper was written in, the corresponding author first', () => {
   const people = [
@@ -160,4 +160,20 @@ test('the real library fits in a file a phone can fetch at once', async () => {
   for (const paper of Object.values(out.papers)) {
     assert.ok(!('title' in paper) && !('authors' in paper));
   }
+});
+
+test('affiliationsOf deduplicates institutions, keeps corresponding team first, and stays compact', () => {
+  const people = [
+    {name: 'A', institution: 'University of Exeter', country: 'GB', corresponding: false},
+    {name: 'B', institution: 'University of Exeter', country: 'GB', corresponding: false},
+    {name: 'C', institutions: [{institution: 'University of Bristol'}, {institution: 'New England Biolabs'}], country: 'GB', corresponding: true}
+  ];
+  const affs = affiliationsOf(people);
+  assert.deepEqual(affs, [
+    {n: 'New England Biolabs', c: 'GB', l: 1},
+    {n: 'University of Bristol', c: 'GB', l: 1},
+    {n: 'University of Exeter', c: 'GB'}
+  ]);
+  const facts = factsFor({work: {people}});
+  assert.deepEqual(facts.affs, affs);
 });

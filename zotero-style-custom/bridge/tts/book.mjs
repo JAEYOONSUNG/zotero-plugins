@@ -445,6 +445,8 @@ export function createBaker({speech, outDir, tmpDir, afconvert = '/usr/bin/afcon
           if (job.cancelled) throw Object.assign(new Error('cancelled'), {cancelled: true});
         }
         const piece = job.pieces[i];
+        // Yield to the HTTP server event loop between pieces so /health, /v1/audio/voices and live speech stay responsive.
+        await new Promise(resolve => setImmediate(resolve));
         const said = await speech.say({model: job.model, text: piece.text, lang: job.lang, voice: job.voice, rate: job.rate});
         const said2 = pcmOf(said.audio), sampleRate = said2.sampleRate;
         if (!rate) rate = sampleRate;
