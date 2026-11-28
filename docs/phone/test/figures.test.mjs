@@ -6,7 +6,8 @@ import {
   parseCaptionText, extractPaperGuide, citationSpans,
   isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
   orderPageItems, buildArticle, tokenizeParagraph,
-  extractAffiliationsFromText, parseOpenAlexAffiliations
+  extractAffiliationsFromText, parseOpenAlexAffiliations,
+  classifyMajorSection, majorSectionsOf
 } from '../figures.js';
 
 test('ligatures and typographic minuses match mentions while mapping back to raw offsets', () => {
@@ -245,4 +246,39 @@ Bacterial defence systems are diverse.\fPage 2 body.`;
     {n: 'University of Bristol', c: 'GB', l: 1, who: ['Szczelkun']},
     {n: 'Durham University', c: 'GB', who: ['Went']}
   ]);
+});
+
+test('majorSectionsOf extracts IMRaD landmark quick-jump buttons in reading order and falls back to custom headings', () => {
+  assert.equal(classifyMajorSection('Materials and Methods').kind, 'methods');
+  assert.equal(classifyMajorSection('2. Results and Discussion').kind, 'results-disc');
+  const article = {
+    abstract: 'A concise abstract.',
+    sections: [
+      {id: 'art-sec-0', heading: 'Introduction', level: 1, page: 1, blocks: [{text: 'x'}]},
+      {id: 'art-sec-1', heading: 'Results', level: 1, page: 3, blocks: [{text: 'x'}]},
+      {id: 'art-sec-2', heading: 'MANTIS cleaves DNA', level: 2, page: 4, blocks: [{text: 'x'}]},
+      {id: 'art-sec-3', heading: 'Discussion', level: 1, page: 10, blocks: [{text: 'x'}]},
+      {id: 'art-sec-4', heading: 'Methods', level: 1, page: 14, blocks: [{text: 'x'}]}
+    ]
+  };
+  const guide = {references: [{id: 'ref:1', page: 12}], outline: []};
+  const majors = majorSectionsOf(article, guide);
+  assert.deepEqual(majors.map(m => [m.kind, m.targetId || m.page]), [
+    ['abstract', 'art-abs'],
+    ['intro', 'art-sec-0'],
+    ['results', 'art-sec-1'],
+    ['discussion', 'art-sec-3'],
+    ['methods', 'art-sec-4'],
+    ['refs', 12]
+  ]);
+
+  // Review paper without IMRaD headings falls back to top-level custom headings
+  const review = {
+    abstract: '',
+    sections: [
+      {id: 'art-sec-0', heading: 'Phage defence ecology', level: 1, page: 1, blocks: [{text: 'x'}]},
+      {id: 'art-sec-1', heading: 'Molecular mechanisms', level: 1, page: 5, blocks: [{text: 'x'}]}
+    ]
+  };
+  assert.deepEqual(majorSectionsOf(review, {references: [], outline: []}).map(m => m.kind), ['custom', 'custom']);
 });

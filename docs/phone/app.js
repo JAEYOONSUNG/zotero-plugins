@@ -24,20 +24,20 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
 import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
-        extractAffiliationsFromText, parseOpenAlexAffiliations} from './figures.js';
+        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v31';
+export const BUILD = 'nonmun-v32';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
               read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.',
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
-              paperMode: 'np.paper.mode',
+              paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip'};
 const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽음'], ['done', '완료']];
@@ -3143,7 +3143,9 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                // Figures/tables, references and outline extracted from the open PDF.
                guide: null, guideLoading: false, navTab: 'figs', navQuery: '',
                pins: [], activePin: null, lbFig: null, lbZoom: 1, thumbRendered: new Set(),
-               lbOpenedAt: 0, pinOpenedAt: 0, activeCiteKey: '', activeSection: '', artLastTop: 0};
+               lbOpenedAt: 0, pinOpenedAt: 0, activeCiteKey: '', activeSection: '', artLastTop: 0,
+               jumpOrigin: null, jumpTimer: null, activeJumpId: '', scrollSaveTimer: null, explicitAt: false,
+               restoredScroll: false};
 
 export function paperViewMode(held) {
   return held === 'pdf' ? 'pdf' : 'read';
@@ -3157,6 +3159,7 @@ export function nightWanted(held, dark) {
   return !!dark;
 }
 const nightOn = () => nightWanted(localStorage.getItem(NIGHT), darkWanted(localStorage.getItem(KEYS.theme), phoneIsDark()));
+const sepiaOn = () => localStorage.getItem(KEYS.sepia) === 'on' && !nightOn();
 
 /* While there is something to say, it stands where the page would be. */
 /* The page number, shown while the pages are moving and for a moment after, so a reader with the
@@ -3209,6 +3212,9 @@ function leftPaper() {
   paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.articlePage = 1; paper.pdfError = false;
   paper.guide = null; paper.guideLoading = false; paper.pins = []; paper.activePin = null; paper.lbFig = null;
   paper.lbOpenedAt = 0; paper.pinOpenedAt = 0; paper.activeCiteKey = ''; paper.activeSection = ''; paper.artLastTop = 0;
+  paper.jumpOrigin = null; clearTimeout(paper.jumpTimer); paper.jumpTimer = null; paper.activeJumpId = '';
+  clearTimeout(paper.scrollSaveTimer); paper.scrollSaveTimer = null; paper.restoredScroll = false;
+  $('paper-back-jump').hidden = true;
   paper.thumbRendered.clear();
   $('paper-view').classList.remove('with-player');
   $('paper-article').classList.remove('with-player');
@@ -3228,6 +3234,9 @@ async function openPaper(item, {at = 0} = {}) {
   paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.pdfError = false;
   paper.guide = null; paper.guideLoading = false; paper.pins = []; paper.activePin = null; paper.lbFig = null;
   paper.lbOpenedAt = 0; paper.pinOpenedAt = 0; paper.activeCiteKey = ''; paper.activeSection = ''; paper.artLastTop = 0;
+  paper.jumpOrigin = null; clearTimeout(paper.jumpTimer); paper.jumpTimer = null; paper.activeJumpId = '';
+  clearTimeout(paper.scrollSaveTimer); paper.scrollSaveTimer = null; paper.explicitAt = at > 0; paper.restoredScroll = false;
+  $('paper-back-jump').hidden = true;
   paper.navQuery = ''; paper.thumbRendered.clear();
   paper.viewMode = paperViewMode(localStorage.getItem(KEYS.paperMode));
   paper.initialPage = at > 0 ? at : Number(localStorage.getItem(KEYS.page + item.key)) || 1;
@@ -3242,10 +3251,15 @@ async function openPaper(item, {at = 0} = {}) {
   $('paper-found').textContent = '';
   $('paper-nav-q').value = '';
   paper.text = [];
-  const night = nightOn();
+  const night = nightOn(), sepia = sepiaOn();
   $('paper-view').classList.toggle('night', night);
   $('paper-article').classList.toggle('night', night);
+  $('paper-article').classList.toggle('sepia', sepia);
   $('paper-night').setAttribute('aria-pressed', String(night));
+  $('paper-sepia').setAttribute('aria-pressed', String(sepia));
+  const foldedBar = localStorage.getItem(KEYS.barFold) === 'on';
+  $('paper-bar').classList.toggle('compact', foldedBar);
+  $('paper-bar-fold').setAttribute('aria-expanded', String(!foldedBar));
   paper.item = item;
   listen.item = item;
   // The library offers back whichever of the two a paper was last left in the middle of.
@@ -3336,6 +3350,7 @@ function reportPaperPage(n, total) {
     if (pages) localStorage.setItem(KEYS.of + paper.item.key, String(pages));
   }
   highlightNearStripFigures();
+  if (paper.viewMode === 'pdf') syncActiveJumpUI();
 }
 
 /* The player on the PDF screen: the same one the transcript uses, so a paper carries on from
@@ -3400,12 +3415,21 @@ function findInPaper(query) {
   const list = $('paper-found');
   list.textContent = '';
   const needle = String(query || '').trim().toLowerCase();
-  if (needle.length < 2) { $('paper-hits').textContent = paper.text.length ? '' : '본문 색인이 없습니다'; return; }
+  const artBlocks = [];
+  if (paper.article) {
+    if (paper.article.abstract) artBlocks.push({page: 1, text: paper.article.abstract, blockId: 'art-abs'});
+    for (const sec of paper.article.sections || []) {
+      for (const b of sec.blocks || []) artBlocks.push({page: b.page || sec.page || 1, text: b.text, blockId: b.id});
+    }
+  }
+  const source = (paper.viewMode === 'read' && artBlocks.length)
+    ? artBlocks : (paper.text.length ? paper.text : artBlocks);
+  if (needle.length < 2) { $('paper-hits').textContent = source.length ? '' : '본문 색인이 없습니다'; return; }
   const hits = [];
-  for (const unit of paper.text) {
+  for (const unit of source) {
     const at = unit.text.toLowerCase().indexOf(needle);
     if (at < 0) continue;
-    hits.push({page: unit.page, at, text: unit.text});
+    hits.push({page: unit.page, at, text: unit.text, blockId: unit.blockId || ''});
     if (hits.length >= 80) break;
   }
   $('paper-hits').textContent = hits.length ? `${hits.length}${hits.length >= 80 ? '+' : ''}곳` : '없음';
@@ -3417,7 +3441,19 @@ function findInPaper(query) {
     el('span', {text: (from ? '…' : '') + hit.text.slice(from, hit.at)}, line);
     el('b', {text: hit.text.slice(hit.at, hit.at + needle.length)}, line);
     el('span', {text: hit.text.slice(hit.at + needle.length, hit.at + needle.length + 70) + '…'}, line);
-    row.addEventListener('click', () => { gotoPaperPage(hit.page); });
+    row.addEventListener('click', () => {
+      rememberJumpOrigin();
+      if (paper.viewMode === 'read' && hit.blockId && !$('paper-article').hidden) {
+        const target = $('paper-article').querySelector(`[data-block-id="${hit.blockId}"]`);
+        if (target) {
+          scrollArticleToElement(target);
+          $('paper-finder').hidden = true;
+          return;
+        }
+      }
+      gotoPaperPage(hit.page);
+      $('paper-finder').hidden = true;
+    });
   }
 }
 
@@ -3634,6 +3670,14 @@ function unpaintMark() {
 const PAPER_MODES = [['read', '읽기'], ['pdf', 'PDF']];
 const NAV_TABS = [['figs', '그림·표'], ['refs', '참고문헌'], ['outline', '목차']];
 const FIG_GROUPS = [['main', '본문 그림'], ['extended', '확장 데이터'], ['supp', '보충 그림'], ['table', '표']];
+const MAJOR_LABELS = [
+  ['abstract', '초록'], ['intro', '서론'], ['background', '배경'],
+  ['results', '결과'], ['results-disc', '결과·논의'], ['discussion', '논의'],
+  ['conclusion', '결론'], ['methods', '방법'], ['limitations', '한계'], ['refs', '참고문헌']
+];
+const MAJOR_LABEL_MAP = new Map(MAJOR_LABELS);
+const majorLabelOf = sec => (sec && sec.kind !== 'custom' && MAJOR_LABEL_MAP.has(sec.kind)
+  ? t(MAJOR_LABEL_MAP.get(sec.kind)) : String((sec && sec.label) || ''));
 
 function buildPaperModeToggle() {
   const track = $('paper-mode');
@@ -3732,12 +3776,143 @@ function gotoPaperPage(n, {preferPdf = false} = {}) {
 }
 
 let artScrollWait = false;
+function rememberJumpOrigin() {
+  const host = $('paper-article');
+  paper.jumpOrigin = {
+    mode: paper.viewMode,
+    scrollTop: host ? (host.scrollTop || 0) : 0,
+    page: paper.viewMode === 'read' ? paper.articlePage : (paper.viewer ? paper.viewer.page() : 1)
+  };
+  const btn = $('paper-back-jump');
+  if (!btn) return;
+  btn.hidden = false;
+  clearTimeout(paper.jumpTimer);
+  paper.jumpTimer = setTimeout(() => { btn.hidden = true; paper.jumpOrigin = null; }, 9000);
+}
+
+function restoreJumpOrigin() {
+  const origin = paper.jumpOrigin;
+  clearTimeout(paper.jumpTimer);
+  paper.jumpTimer = null;
+  paper.jumpOrigin = null;
+  $('paper-back-jump').hidden = true;
+  if (!origin) return;
+  if (origin.mode === 'read' && !$('paper-article').hidden) {
+    const host = $('paper-article');
+    if (typeof host.scrollTo === 'function') host.scrollTo({top: origin.scrollTop, behavior: 'smooth'});
+    else host.scrollTop = origin.scrollTop;
+  } else {
+    gotoPaperPage(origin.page, {preferPdf: origin.mode === 'pdf'});
+  }
+}
+
+function flashLanded(node) {
+  if (!node || !node.classList) return;
+  node.classList.remove('art-landed');
+  void node.offsetWidth;
+  node.classList.add('art-landed');
+  setTimeout(() => { try { node.classList.remove('art-landed'); } catch (_) {} }, 950);
+}
+
+function scrollArticleToElement(node) {
+  const host = $('paper-article');
+  if (!host || !node) return false;
+  // Unfold any collapsed parent section before scrolling into it.
+  const sec = typeof node.closest === 'function' ? node.closest('.art-sec') : null;
+  if (sec && sec.classList.contains('art-collapsed')) {
+    sec.classList.remove('art-collapsed');
+    const body = sec.querySelector('.art-sec-body');
+    if (body) body.hidden = false;
+    const toggle = sec.querySelector('.art-sec-toggle');
+    if (toggle) { toggle.setAttribute('aria-expanded', 'true'); toggle.setAttribute('aria-label', t('구역 접기')); }
+  }
+  const pg = Number(node.dataset && node.dataset.page) || (sec && Number(sec.dataset && sec.dataset.page)) || 0;
+  if (pg > 0) {
+    paper.articlePage = pg;
+    reportPaperPage(pg, paper.pages || (paper.article && paper.article.meta.pages) || 0);
+  }
+  try { node.scrollIntoView({block: 'start', behavior: 'smooth'}); }
+  catch (_) { host.scrollTop = node.offsetTop || 0; }
+  flashLanded(node);
+  return true;
+}
+
+function jumpToMajorSection(sec) {
+  if (!sec) return;
+  rememberJumpOrigin();
+  if (sec.kind === 'refs') {
+    if (paper.viewMode === 'read') {
+      paper.navTab = 'refs';
+      togglePaperNav(true);
+    } else {
+      gotoPaperPage(sec.page || 1);
+    }
+    return;
+  }
+  paper.activeJumpId = sec.id;
+  if (paper.viewMode === 'read' && !$('paper-article').hidden) {
+    const host = $('paper-article');
+    const target = sec.targetId
+      ? host.querySelector(`[data-sec-id="${sec.targetId}"]`)
+      : host.querySelector(`[data-jump-anchor="${sec.id}"]`);
+    if (target) {
+      scrollArticleToElement(target);
+      syncActiveJumpUI();
+      return;
+    }
+    scrollArticleToPage(sec.page || 1);
+    syncActiveJumpUI();
+    return;
+  }
+  gotoPaperPage(sec.page || 1);
+  syncActiveJumpUI();
+}
+
+function syncActiveJumpUI() {
+  const strip = $('paper-strip');
+  if (!strip || strip.hidden) return;
+  const btns = [...strip.querySelectorAll('.strip-jump')];
+  if (!btns.length) return;
+  let activeId = paper.activeJumpId;
+  if (paper.viewMode === 'pdf') {
+    const page = paper.viewer ? paper.viewer.page() : paper.articlePage;
+    let best = '';
+    for (const b of btns) {
+      const p = Number(b.dataset.jumpPage) || 1;
+      if (p <= page) best = b.dataset.jumpId || best;
+    }
+    if (best) activeId = best;
+  }
+  for (const b of btns) {
+    const on = !!activeId && b.dataset.jumpId === activeId;
+    b.classList.toggle('on', on);
+    if (on) {
+      b.setAttribute('aria-current', 'true');
+      try { if (typeof b.scrollIntoView === 'function') b.scrollIntoView({inline: 'nearest', block: 'nearest'}); } catch (_) {}
+    } else {
+      b.removeAttribute('aria-current');
+    }
+  }
+}
+
 function updateArticleProgress(host) {
   const bar = $('paper-progress');
   if (!bar || !host) return;
   const max = Math.max(1, (host.scrollHeight || 0) - (host.clientHeight || 0));
   const pct = Math.max(0, Math.min(1, (host.scrollTop || 0) / max));
   bar.style.setProperty('--art-pct', pct.toFixed(4));
+  const mins = paper.article && paper.article.meta && paper.article.meta.minutes;
+  if (mins > 1 && pct > 0.04 && pct < 0.98) {
+    const leftMin = Math.max(1, Math.round(mins * (1 - pct)));
+    const pageLabel = $('paper-count') ? $('paper-count').textContent : '';
+    if ($('paper-now') && pageLabel) $('paper-now').textContent = `${pageLabel} · ${T('약 {0}분 남음', leftMin)}`;
+  }
+  if (paper.item && max > 120) {
+    clearTimeout(paper.scrollSaveTimer);
+    paper.scrollSaveTimer = setTimeout(() => {
+      if (paper.item) localStorage.setItem(KEYS.artScroll + paper.item.key, pct.toFixed(4));
+    }, 350);
+  }
 }
 function updateArticlePageFromScroll() {
   if (artScrollWait || paper.viewMode !== 'read') return;
@@ -3777,11 +3952,22 @@ function updateArticlePageFromScroll() {
       const secBtn = $('paper-strip') && $('paper-strip').querySelector('.strip-sec');
       if (secBtn) secBtn.textContent = curSec || t('목차');
     }
+    let curJump = '';
+    for (const anchor of host.querySelectorAll('[data-jump-anchor]')) {
+      const r = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
+      if (r && r.top <= eye) curJump = anchor.dataset.jumpAnchor || curJump;
+    }
+    if (curJump !== paper.activeJumpId) {
+      paper.activeJumpId = curJump;
+      syncActiveJumpUI();
+    }
   });
 }
 
-function appendRichParagraph(text, parent, page) {
-  const p = el('p', {class: 'art-p', 'data-page': String(page || 1)}, parent);
+function appendRichParagraph(text, parent, page, blockId = '') {
+  const attrs = {class: 'art-p', 'data-page': String(page || 1)};
+  if (blockId) attrs['data-block-id'] = blockId;
+  const p = el('p', attrs, parent);
   const tokens = tokenizeParagraph(text, paper.guide);
   for (const tok of tokens) {
     if (tok.type === 'fig') {
@@ -3820,7 +4006,16 @@ function renderInlineFigureCard(fig, parent) {
   }
   if (fig.text) {
     const cap = el('figcaption', {class: 'art-fig-cap', text: fig.text}, card);
-    cap.addEventListener('click', () => cap.classList.toggle('art-cap-open'));
+    const toggleCap = () => {
+      const open = cap.classList.toggle('art-cap-open');
+      if (moreBtn) moreBtn.textContent = open ? t('접기') : t('더 보기');
+    };
+    cap.addEventListener('click', toggleCap);
+    let moreBtn = null;
+    if (fig.text.length > 160) {
+      moreBtn = el('button', {class: 'art-fig-more', type: 'button', text: '더 보기'}, card);
+      moreBtn.addEventListener('click', toggleCap);
+    }
   }
   return card;
 }
@@ -3895,26 +4090,51 @@ function renderPaperArticle() {
   el('h1', {class: 'art-title', text: art.meta.title || '(제목 없음)'}, head);
   if (art.meta.authors) el('p', {class: 'art-authors', text: art.meta.authors}, head);
 
+  const majors = majorSectionsOf(art, paper.guide);
+  const majorByTarget = new Map(majors.filter(m => m.targetId).map(m => [m.targetId, m.id]));
+
   if (art.abstract) {
-    const abs = el('section', {class: 'art-abs', 'data-page': '1'}, inner);
+    const abs = el('section', {
+      class: 'art-abs', 'data-page': '1', 'data-sec-id': 'art-abs', 'data-block-id': 'art-abs',
+      'data-jump-anchor': majorByTarget.get('art-abs') || 'jump-abstract'
+    }, inner);
     el('p', {class: 'art-abs-label', text: '초록'}, abs);
     for (const para of art.abstract.split(/\n\s*\n/)) appendRichParagraph(para, abs, 1);
   }
 
   for (const sec of art.sections || []) {
-    const wrap = el('section', {class: 'art-sec', 'data-page': String(sec.page || 1), 'data-sec-title': sec.heading || ''}, inner);
+    const secAttrs = {
+      class: 'art-sec', 'data-page': String(sec.page || 1),
+      'data-sec-id': sec.id || '', 'data-sec-title': sec.heading || ''
+    };
+    if (majorByTarget.has(sec.id)) secAttrs['data-jump-anchor'] = majorByTarget.get(sec.id);
+    const wrap = el('section', secAttrs, inner);
+    const bodyWrap = el('div', {class: 'art-sec-body'}, wrap);
     if (sec.heading) {
       const row = el('div', {class: 'art-sec-head'}, wrap);
+      wrap.insertBefore(row, bodyWrap);
       if (sec.level > 1) el('h3', {class: 'art-h3', text: sec.heading}, row);
       else el('h2', {class: 'art-h2', text: sec.heading}, row);
       if (sec.page) {
         const pg = el('button', {class: 'art-page-tag', type: 'button', text: T('{0}쪽', sec.page)}, row);
         pg.addEventListener('click', () => gotoPaperPage(sec.page, {preferPdf: true}));
       }
+      if (sec.level <= 1) {
+        const foldBtn = el('button', {
+          class: 'art-sec-toggle', type: 'button', 'aria-expanded': 'true', 'aria-label': t('구역 접기'),
+          html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>'
+        }, row);
+        foldBtn.addEventListener('click', () => {
+          const collapsed = wrap.classList.toggle('art-collapsed');
+          bodyWrap.hidden = collapsed;
+          foldBtn.setAttribute('aria-expanded', String(!collapsed));
+          foldBtn.setAttribute('aria-label', collapsed ? t('구역 펼치기') : t('구역 접기'));
+        });
+      }
     }
     for (const block of sec.blocks || []) {
-      appendRichParagraph(block.text, wrap, block.page);
-      for (const fig of block.figuresAfter || []) renderInlineFigureCard(fig, wrap);
+      appendRichParagraph(block.text, bodyWrap, block.page, block.id);
+      for (const fig of block.figuresAfter || []) renderInlineFigureCard(fig, bodyWrap);
     }
   }
 
@@ -3925,7 +4145,19 @@ function renderPaperArticle() {
     for (const fig of art.trailingFigures) renderInlineFigureCard(fig, tail);
   }
 
-  if (prevTop > 0) host.scrollTop = prevTop;
+  if (prevTop > 0) {
+    host.scrollTop = prevTop;
+  } else if (!paper.explicitAt && !paper.restoredScroll && paper.item) {
+    const saved = Number(localStorage.getItem(KEYS.artScroll + paper.item.key) || 0);
+    if (saved > 0.02 && saved < 0.99) {
+      paper.restoredScroll = true;
+      requestAnimationFrame(() => {
+        const max = Math.max(0, (host.scrollHeight || 0) - (host.clientHeight || 0));
+        if (max > 120) host.scrollTop = Math.round(saved * max);
+        updateArticleProgress(host);
+      });
+    }
+  }
   updateArticleProgress(host);
   observeArticleFigures();
   renderPaperStrip();
@@ -3936,10 +4168,11 @@ function renderPaperStrip() {
   const strip = $('paper-strip');
   if (!strip) return;
   if ($('paper-stage').hidden) { strip.hidden = true; return; }
+  const majors = majorSectionsOf(paper.article, paper.guide);
   const figs = (paper.guide && paper.guide.figures) || [];
   const outline = (paper.guide && paper.guide.outline) || [];
   strip.textContent = '';
-  if (!figs.length && !outline.length) {
+  if (!majors.length && !figs.length && !outline.length) {
     if (paper.guideLoading) {
       el('span', {class: 'strip-note', text: '그림·참고문헌 정리 중…'}, strip);
       strip.hidden = false;
@@ -3948,13 +4181,14 @@ function renderPaperStrip() {
     }
     return;
   }
-  if (outline.length) {
-    const secBtn = el('button', {class: 'strip-sec', type: 'button', text: paper.activeSection || t('목차')}, strip);
-    secBtn.addEventListener('click', () => {
-      paper.navTab = 'outline';
-      togglePaperNav(true);
-    });
+  for (const sec of majors) {
+    const btn = el('button', {
+      class: 'strip-jump', type: 'button', 'data-jump-id': sec.id, 'data-jump-page': String(sec.page || 1),
+      text: majorLabelOf(sec)
+    }, strip);
+    btn.addEventListener('click', () => jumpToMajorSection(sec));
   }
+  if (majors.length && figs.length) el('span', {class: 'strip-sep', 'aria-hidden': 'true'}, strip);
   for (const fig of figs) {
     const chip = el('button', {
       class: 'strip-fig', type: 'button', 'data-fig-id': fig.id,
@@ -3962,7 +4196,17 @@ function renderPaperStrip() {
     }, strip);
     chip.addEventListener('click', () => openFigureSmart(fig));
   }
+  if (outline.length) {
+    if (majors.length || figs.length) el('span', {class: 'strip-sep', 'aria-hidden': 'true'}, strip);
+    const secBtn = el('button', {class: 'strip-sec', type: 'button', text: paper.activeSection || t('목차')}, strip);
+    secBtn.addEventListener('click', () => {
+      paper.navTab = 'outline';
+      togglePaperNav(true);
+    });
+  }
   strip.hidden = false;
+  if (!paper.activeJumpId && majors.length) paper.activeJumpId = majors[0].id;
+  syncActiveJumpUI();
   syncActiveFigureUI();
   highlightNearStripFigures();
 }
@@ -4080,8 +4324,15 @@ function buildNavTabs() {
   const bar = $('paper-nav-tabs');
   if (!bar) return;
   bar.textContent = '';
+  const g = paper.guide || {};
+  const counts = {
+    figs: (g.figures || []).length,
+    refs: (g.references || []).length,
+    outline: (g.outline || []).length
+  };
   for (const [id, label] of NAV_TABS) {
-    const btn = el('button', {type: 'button', role: 'tab', 'aria-selected': String(paper.navTab === id), text: label}, bar);
+    const shown = counts[id] > 0 ? `${t(label)} (${counts[id]})` : label;
+    const btn = el('button', {type: 'button', role: 'tab', 'aria-selected': String(paper.navTab === id), text: shown}, bar);
     btn.addEventListener('click', () => {
       paper.navTab = id;
       for (const b of bar.querySelectorAll('button')) b.setAttribute('aria-selected', String(b === btn));
@@ -4165,6 +4416,17 @@ function renderPaperNav() {
     el('span', {class: 'grow', text: sec.heading}, row);
     el('span', {class: 'muted small', text: T('{0}쪽', sec.page)}, row);
     row.addEventListener('click', () => {
+      rememberJumpOrigin();
+      if (paper.viewMode === 'read' && !$('paper-article').hidden) {
+        const keyHeading = String(sec.heading || '').trim().toLowerCase();
+        const match = [...$('paper-article').querySelectorAll('.art-sec[data-sec-title]')]
+          .find(n => String(n.dataset.secTitle || '').trim().toLowerCase() === keyHeading);
+        if (match) {
+          scrollArticleToElement(match);
+          if (window.innerWidth < 860) togglePaperNav(false);
+          return;
+        }
+      }
       gotoPaperPage(sec.page);
       if (window.innerWidth < 860) togglePaperNav(false);
     });
@@ -4363,10 +4625,33 @@ function renderLightbox() {
   cap.hidden = !fig.text;
   $('paper-lb-prev').disabled = idx <= 0;
   $('paper-lb-next').disabled = idx < 0 || idx >= all.length - 1;
+  const mentionBtn = $('paper-lb-mention');
+  if (mentionBtn) mentionBtn.hidden = !(fig.mentionPages && fig.mentionPages.length);
+  const figsBar = $('paper-lb-figs');
+  if (figsBar) {
+    figsBar.textContent = '';
+    figsBar.hidden = all.length <= 1;
+    if (all.length > 1) {
+      for (const item of all) {
+        const chip = el('button', {
+          class: `lb-fig-chip${item.id === fig.id ? ' on' : ''}`, type: 'button',
+          text: shortFigLabel(item)
+        }, figsBar);
+        chip.addEventListener('click', () => {
+          paper.lbFig = item; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI();
+        });
+      }
+    }
+  }
   const canvas = $('paper-lb-canvas');
   const stage = $('paper-lb-stage');
   const zoomed = (paper.lbZoom || 1) > 1.01;
   if (stage) stage.classList.toggle('lb-zoomed', zoomed);
+  const resetBtn = $('paper-lb-reset');
+  if (resetBtn) {
+    resetBtn.hidden = !zoomed;
+    if (zoomed) resetBtn.textContent = `${paper.lbZoom.toFixed(1).replace(/\.0$/, '')}×`;
+  }
   canvas.style.width = `${Math.round(paper.lbZoom * 100)}%`;
   $('paper-lb-out').disabled = !zoomed;
   if (paper.viewer) paper.viewer.renderPageTo(fig.page, canvas, {maxWidth: Math.round(1400 * paper.lbZoom), maxPixels: 3.8e6, trim: true}).catch(() => {});
@@ -5066,9 +5351,33 @@ function wire() {
         renderLightbox();
         return;
       }
+      if (event.key === 'p' || event.key === 'P') {
+        event.preventDefault();
+        const fig = paper.lbFig;
+        closeLightbox();
+        if (fig) pinFigure(fig);
+        return;
+      }
+      if (/^[1-9]$/.test(event.key)) {
+        const list = (paper.guide && paper.guide.figures) || [];
+        const target = list[Number(event.key) - 1];
+        if (target) {
+          event.preventDefault();
+          paper.lbFig = target; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI();
+        }
+        return;
+      }
       return;
     }
     const top = sheets.length ? sheets[sheets.length - 1].id : 'main';
+    if (top === 'paper') {
+      if (event.key === 'g' || event.key === 'G') { event.preventDefault(); togglePaperNav(); return; }
+      if (event.key === 'm' || event.key === 'M') {
+        event.preventDefault();
+        applyPaperViewMode(paper.viewMode === 'read' ? 'pdf' : 'read', {save: true, syncPage: true});
+        return;
+      }
+    }
     const reading = (top === 'listen' || top === 'paper') && listen.player;
     if (reading && (event.key === ' ' || event.key === 'Spacebar')) {
       event.preventDefault();
@@ -5117,6 +5426,23 @@ function wire() {
   });
   $('paper-back').addEventListener('click', () => closeSheet('paper'));
   $('paper-bare-back').addEventListener('click', () => closeSheet('paper'));
+  $('paper-back-jump').addEventListener('click', restoreJumpOrigin);
+  $('paper-title').addEventListener('click', () => {
+    if (paper.viewMode === 'read' && !$('paper-article').hidden) {
+      const host = $('paper-article');
+      if ((host.scrollTop || 0) > 120) rememberJumpOrigin();
+      if (typeof host.scrollTo === 'function') host.scrollTo({top: 0, behavior: 'smooth'});
+      else host.scrollTop = 0;
+    } else if (paper.viewer) {
+      if (paper.viewer.page() > 1) rememberJumpOrigin();
+      paper.viewer.goto(1);
+    }
+  });
+  $('paper-bar-fold').addEventListener('click', () => {
+    const compact = $('paper-bar').classList.toggle('compact');
+    localStorage.setItem(KEYS.barFold, compact ? 'on' : 'off');
+    $('paper-bar-fold').setAttribute('aria-expanded', String(!compact));
+  });
   $('paper-in').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(1); });
   $('paper-out').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(-1); });
   // A long paper is walked with the slider rather than a hundred flicks.
@@ -5135,7 +5461,28 @@ function wire() {
     localStorage.setItem(NIGHT, on ? 'on' : 'off');
     $('paper-view').classList.toggle('night', on);
     $('paper-article').classList.toggle('night', on);
+    if (on) {
+      $('paper-article').classList.remove('sepia');
+      $('paper-sepia').setAttribute('aria-pressed', 'false');
+    } else {
+      const sep = sepiaOn();
+      $('paper-article').classList.toggle('sepia', sep);
+      $('paper-sepia').setAttribute('aria-pressed', String(sep));
+    }
     $('paper-night').setAttribute('aria-pressed', String(on));
+    showMenu(false);
+  });
+  $('paper-sepia').addEventListener('click', () => {
+    const on = !sepiaOn();
+    localStorage.setItem(KEYS.sepia, on ? 'on' : 'off');
+    if (on && nightOn()) {
+      localStorage.setItem(NIGHT, 'off');
+      $('paper-view').classList.remove('night');
+      $('paper-article').classList.remove('night');
+      $('paper-night').setAttribute('aria-pressed', 'false');
+    }
+    $('paper-article').classList.toggle('sepia', on);
+    $('paper-sepia').setAttribute('aria-pressed', String(on));
     showMenu(false);
   });
   $('paper-font-down').addEventListener('click', () => stepArticleFont(-1));
@@ -5261,6 +5608,21 @@ function wire() {
     closeLightbox();
     if (fig) gotoPaperPage(fig.page, {preferPdf: true});
   });
+  $('paper-lb-mention').addEventListener('click', () => {
+    const fig = paper.lbFig;
+    closeLightbox();
+    if (!fig) return;
+    rememberJumpOrigin();
+    if (paper.viewMode === 'read' && !$('paper-article').hidden) {
+      const hit = $('paper-article').querySelector(`.art-fig-link[data-fig-id="${fig.id}"]`);
+      if (hit) {
+        scrollArticleToElement(typeof hit.closest === 'function' ? (hit.closest('.art-p') || hit) : hit);
+        return;
+      }
+    }
+    if (fig.mentionPages && fig.mentionPages.length) gotoPaperPage(fig.mentionPages[0]);
+  });
+  $('paper-lb-reset').addEventListener('click', () => { paper.lbZoom = 1; renderLightbox(); });
   $('paper-lb-cap').addEventListener('click', () => { $('paper-lb-cap').classList.toggle('lb-cap-compact'); });
   /* Lightbox touch & click ergonomics:
      - Tap backdrop or figure at 1x -> dismisses cleanly ("누르면 떳다가 꺼지고")
@@ -5314,9 +5676,15 @@ function wire() {
       const g = fingerGap(event.touches);
       if (!lbPinch.gap || !g) return;
       paper.lbZoom = Math.max(1, Math.min(3.5, Math.round(lbPinch.zoom * (g / lbPinch.gap) * 20) / 20));
-      $('paper-lb-stage').classList.toggle('lb-zoomed', paper.lbZoom > 1.01);
+      const zoomed = paper.lbZoom > 1.01;
+      $('paper-lb-stage').classList.toggle('lb-zoomed', zoomed);
       $('paper-lb-canvas').style.width = `${Math.round(paper.lbZoom * 100)}%`;
-      $('paper-lb-out').disabled = paper.lbZoom <= 1.01;
+      $('paper-lb-out').disabled = !zoomed;
+      const resetBtn = $('paper-lb-reset');
+      if (resetBtn) {
+        resetBtn.hidden = !zoomed;
+        if (zoomed) resetBtn.textContent = `${paper.lbZoom.toFixed(1).replace(/\.0$/, '')}×`;
+      }
       return;
     }
     if (!lbSwipe || !event.touches || event.touches.length !== 1 || (paper.lbZoom || 1) > 1.05 || lbSwipe.topAtStart > 2) return;
@@ -5417,6 +5785,7 @@ function wire() {
   addEventListener('resize', () => {
     for (const track of document.querySelectorAll('.seg')) slide(track);
     if (paper.viewer) paper.viewer.resize();
+    syncActiveJumpUI();
   });
   $('setup-go').addEventListener('click', async () => {
     const user = clean($('setup-user').value), key = clean($('setup-key').value);

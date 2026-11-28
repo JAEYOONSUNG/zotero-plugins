@@ -2290,7 +2290,7 @@ test('what is not reading itself sits behind one button over a paper', async () 
   assert.equal(menu.hidden, false);
   assert.equal($id('paper-more').getAttribute('aria-expanded'), 'true', 'and it says so to a reader who cannot see it');
   assert.deepEqual([...menu.querySelectorAll('.menu-row')].map(b => b.textContent.trim()),
-    ['야간 모드', '확대', '축소', '다른 앱으로 열기']);
+    ['야간 모드', '세피아 모드', '확대', '축소', '다른 앱으로 열기']);
   // Turning the page dark is one thing, then the menu is out of the way again.
   click($id('paper-night'));
   assert.equal(menu.hidden, true);
@@ -4425,4 +4425,69 @@ test('논문 상세 화면의 연구팀 소속 확장란을 누르면 소속 기
   // Tapping again collapses cleanly
   toggle.dispatchEvent(new open.window.Event('click'));
   assert.equal(panel.hidden, true);
+});
+
+test('R1-R20 편의성 개선: 구역 퀵버튼 점프·이전 위치 복귀·구역 접기·세피아·미니 오디오바·확대 리셋이 동작한다', async () => {
+  const {open} = await openPdf();
+  const doc = open.document;
+  const fallback = doc.querySelector('#paper-msg [data-open-article]');
+  fallback.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+
+  // R1-R4: Major section quick-jump pills appear in #paper-strip and jumping reveals "이전 위치로"
+  const jumpBtns = [...doc.querySelectorAll('#paper-strip .strip-jump')];
+  assert.ok(jumpBtns.length >= 1, 'major section quick-jump buttons rendered');
+  assert.ok(jumpBtns.some(b => /서론|초록|참고문헌/.test(b.textContent)), 'localized major section label shown');
+  const backJump = doc.getElementById('paper-back-jump');
+  assert.equal(backJump.hidden, true);
+  jumpBtns[0].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(backJump.hidden, false, 'jumping offers one-tap 이전 위치로 return pill');
+  backJump.dispatchEvent(new open.window.Event('click'));
+  assert.equal(backJump.hidden, true, 'tapping 이전 위치로 returns and hides pill');
+
+  // R7: Level-1 section header folds and unfolds cleanly
+  const secToggle = doc.querySelector('#paper-article .art-sec-toggle');
+  assert.ok(secToggle, 'section collapse toggle exists');
+  const secWrap = secToggle.closest('.art-sec');
+  const secBody = secWrap.querySelector('.art-sec-body');
+  secToggle.dispatchEvent(new open.window.Event('click'));
+  assert.equal(secWrap.classList.contains('art-collapsed'), true);
+  assert.equal(secBody.hidden, true);
+  secToggle.dispatchEvent(new open.window.Event('click'));
+  assert.equal(secWrap.classList.contains('art-collapsed'), false);
+  assert.equal(secBody.hidden, false);
+
+  // R8: Sepia mode toggles on #paper-article and persists
+  const sepiaBtn = doc.getElementById('paper-sepia');
+  sepiaBtn.dispatchEvent(new open.window.Event('click'));
+  assert.equal(doc.getElementById('paper-article').classList.contains('sepia'), true);
+  assert.equal(open.storage.get('np.pdf.sepia'), 'on');
+  sepiaBtn.dispatchEvent(new open.window.Event('click'));
+  assert.equal(doc.getElementById('paper-article').classList.contains('sepia'), false);
+
+  // R12: Lightbox zoom shows live reset pill and resets to 1x on tap
+  const stripFigs = [...doc.querySelectorAll('#paper-strip .strip-fig')];
+  if (stripFigs.length) {
+    open.window.innerWidth = 390;
+    stripFigs[0].dispatchEvent(new open.window.Event('click'));
+    await open.settle();
+    const reset = doc.getElementById('paper-lb-reset');
+    assert.equal(reset.hidden, true, 'reset pill stays hidden at 1x');
+    doc.getElementById('paper-lb-in').dispatchEvent(new open.window.Event('click'));
+    assert.equal(reset.hidden, false, 'zooming in reveals zoom readout & reset pill');
+    assert.match(reset.textContent, /1\.5×/);
+    reset.dispatchEvent(new open.window.Event('click'));
+    assert.equal(reset.hidden, true, 'tapping reset pill returns to 1x');
+    doc.getElementById('paper-lb-close').dispatchEvent(new open.window.Event('click'));
+  }
+
+  // R17: Audio bar fold toggles compact mode and persists
+  const barFold = doc.getElementById('paper-bar-fold');
+  const bar = doc.getElementById('paper-bar');
+  barFold.dispatchEvent(new open.window.Event('click'));
+  assert.equal(bar.classList.contains('compact'), true);
+  assert.equal(open.storage.get('np.paper.barfold'), 'on');
+  barFold.dispatchEvent(new open.window.Event('click'));
+  assert.equal(bar.classList.contains('compact'), false);
 });

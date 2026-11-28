@@ -197,6 +197,7 @@
   </header>
   <div id="paper-menu" class="menu" hidden>
     <button id="paper-night" class="menu-row" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13A8 8 0 0 1 11 4a8 8 0 1 0 9 9z"/></svg><span>야간 모드</span></button>
+    <button id="paper-sepia" class="menu-row" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5v15"/></svg><span>세피아 모드</span></button>
     <button id="paper-in" class="menu-row" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-3.5-3.5"/></svg><span>확대</span></button>
     <button id="paper-out" class="menu-row" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg><span>축소</span></button>
     <button id="paper-share" class="menu-row" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4"/><path d="M8.5 7.5 12 4l3.5 3.5"/><path d="M5 13v6h14v-6"/></svg><span>다른 앱으로 열기</span></button>
@@ -250,18 +251,23 @@
         <span id="paper-lb-title" class="nav-label grow"></span>
         <button id="paper-lb-prev" class="icon-btn" type="button" aria-label="이전 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button>
         <button id="paper-lb-next" class="icon-btn" type="button" aria-label="다음 그림"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>
+        <button id="paper-lb-mention" class="pill" type="button" hidden>본문으로</button>
         <button id="paper-lb-pin" class="pill" type="button">고정</button>
         <button id="paper-lb-go" class="pill" type="button">쪽 이동</button>
+        <button id="paper-lb-reset" class="pill lb-reset" type="button" aria-label="배율 초기화" hidden>1×</button>
         <button id="paper-lb-out" class="icon-btn" type="button" aria-label="축소"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-3.5-3.5"/></svg></button>
         <button id="paper-lb-in" class="icon-btn" type="button" aria-label="확대"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-3.5-3.5"/></svg></button>
         <button id="paper-lb-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
+      <div id="paper-lb-figs" class="lb-figs" hidden></div>
       <div id="paper-lb-stage" class="lb-stage"><canvas id="paper-lb-canvas" class="lb-canvas"></canvas></div>
       <p id="paper-lb-cap" class="lb-cap" hidden></p>
     </div>
   </div>
   <!-- Always-reachable exit button when full-screen bare reading mode hides the top bar -->
   <button id="paper-bare-back" class="bare-back" type="button" aria-label="뒤로"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <!-- One-tap return after jumping to another section or figure mention -->
+  <button id="paper-back-jump" class="back-jump" type="button" hidden>이전 위치로</button>
   <!-- where you are, shown while the page is moving and whenever the bar is out of the way -->
   <span id="paper-now" class="page-now" aria-hidden="true" hidden></span>
   <!-- What to do with the words under the finger: the two kinds of mark, the eight colours, and
@@ -284,6 +290,7 @@
     <div class="player-meta">
       <span id="paper-where" class="muted small"></span>
       <span id="paper-left" class="muted small"></span>
+      <button id="paper-bar-fold" class="bar-fold" type="button" aria-label="오디오 바 접기" aria-expanded="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
     </div>
     <div class="player-row">
       <button id="paper-prev" class="icon-btn" aria-label="이전 문장"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-7 6 7 6"/><path d="M8 6v12"/></svg></button>

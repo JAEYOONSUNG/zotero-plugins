@@ -1415,3 +1415,74 @@ export function parseOpenAlexAffiliations(work) {
       return entry;
     });
 }
+
+/* ---- R1: Major Landmark Section Extractor for One-Tap Quick-Jump Chips --------------------- */
+const MAJOR_KIND_RULES = [
+  [/^(?:abstract|summary|초록)$/i, 'abstract'],
+  [/^(?:introduction|서론)$/i, 'intro'],
+  [/^(?:background|related work|배경)$/i, 'background'],
+  [/^results?\s+and\s+discussion$/i, 'results-disc'],
+  [/^(?:results?|findings?|결과)$/i, 'results'],
+  [/^(?:discussion|논의|고찰)$/i, 'discussion'],
+  [/^(?:conclusions?|concluding remarks|결론)$/i, 'conclusion'],
+  [/^(?:methods?|materials?\s+and\s+methods?|experimental(?:\s+procedures)?|star\s+methods|methodology|방법)$/i, 'methods'],
+  [/^(?:limitations?|한계)$/i, 'limitations'],
+  [/^(?:references?(?:\s+and\s+notes)?|bibliography|literature cited|works cited|참고문헌)$/i, 'refs']
+];
+
+export function classifyMajorSection(heading) {
+  const clean = String(heading || '').replace(/^(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+/, '').replace(/[:.]\s*$/, '').trim();
+  if (!clean) return null;
+  for (const [re, kind] of MAJOR_KIND_RULES) if (re.test(clean)) return {kind, heading: clean};
+  return null;
+}
+
+export function majorSectionsOf(article, guide) {
+  const out = [];
+  const seenKind = new Set();
+  const seenTarget = new Set();
+  const push = entry => {
+    if (!entry) return;
+    if (entry.kind !== 'custom' && seenKind.has(entry.kind)) return;
+    const key = entry.targetId || `${entry.kind}:${entry.page}`;
+    if (seenTarget.has(key)) return;
+    if (entry.kind !== 'custom') seenKind.add(entry.kind);
+    seenTarget.add(key);
+    out.push(entry);
+  };
+
+  if (article && article.abstract) {
+    push({id: 'jump-abstract', kind: 'abstract', label: 'Abstract', page: 1, targetId: 'art-abs'});
+  }
+  const secs = (article && Array.isArray(article.sections)) ? article.sections : [];
+  for (const sec of secs) {
+    if (!sec || !sec.heading) continue;
+    const matched = classifyMajorSection(sec.heading);
+    if (matched) {
+      push({id: `jump-${matched.kind}`, kind: matched.kind, label: matched.heading, page: sec.page || 1, targetId: sec.id});
+    }
+  }
+  // Also catch major sections known only from PDF bookmarks/outline (e.g. when viewing in PDF mode before body match)
+  const outline = (guide && Array.isArray(guide.outline)) ? guide.outline : [];
+  for (const o of outline) {
+    if (!o || !o.heading) continue;
+    const matched = classifyMajorSection(o.heading);
+    if (matched && matched.kind !== 'refs') {
+      push({id: `jump-${matched.kind}`, kind: matched.kind, label: matched.heading, page: o.page || 1, targetId: ''});
+    }
+  }
+  // If a review/perspective paper uses custom top-level section headings instead of IMRaD, expose its top-level headings
+  if (out.filter(x => x.kind !== 'abstract').length < 2) {
+    for (const sec of secs) {
+      if (!sec || !sec.heading || sec.level > 1) continue;
+      if (out.length >= 6) break;
+      const short = sec.heading.length > 18 ? `${sec.heading.slice(0, 17)}…` : sec.heading;
+      push({id: `jump-${sec.id}`, kind: 'custom', label: short, page: sec.page || 1, targetId: sec.id});
+    }
+  }
+  const refs = (guide && Array.isArray(guide.references)) ? guide.references : [];
+  if (refs.length) {
+    push({id: 'jump-refs', kind: 'refs', label: 'References', page: refs[0].page || 1, targetId: ''});
+  }
+  return out;
+}
