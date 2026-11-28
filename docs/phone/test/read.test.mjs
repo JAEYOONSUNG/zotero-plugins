@@ -370,3 +370,11 @@ test('a long entry is broken where its writer paused, and a stray page number is
   // Nothing is lost either way.
   assert.equal(list.map(u => u.text).join(' ').replace(/\s+/g, ' '), `${semis} ${commas}`.replace(/\s+/g, ' '));
 });
+
+test('corrupt Aptos/Calibri/Type1 ligatures (ff, fi, fl, ti, tt, ft) are repaired before reading aloud', () => {
+  const raw = 'Results\n\nThe eƯector scaƯold achieved suƯicient eƯiciency during SystemaƟc anƟviral modiÆcation in soŌware.';
+  const paper = readable(raw, {title: ''});
+  const line = units(paper)[0];
+  assert.equal(line.text, 'The effector scaffold achieved sufficient efficiency during Systematic antiviral modification in software.');
+  assert.equal(line.spoken, line.text);
+});

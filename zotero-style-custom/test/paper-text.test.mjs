@@ -59,6 +59,19 @@ test("ligatures, soft hyphens, odd spaces and zero-width characters are cleaned;
   assert.equal(PT.normalizeText("5 mg ml​﻿"), "5 mg ml");
   assert.equal(PT.normalizeText("α-helix µM ± 3 × 10 37 °C ΔrecA"), "α-helix µM ± 3 × 10 37 °C ΔrecA");
   assert.equal(PT.normalizeText("non‑binding"), "non-binding");
+  assert.equal(
+    PT.normalizeText("AƯiliations eƯector scaƯold suƯicient diƯering oƯ-target SystemaƟc aƩachment soŌware modiÆcation inØuence speci\uE103c e\u009Biciency"),
+    "Affiliations effector scaffold sufficient differing off-target Systematic attachment software modification influence specific efficiency"
+  );
+  assert.equal(PT.normalizeText("LƯƠNG Ưng Ōsaka Østergaard GACGTØC"), "LƯƠNG Ưng Ōsaka Østergaard GACGTØC");
+  // Split PDF spans ("e" + "Ư" + "ector") resolve across adjacent parts while preserving highlight rects
+  const joined = PT._.joinParts([
+    {str: "e", x: 72, y: 100, w: 5, h: 10, size: 10, sup: false},
+    {str: "Ư", x: 77, y: 100, w: 6, h: 10, size: 10, sup: false},
+    {str: "ector", x: 83, y: 100, w: 22, h: 10, size: 10, sup: false}
+  ]);
+  assert.equal(joined.text, "effector");
+  assert.equal(joined.toks.length, "effector".length);
 });
 
 /* ---------------------------------------------------------------- sentences */

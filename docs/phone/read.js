@@ -17,6 +17,8 @@
 
    Everything here is a pure function of the text, so it is tested without a phone. */
 
+import {repairLigatures} from './figures.js';
+
 const PAGE = '\f';
 
 /* ---- the furniture ---- */
@@ -270,7 +272,7 @@ export function splitSentences(text) {
 /* Returns {sections, captions, skipped, stats}. A section is {heading, page, sentences:[{text, spoken, page}]}.
    `title` lets the first page's title block be recognised and not read twice. */
 export function readable(raw, {title = ''} = {}) {
-  const text = String(raw || '').replace(/\r/g, '');
+  const text = repairLigatures(String(raw || '')).replace(/\r/g, '');
   const pages = text.includes(PAGE) ? text.split(PAGE) : [text];
   const repeats = repeatedLines(pages);
   const sections = [{heading: '', page: 1, blocks: []}];
@@ -418,7 +420,7 @@ export function noteTarget(html) {
 }
 
 export function fromNote(html, {title = ''} = {}) {
-  const source = String(html || '');
+  const source = repairLigatures(String(html || ''));
   const sections = [];
   let heading = '', page = 1;
   const open = (name, at) => { sections.push({heading: name, page: at, sentences: []}); };

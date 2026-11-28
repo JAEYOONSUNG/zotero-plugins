@@ -236,6 +236,10 @@ test('합자와 타이포그래피 기호가 들어간 본문에서도 그림 �
  assert.equal(plain.text, 'Fig. 2 shows');
  assert.equal(FIG.rawOffset(plain.map, 5), 5);
  assert.deepEqual(FIG.normalizeRun(null), {text: '', map: [0]});
+ // Corrupt Aptos/Calibri/Type1 ligatures expand while preserving raw DOM offsets
+ const corrupt = FIG.normalizeRun('See Ʊg. 1b for eƯector acƟvity');
+ assert.equal(corrupt.text, 'See fig. 1b for effector activity');
+ assert.deepEqual(FIG.mentionsIn(corrupt.text), [1]);
 });
 
 test('recoverFromPageTexts recovers multiple figures/tables sharing one combined caption page', () => {

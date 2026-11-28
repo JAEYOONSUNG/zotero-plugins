@@ -16,12 +16,74 @@ const mentionRe = (tables = false) => new RegExp(tables ? MENTION_ALL_SOURCE : M
 export const RANGE_MAX = 8;
 
 /* pdf.js builds its text layer with disableNormalization:true, so ligatures ("fi") and math
-   minuses stand in the DOM as single characters. Match on a normalized copy and map offsets back
-   to the raw DOM text so Range coordinates stay exact. */
+   minuses stand in the DOM as single characters. In addition, Microsoft Word / macOS Quartz
+   PDF exports of Aptos & Calibri and older Type1/PUA publisher fonts emit OpenType glyph IDs
+   directly as Unicode (e.g. Aptos GID 431 U+01AF "Ư" for "ff", Calibri U+019F "Ɵ" for "ti",
+   U+01A9 "Ʃ" for "tt", U+014C "Ō" for "ft", MacRoman "Æ"/"Ø" for "fi"/"fl", PUA U+E103/E104/E09D).
+   Match on a normalized copy and map offsets back to the raw DOM text so Range coordinates stay exact. */
 const LIGATURES = {
   '\uFB00': 'ff', '\uFB01': 'fi', '\uFB02': 'fl', '\uFB03': 'ffi', '\uFB04': 'ffl',
   '\uFB05': 'st', '\uFB06': 'st', '\u0132': 'IJ', '\u0133': 'ij', '\u0152': 'OE', '\u0153': 'oe'
 };
+const isAsciiLetter = c => !!c && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+const isLowerAscii = c => !!c && (c >= 'a' && c <= 'z');
+const isUpperOrExt = c => !!c && ((c >= 'A' && c <= 'Z') || c.charCodeAt(0) >= 0xC0);
+
+function expandLigature(ch, prev, next) {
+  if (LIGATURES[ch] !== undefined) return LIGATURES[ch];
+  switch (ch) {
+    case '\u01AF': // Ư — Aptos GID 431 = "ff" (AƯiliations, eƯector, oƯ-target, OƯ-target; spares LƯƠNG/Ưng)
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next) || (prev === 'O' && !isUpperOrExt(next))) ? 'ff' : null;
+    case '\u01B1': // Ʊ — Aptos GID 433 = "fi"
+      return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fi' : null;
+    case '\u01B2': // Ʋ — Aptos GID 434 = "fl"
+      return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fl' : null;
+    case '\u019F': // Ɵ — Calibri GID 415 = "ti" (SystemaƟc, anƟviral, ConƟg, Ɵon)
+      return (isAsciiLetter(prev) || isLowerAscii(next)) ? 'ti' : null;
+    case '\u01A9': // Ʃ — Calibri GID 425 = "tt" (aƩachment, aƩTn7)
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tt' : null;
+    case '\u01AB': // ƫ — Calibri GID 427 = "tti"
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tti' : null;
+    case '\u01AA': // ƪ — Calibri GID 426 = "ttf"
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'ttf' : null;
+    case '\u019E': // ƞ — Calibri GID 414 = "tf"
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tf' : null;
+    case '\u0196': // Ɩ — Calibri GID 406 = "st"
+      return (isLowerAscii(prev) || (isAsciiLetter(prev) && isLowerAscii(next))) ? 'st' : null;
+    case '\u014C': // Ō — Calibri GID 332 = "ft" (soŌware, SoŌware, aŌer; spares Ōsaka/Ōta)
+      return isLowerAscii(prev) ? 'ft' : null;
+    case '\uE103': // Publisher PUA "fi" (specic, disulde, rst)
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fi' : null;
+    case '\uE104': // Publisher PUA "fl" (reect, exible)
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fl' : null;
+    case '\uE09D': // Publisher PUA "ft" (oen, Aer, soware)
+    case '\uE201': // Publisher PUA "ft" (leovers, so)
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'ft' : null;
+    case '\u00C6': // Æ — Legacy Type1/MacRoman "fi" between lowercase (modiÆcation, ShefÆeld)
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fi' : null;
+    case '\u00D8': // Ø — Legacy Type1/MacRoman "fl" between lowercase (inØuence, reØect)
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fl' : null;
+    case '\u009B': // C1 control "ff" between lowercase (e\x9Biciency -> efficiency)
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'ff' : null;
+    default:
+      return null;
+  }
+}
+
+export function repairLigatures(raw) {
+  const source = String(raw == null ? '' : raw);
+  if (!source) return '';
+  let out = '';
+  let changed = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    const rep = expandLigature(ch, i > 0 ? source[i - 1] : '', i + 1 < source.length ? source[i + 1] : '');
+    if (rep !== null) { out += rep; changed = true; }
+    else out += ch;
+  }
+  return changed ? out : source;
+}
+
 const ODD_DASH = /[\u2010\u2011\u2012\u2212\u2043\uFE58\uFE63\uFF0D]/;
 const ODD_SPACE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
 
@@ -31,7 +93,8 @@ export function normalizeRun(raw) {
   const map = [];
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
-    const sub = LIGATURES[ch] !== undefined ? LIGATURES[ch] : ODD_DASH.test(ch) ? '-' : ODD_SPACE.test(ch) ? ' ' : ch;
+    const lig = expandLigature(ch, i > 0 ? source[i - 1] : '', i + 1 < source.length ? source[i + 1] : '');
+    const sub = lig !== null ? lig : ODD_DASH.test(ch) ? '-' : ODD_SPACE.test(ch) ? ' ' : ch;
     for (let k = 0; k < sub.length; k++) { text += sub[k]; map.push(i); }
   }
   map.push(source.length);
@@ -622,7 +685,7 @@ function assembleLineItems(lineItems) {
     }
     prev = cur;
   }
-  const cleanText = text.replace(/\s+/g, ' ').trim();
+  const cleanText = repairLigatures(text.replace(/\s+/g, ' ').trim());
   const left = ordered[0].x;
   const right = ordered.reduce((m, it) => Math.max(m, it.x + it.w), left);
   const y = medianOf(ordered.map(it => it.y), ordered[0].y);
@@ -1137,7 +1200,7 @@ export function buildArticle(pageTexts, {
   }
 
   let cleanSections = sections.filter(s => s.blocks.length > 0);
-  let finalAbstract = abstractParts.join('\n\n').trim() || String(abstract || '').replace(/\s+/g, ' ').trim();
+  let finalAbstract = abstractParts.join('\n\n').trim() || repairLigatures(String(abstract || '')).replace(/\s+/g, ' ').trim();
 
   // Fallback to Zotero readablePaper when PDF text extraction yielded no body (e.g. offline/PDF unavailable)
   const countWords = secs => secs.reduce((n, s) =>
@@ -1315,7 +1378,7 @@ function inferCountry(line) {
 }
 
 export function extractAffiliationsFromText(fulltext) {
-  const firstPage = String(fulltext || '').split('\f')[0] || '';
+  const firstPage = repairLigatures(String(fulltext || '').split('\f')[0] || '');
   if (!firstPage.trim()) return [];
   const rawLines = firstPage.replace(/\r/g, '').split('\n').map(l => l.trim());
   const chunks = [];

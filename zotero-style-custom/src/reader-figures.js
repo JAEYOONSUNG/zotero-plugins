@@ -93,6 +93,49 @@ const LIGATURES = {
   '\uFB00': 'ff', '\uFB01': 'fi', '\uFB02': 'fl', '\uFB03': 'ffi', '\uFB04': 'ffl',
   '\uFB05': 'st', '\uFB06': 'st', '\u0132': 'IJ', '\u0133': 'ij', '\u0152': 'OE', '\u0153': 'oe'
 };
+const isAsciiLetter = c => !!c && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+const isLowerAscii = c => !!c && (c >= 'a' && c <= 'z');
+const isUpperOrExt = c => !!c && ((c >= 'A' && c <= 'Z') || c.charCodeAt(0) >= 0xC0);
+function expandLigature(ch, prev, next) {
+  if (LIGATURES[ch] !== undefined) return LIGATURES[ch];
+  switch (ch) {
+    case '\u01AF':
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next) || (prev === 'O' && !isUpperOrExt(next))) ? 'ff' : null;
+    case '\u01B1':
+      return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fi' : null;
+    case '\u01B2':
+      return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fl' : null;
+    case '\u019F':
+      return (isAsciiLetter(prev) || isLowerAscii(next)) ? 'ti' : null;
+    case '\u01A9':
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tt' : null;
+    case '\u01AB':
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tti' : null;
+    case '\u01AA':
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'ttf' : null;
+    case '\u019E':
+      return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tf' : null;
+    case '\u0196':
+      return (isLowerAscii(prev) || (isAsciiLetter(prev) && isLowerAscii(next))) ? 'st' : null;
+    case '\u014C':
+      return isLowerAscii(prev) ? 'ft' : null;
+    case '\uE103':
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fi' : null;
+    case '\uE104':
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fl' : null;
+    case '\uE09D':
+    case '\uE201':
+      return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'ft' : null;
+    case '\u00C6':
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fi' : null;
+    case '\u00D8':
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fl' : null;
+    case '\u009B':
+      return (isLowerAscii(prev) && isLowerAscii(next)) ? 'ff' : null;
+    default:
+      return null;
+  }
+}
 const ODD_DASH = /[\u2010\u2011\u2012\u2212\u2043\uFE58\uFE63\uFF0D]/;
 const ODD_SPACE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/;
 function normalizeRun(raw) {
@@ -101,7 +144,8 @@ function normalizeRun(raw) {
   const map = [];
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
-    const sub = LIGATURES[ch] !== undefined ? LIGATURES[ch] : ODD_DASH.test(ch) ? '-' : ODD_SPACE.test(ch) ? ' ' : ch;
+    const lig = expandLigature(ch, i > 0 ? source[i - 1] : '', i + 1 < source.length ? source[i + 1] : '');
+    const sub = lig !== null ? lig : ODD_DASH.test(ch) ? '-' : ODD_SPACE.test(ch) ? ' ' : ch;
     for (let k = 0; k < sub.length; k++) { text += sub[k]; map.push(i); }
   }
   map.push(source.length);

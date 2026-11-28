@@ -36,8 +36,70 @@
 
   /* ---------------------------------------------------------------- text */
 
+  const VERSION = '2';
   const LIGATURES = {'ﬀ': 'ff', 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st'};
   const SOFT = '­';
+  const isAsciiLetter = c => !!c && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+  const isLowerAscii = c => !!c && (c >= 'a' && c <= 'z');
+  const isUpperOrExt = c => !!c && ((c >= 'A' && c <= 'Z') || c.charCodeAt(0) >= 0xC0);
+
+  /* Microsoft Word / macOS Quartz (Aptos & Calibri) and legacy Type1/PUA PDF fonts emit OpenType
+     glyph IDs or custom slots directly as Unicode (e.g. Aptos GID 431 U+01AF "Ư" for "ff", Calibri
+     U+019F "Ɵ" for "ti", U+01A9 "Ʃ" for "tt", U+014C "Ō" for "ft", MacRoman "Æ"/"Ø" for "fi"/"fl",
+     PUA U+E103/E104/E09D/E201). Context guards keep real Vietnamese/Japanese/Nordic names untouched. */
+  function expandCorruptLigature(ch, prev, next) {
+    if (LIGATURES[ch] !== undefined) return LIGATURES[ch];
+    switch (ch) {
+      case '\u01AF': // Ư — Aptos GID 431 = "ff"
+        return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next) || (prev === 'O' && !isUpperOrExt(next))) ? 'ff' : null;
+      case '\u01B1': // Ʊ — Aptos GID 433 = "fi"
+        return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fi' : null;
+      case '\u01B2': // Ʋ — Aptos GID 434 = "fl"
+        return (isLowerAscii(prev) || isLowerAscii(next)) ? 'fl' : null;
+      case '\u019F': // Ɵ — Calibri GID 415 = "ti"
+        return (isAsciiLetter(prev) || isLowerAscii(next)) ? 'ti' : null;
+      case '\u01A9': // Ʃ — Calibri GID 425 = "tt"
+        return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tt' : null;
+      case '\u01AB': // ƫ — Calibri GID 427 = "tti"
+        return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tti' : null;
+      case '\u01AA': // ƪ — Calibri GID 426 = "ttf"
+        return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'ttf' : null;
+      case '\u019E': // ƞ — Calibri GID 414 = "tf"
+        return isAsciiLetter(prev) && (isLowerAscii(prev) || isLowerAscii(next)) ? 'tf' : null;
+      case '\u0196': // Ɩ — Calibri GID 406 = "st"
+        return (isLowerAscii(prev) || (isAsciiLetter(prev) && isLowerAscii(next))) ? 'st' : null;
+      case '\u014C': // Ō — Calibri GID 332 = "ft"
+        return isLowerAscii(prev) ? 'ft' : null;
+      case '\uE103': // Publisher PUA "fi"
+        return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fi' : null;
+      case '\uE104': // Publisher PUA "fl"
+        return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'fl' : null;
+      case '\uE09D': // Publisher PUA "ft"
+      case '\uE201': // Publisher PUA "ft"
+        return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'ft' : null;
+      case '\u00C6': // Æ — Legacy Type1/MacRoman "fi" between lowercase
+        return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fi' : null;
+      case '\u00D8': // Ø — Legacy Type1/MacRoman "fl" between lowercase
+        return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fl' : null;
+      case '\u009B': // C1 control "ff" between lowercase
+        return (isLowerAscii(prev) && isLowerAscii(next)) ? 'ff' : null;
+      default:
+        return null;
+    }
+  }
+
+  function repairCorruptLigatures(source) {
+    if (!source) return '';
+    let out = '';
+    let changed = false;
+    for (let i = 0; i < source.length; i++) {
+      const ch = source[i];
+      const rep = expandCorruptLigature(ch, i > 0 ? source[i - 1] : '', i + 1 < source.length ? source[i + 1] : '');
+      if (rep !== null) { out += rep; changed = true; }
+      else out += ch;
+    }
+    return changed ? out : source;
+  }
 
   /* Ligatures expand, zero-width characters go, every kind of space is a space,
      typographic hyphens are hyphens. A soft hyphen at the very end of an item is
@@ -45,7 +107,7 @@
      Greek letters, micro, plus-minus, times and degree are left as they are. */
   function normalizeText(value) {
     let s = String(value == null ? '' : value);
-    s = s.replace(/[ﬀ-ﬆ]/g, c => LIGATURES[c]);
+    s = repairCorruptLigatures(s);
     s = s.replace(/[​-‏⁠﻿‪-‮�]/g, '');
     s = s.replace(/[   -   　\t\r\n\f\v]/g, ' ');
     s = s.replace(/[‐‑]/g, '-');
@@ -195,7 +257,8 @@
       const info = {str: run.map(q => q.str).join(''), first: run[0], decided: null};
       for (const q of run) supRun.set(q, info);
     }
-    for (const p of parts) {
+    for (let pi = 0; pi < parts.length; pi++) {
+      const p = parts[pi];
       const s = p.str;
       if (!s) continue;
       const runInfo = p.sup ? supRun.get(p) : null;
@@ -220,7 +283,21 @@
         const ch = asSup && SUPER[s[ci]] ? SUPER[s[ci]] : s[ci];
         if (ch === ' ') { if (text.length && text[text.length - 1] !== ' ') push(' ', p, ci); }
         else if (ch === SOFT && !(p === lastPart && ci === s.length - 1)) continue;
-        else push(ch, p, ci);
+        else {
+          // pdf.js often emits corrupt Aptos/Calibri ligatures as isolated spans ("e" + "Ư" + "ector");
+          // resolve them here against the joined left/right neighbors while keeping exact highlight rects.
+          const prevCh = text.length ? text[text.length - 1] : '';
+          let nextCh = ci + 1 < s.length ? s[ci + 1] : '';
+          if (!nextCh) {
+            const np = parts[pi + 1];
+            if (np && np.str && !p.spaceAfter && !/\s$/.test(s) && (np.x - (p.x + p.w)) <= Math.max(p.size, np.size || 10) * GAP_SPACE) {
+              nextCh = np.str[0];
+            }
+          }
+          const rep = expandCorruptLigature(ch, prevCh, nextCh);
+          if (rep !== null) { for (let k = 0; k < rep.length; k++) push(rep[k], p, ci); }
+          else push(ch, p, ci);
+        }
       }
       lastEnd = p.x + p.w; lastStr = s; lastSize = p.size; lastSpace = !!p.spaceAfter; supSpace = false; any = true;
     }
@@ -2593,7 +2670,7 @@
     return lines.join('\n');
   }
 
-  const api = {structure, readingOrder, pageFromPdfjs, fontsOf, debug, splitSentences, normalizeText, decideHyphen, headingName, sectionTopic, isCiteSup, spokenOf, _: {segmentsOf, findGutters, joinParts, clusterRows, breakReason, lineify}};
+  const api = {VERSION, structure, readingOrder, pageFromPdfjs, fontsOf, debug, splitSentences, normalizeText, decideHyphen, headingName, sectionTopic, isCiteSup, spokenOf, _: {segmentsOf, findGutters, joinParts, clusterRows, breakReason, lineify}};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.StyleCustomPaperText = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

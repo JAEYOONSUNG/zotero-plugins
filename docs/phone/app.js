@@ -24,14 +24,14 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
 import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
-        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf} from './figures.js';
+        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf, repairLigatures} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v33';
+export const BUILD = 'nonmun-v34';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -3414,7 +3414,7 @@ async function readAlong(item, attachment) {
 function findInPaper(query) {
   const list = $('paper-found');
   list.textContent = '';
-  const needle = String(query || '').trim().toLowerCase();
+  const needle = repairLigatures(String(query || '')).trim().toLowerCase();
   const artBlocks = [];
   if (paper.article) {
     if (paper.article.abstract) artBlocks.push({page: 1, text: paper.article.abstract, blockId: 'art-abs'});

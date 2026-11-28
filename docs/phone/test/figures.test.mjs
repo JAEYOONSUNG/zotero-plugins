@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  normalizeRun, rawOffset, mentionSpans, matchMention,
+  normalizeRun, repairLigatures, rawOffset, mentionSpans, matchMention,
   parseCaptionText, extractPaperGuide, citationSpans,
   isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
   orderPageItems, buildArticle, tokenizeParagraph,
@@ -281,4 +281,32 @@ test('majorSectionsOf extracts IMRaD landmark quick-jump buttons in reading orde
     ]
   };
   assert.deepEqual(majorSectionsOf(review, {references: [], outline: []}).map(m => m.kind), ['custom', 'custom']);
+});
+
+test('repairLigatures & normalizeRun fix corrupt Aptos/Calibri/PUA/Type1 ligatures (ff, fi, fl, ti, tt, ft) without harming real names', () => {
+  // Aptos GID 431/433/434 (ff/fi/fl) & Calibri GID 415/425/332 (ti/tt/ft) as emitted in Word/bioRxiv PDFs
+  assert.equal(
+    repairLigatures('AƯiliations: eƯector scaƯold suƯicient diƯering oƯ-target OƯ-target eƯiciently'),
+    'Affiliations: effector scaffold sufficient differing off-target Off-target efficiently'
+  );
+  assert.equal(
+    repairLigatures('SystemaƟc anƟviral acƟvity, aƩachment at aƩTn7, soŌware & SoŌware, Ʊgure Ʋow'),
+    'Systematic antiviral activity, attachment at attTn7, software & Software, figure flow'
+  );
+  // Publisher PUA & legacy Type1/MacRoman ligatures + C1 control ff
+  assert.equal(
+    repairLigatures('speci\uE103c re\uE104ect o\uE09den le\uE201overs modiÆcation ShefÆeld inØuence e\u009Biciency'),
+    'specific reflect often leftovers modification Sheffield influence efficiency'
+  );
+  // Real Vietnamese/Japanese/Nordic names and uppercase restriction motifs stay intact
+  assert.equal(
+    repairLigatures('LƯƠNG TRƯƠNG Ưng Ōsaka Ōta Østergaard Sørensen Æther GACGTØC'),
+    'LƯƠNG TRƯƠNG Ưng Ōsaka Ōta Østergaard Sørensen Æther GACGTØC'
+  );
+  // Offset mapping stays exact when a corrupt ligature expands from 1 char to 2
+  const raw = 'Shown in Ʊg. 1b with eƯector';
+  const norm = normalizeRun(raw);
+  assert.equal(norm.text, 'Shown in fig. 1b with effector');
+  const hits = mentionSpans(norm.text);
+  assert.equal(raw.slice(rawOffset(norm.map, hits[0].start), rawOffset(norm.map, hits[0].end)), 'Ʊg. 1b');
 });
