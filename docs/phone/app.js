@@ -24,18 +24,19 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
 import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
-        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf, repairLigatures} from './figures.js';
+        extractAffiliationsFromText, parseOpenAlexAffiliations, majorSectionsOf, repairLigatures,
+        cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v34';
+export const BUILD = 'nonmun-v35';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
-              read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.',
+              read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.', meta: 'np.meta.',
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
@@ -1180,7 +1181,7 @@ function drawRow(item, list) {
   }
   const terms = render.terms || [];
   const fact = factsFor(item.key);
-  markTerms(el('h2', {}, face), clean(item.data.title) || '(제목 없음)', terms);
+  markTerms(el('h2', {}, face), displayTitleOf(item) || '(제목 없음)', terms);
   const meta = el('p', {class: 'meta'}, face);
   const who = [authorsOf(item), yearOf(item)].filter(Boolean).join(' · ');
   if (who) markTerms(el('span', {}, meta), who, terms);
@@ -1210,7 +1211,7 @@ function drawRow(item, list) {
   const mark = markOf(fact);
   /* Whether the Mac has already read this one aloud. It is the thing a reader picks a paper by
      when the next hour is spent driving, and it was invisible until the paper was opened. */
-  const voiced = hasBaked(item.data.title);
+  const voiced = hasBaked(item.data.title) || hasBaked(displayTitleOf(item));
   // The third line is only drawn for a paper that has something to say on it.
   if (rating || tag || part || fact || voiced) {
     const foot = el('div', {class: 'foot'}, face);
@@ -1341,10 +1342,11 @@ function drawResume(list) {
   });
   if (!on) return null;
   const card = el('section', {class: 'resume'}, list);
-  const go = el('button', {type: 'button', 'aria-label': `${clean(item.data.title)} ${on.label}`}, card);
+  const title = displayTitleOf(item);
+  const go = el('button', {type: 'button', 'aria-label': `${title} ${on.label}`}, card);
   el('span', {class: `go ${on.kind}`, html: RESUME_MARK[on.kind]}, go);
   const what = el('span', {class: 'what'}, go);
-  el('b', {text: clean(item.data.title) || '(제목 없음)'}, what);
+  el('b', {text: title || '(제목 없음)'}, what);
   el('span', {text: on.said}, what);
   if (on.pct) {
     const bar = el('span', {class: 'heard'}, go);
@@ -1673,11 +1675,11 @@ async function copyCitation(item) {
   catch (_) { toast('복사하지 못했습니다'); }
 }
 export function linkOf(item) {
-  const doi = clean(item.data?.DOI);
+  const doi = doiOf(item);
   return doi ? `https://doi.org/${encodeURI(doi)}` : clean(item.data?.url);
 }
 async function shareItem(item) {
-  const url = linkOf(item), title = clean(item.data?.title) || '논문';
+  const url = linkOf(item), title = displayTitleOf(item) || '논문';
   try {
     if (navigator.share) { await navigator.share(url ? {title, url} : {title, text: citationOf(item)}); return; }
   } catch (error) { if (error && error.name === 'AbortError') return; }
@@ -1696,16 +1698,18 @@ const BIB_TYPE = {journalArticle: 'article', book: 'book', bookSection: 'incolle
 const bibSafe = text => clean(text).replace(/[{}\\]/g, '');
 export function bibtexOf(item) {
   const data = item.data || {};
+  const title = displayTitleOf(item);
+  const doi = doiOf(item);
   const people = (data.creators || []).filter(c => c.creatorType === 'author' || c.creatorType === 'editor');
   const names = people.map(c => c.lastName ? `${bibSafe(c.lastName)}, ${bibSafe(c.firstName || '')}`.replace(/, $/, '')
                                            : bibSafe(c.name || '')).filter(Boolean);
   const year = yearOf(item);
   const first = clean(people[0] ? people[0].lastName || people[0].name || '' : '').toLowerCase().replace(/[^a-z]/g, '');
-  const word = (clean(data.title).toLowerCase().match(/[a-z]{4,}/) || [''])[0];
+  const word = (title.toLowerCase().match(/[a-z]{4,}/) || [''])[0];
   const key = [first || 'paper', year || '', word].filter(Boolean).join('');
   const fields = [
     ['author', names.join(' and ')],
-    ['title', clean(data.title) ? `{${bibSafe(data.title)}}` : ''],
+    ['title', title ? `{${bibSafe(title)}}` : ''],
     ['journal', bibSafe(data.publicationTitle || '')],
     ['booktitle', bibSafe(data.bookTitle || data.proceedingsTitle || '')],
     ['publisher', bibSafe(data.publisher || '')],
@@ -1713,8 +1717,8 @@ export function bibtexOf(item) {
     ['number', bibSafe(data.issue || '')],
     ['pages', bibSafe(data.pages || '').replace(/\s*[-–—]+\s*/, '--')],
     ['year', year ? String(year) : ''],
-    ['doi', clean(data.DOI)],
-    ['url', clean(data.DOI) ? '' : clean(data.url)]
+    ['doi', doi],
+    ['url', doi ? '' : clean(data.url)]
   ].filter(([, value]) => value);
   const lines = fields.map(([name, value]) => `  ${name} = {${value.replace(/^\{(.*)\}$/, '$1')}}`);
   const body = lines.length ? `,\n${lines.join(',\n')}` : '';
@@ -1723,6 +1727,7 @@ export function bibtexOf(item) {
 
 export function citationOf(item) {
   const data = item.data || {};
+  const doi = doiOf(item);
   const people = (data.creators || []).filter(c => c.creatorType === 'author');
   const names = people.map(c => clean(c.lastName || c.name || '')).filter(Boolean);
   const who = !names.length ? ''
@@ -1732,11 +1737,174 @@ export function citationOf(item) {
   const year = yearOf(item);
   const bits = [
     who && year ? `${who} (${year})` : who || (year ? `(${year})` : ''),
-    clean(data.title),
+    displayTitleOf(item),
     venueOf(item),
-    clean(data.DOI) ? `https://doi.org/${clean(data.DOI)}` : clean(data.url)
+    doi ? `https://doi.org/${doi}` : clean(data.url)
   ].filter(Boolean);
   return bits.join('. ').replace(/\.\.$/, '.') + (bits.length ? '' : '');
+}
+
+/* ---------- confirmed title & DOI resolution ---------- */
+const metaCache = new Map();
+const metaInFlight = new Map();
+
+function readCachedMeta(key) {
+  if (!key) return null;
+  if (metaCache.has(key)) return metaCache.get(key);
+  try {
+    const raw = localStorage.getItem(KEYS.meta + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const rec = {title: clean(parsed.title || ''), doi: normalizeDoi(parsed.doi || '')};
+      if (rec.title || rec.doi) { metaCache.set(key, rec); return rec; }
+    }
+  } catch (_) {}
+  return null;
+}
+
+function saveCachedMeta(key, rec) {
+  if (!key || !rec) return;
+  const prev = readCachedMeta(key) || {title: '', doi: ''};
+  const next = {
+    title: clean(rec.title || prev.title || ''),
+    doi: normalizeDoi(rec.doi || prev.doi || '')
+  };
+  if (!next.title && !next.doi) return;
+  metaCache.set(key, next);
+  try { localStorage.setItem(KEYS.meta + key, JSON.stringify(next)); } catch (_) {}
+}
+
+export function displayTitleOf(item) {
+  const data = (item && item.data) || {};
+  const raw = clean(data.title);
+  const cleaned = cleanPaperTitle(raw);
+  const cached = item && item.key ? readCachedMeta(item.key) : null;
+  if (cached && cached.title && (titleLooksPolluted(raw) || titleLooksPolluted(cleaned) || cached.title.toLowerCase() === cleaned.toLowerCase())) {
+    return cached.title;
+  }
+  return cleaned;
+}
+
+export function doiOf(item) {
+  const data = (item && item.data) || {};
+  const direct = normalizeDoi(data.DOI) || extractDoiFromText(data.url) || extractDoiFromText(data.extra);
+  if (direct) return direct;
+  const cached = item && item.key ? readCachedMeta(item.key) : null;
+  return (cached && cached.doi) || '';
+}
+
+function parseCrossrefAffiliations(work) {
+  const authors = Array.isArray(work && work.author) ? work.author : [];
+  const byName = new Map();
+  for (const a of authors) {
+    const surname = clean(a && a.family || '');
+    for (const af of (a && Array.isArray(a.affiliation) ? a.affiliation : [])) {
+      const name = clean(af && af.name || '');
+      if (!name) continue;
+      const key = name.toLowerCase();
+      let rec = byName.get(key);
+      if (!rec) { rec = {n: name.slice(0, 120), count: 0, who: []}; byName.set(key, rec); }
+      rec.count++;
+      if (surname && !rec.who.includes(surname) && rec.who.length < 4) rec.who.push(surname);
+    }
+  }
+  return [...byName.values()].sort((a, b) => (b.count - a.count) || a.n.localeCompare(b.n)).slice(0, 10)
+    .map(r => (r.who.length ? {n: r.n, who: r.who} : {n: r.n}));
+}
+
+async function resolvePaperMeta(item) {
+  if (!item || !item.key) return {title: displayTitleOf(item), doi: doiOf(item)};
+  const existing = readCachedMeta(item.key);
+  const rawTitle = clean(item.data && item.data.title);
+  const polluted = titleLooksPolluted(rawTitle);
+  let doi = doiOf(item);
+  let title = displayTitleOf(item);
+  if (doi && (!polluted || (existing && existing.title))) return {title, doi};
+  if (metaInFlight.has(item.key)) return metaInFlight.get(item.key);
+
+  const task = (async () => {
+    const authors = (item.data && item.data.creators) || [];
+    // Step 1: check page 1 of Zotero fulltext for an explicit preprint/publisher DOI stamp.
+    if (!doi) {
+      try {
+        const {text} = await bodyToRead(item);
+        if (text) {
+          const foundDoi = extractDoiFromText(text);
+          if (foundDoi) doi = foundDoi;
+        }
+      } catch (_) {}
+    }
+
+    // Step 2: cross-confirm authoritative title & DOI against Crossref (primary) / OpenAlex (fallback).
+    const tryCandidate = (cand, fromExactDoi) => {
+      if (!cand) return false;
+      const check = confirmRemoteMetadata({localTitle: rawTitle, authors, doi}, cand, {fromExactDoi});
+      if (!check.confirmed) return false;
+      if (check.title) title = check.title;
+      if (check.doi) doi = check.doi;
+      if (cand.affs && cand.affs.length && !affCache.has(item.key)) affCache.set(item.key, cand.affs);
+      return true;
+    };
+
+    if (typeof fetch === 'function') {
+      if (doi) {
+        let confirmed = false;
+        try {
+          const res = await fetch(`https://api.crossref.org/works/${encodeURIComponent(doi)}`, {headers: {Accept: 'application/json'}});
+          if (res && res.ok) {
+            const msg = (await res.json().catch(() => null))?.message;
+            if (msg) confirmed = tryCandidate({title: msg.title, doi: msg.DOI || doi, authors: msg.author, affs: parseCrossrefAffiliations(msg)}, true);
+          }
+        } catch (_) {}
+        if (!confirmed) {
+          try {
+            const res = await fetch(`https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}?select=doi,title,authorships`, {headers: {Accept: 'application/json'}});
+            if (res && res.ok) {
+              const work = await res.json().catch(() => null);
+              if (work) tryCandidate({
+                title: work.title, doi: work.doi || doi,
+                authors: (work.authorships || []).map(a => ({name: a?.author?.display_name || a?.raw_author_name || ''})),
+                affs: parseOpenAlexAffiliations(work)
+              }, true);
+            }
+          } catch (_) {}
+        }
+      } else if (title.length >= 16) {
+        let confirmed = false;
+        try {
+          const res = await fetch(`https://api.crossref.org/works?query.title=${encodeURIComponent(title)}&rows=3&select=DOI,title,author`, {headers: {Accept: 'application/json'}});
+          if (res && res.ok) {
+            const list = (await res.json().catch(() => null))?.message?.items || [];
+            for (const msg of list) {
+              if (tryCandidate({title: msg.title, doi: msg.DOI, authors: msg.author, affs: parseCrossrefAffiliations(msg)}, false)) { confirmed = true; break; }
+            }
+          }
+        } catch (_) {}
+        if (!confirmed) {
+          try {
+            const res = await fetch(`https://api.openalex.org/works?search=${encodeURIComponent(title)}&per-page=3&select=doi,title,authorships`, {headers: {Accept: 'application/json'}});
+            if (res && res.ok) {
+              const list = (await res.json().catch(() => null))?.results || [];
+              for (const work of list) {
+                if (tryCandidate({
+                  title: work.title, doi: work.doi,
+                  authors: (work.authorships || []).map(a => ({name: a?.author?.display_name || a?.raw_author_name || ''})),
+                  affs: parseOpenAlexAffiliations(work)
+                }, false)) break;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    if (doi || (title && title !== rawTitle)) saveCachedMeta(item.key, {title, doi});
+    return {title: title || displayTitleOf(item), doi: doi || doiOf(item)};
+  })().finally(() => { metaInFlight.delete(item.key); });
+
+  metaInFlight.set(item.key, task);
+  return task;
 }
 
 /* ---------- one paper ---------- */
@@ -1757,7 +1925,7 @@ async function resolveAffiliations(item) {
     return fact.affs;
   }
   let found = [];
-  const doi = clean(item.data && item.data.DOI);
+  const doi = doiOf(item);
   if (doi && typeof fetch === 'function') {
     try {
       const url = `https://api.openalex.org/works/https://doi.org/${encodeURIComponent(doi)}?select=authorships`;
@@ -1800,9 +1968,11 @@ async function openDetail(key) {
   const item = state.items.find(x => x.key === key);
   if (!item) return;
   localStorage.setItem(KEYS.seen + key, String(Date.now()));
-  $('detail-title').textContent = clean(item.data.title) || '논문';
+  const initTitle = displayTitleOf(item);
+  $('detail-title').textContent = initTitle || '논문';
   const body = $('detail-body');
   body.textContent = '';
+  body.dataset.key = key;
   openSheet('detail', leftDetail);
   body.scrollTop = 0;
   followScroll(body, $('detail').querySelector('.top'), {after: 112});
@@ -1810,14 +1980,15 @@ async function openDetail(key) {
   /* The top of a paper is read like a title page — the name, who wrote it, where it came out —
      rather than as a form with a label against every line. */
   const head = el('section', {class: 'card hero'}, body);
-  el('h2', {class: 'name', text: clean(item.data.title) || '(제목 없음)'}, head);
+  const nameEl = el('h2', {class: 'name', text: initTitle || '(제목 없음)'}, head);
   const by = (item.data.creators || []).filter(c => c.creatorType === 'author')
     .map(c => clean(`${c.lastName || c.name || ''}${c.firstName ? `, ${c.firstName}` : ''}`)).filter(Boolean);
   if (by.length) el('p', {class: 'by', text: by.join(' · ')}, head);
   const where = [venueOf(item), yearOf(item)].filter(Boolean).join(' · ');
   if (where) el('p', {class: 'where', text: where}, head);
-  const doi = clean(item.data.DOI), link = clean(item.data.url);
-  if (doi) el('p', {class: 'doi', text: `doi:${doi}`}, head);
+  const link = clean(item.data.url);
+  let curDoi = doiOf(item);
+  const doiLine = el('p', {class: 'doi', text: curDoi ? `doi:${curDoi}` : '', hidden: !curDoi}, head);
   const inside = (item.data.collections || [])
     .map(c => state.collections.find(x => x.key === c)?.data?.name)
     .filter(Boolean);
@@ -1827,23 +1998,65 @@ async function openDetail(key) {
   }
   // Out to the publisher, for the things only the real page has, and the two kinds of copy.
   const out = el('div', {class: 'pills'}, head);
-  if (doi || link) {
-    const href = doi ? `https://doi.org/${encodeURI(doi)}` : link;
-    el('a', {class: 'pill out', href, target: '_blank', rel: 'noopener', text: doi ? 'DOI 열기' : '원문 열기'}, out);
-    const copy = el('button', {class: 'pill', type: 'button', text: '링크 복사'}, out);
-    copy.addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(href); toast('복사했습니다'); }
-      catch (_) { toast('복사하지 못했습니다'); }
+  const doiBar = el('div', {class: 'doi-bar', hidden: true}, head);
+  const copyText = async (value, okMsg) => {
+    try { await navigator.clipboard.writeText(value); toast(okMsg); }
+    catch (_) { toast('복사하지 못했습니다'); }
+  };
+  const paintLinks = (doiVal, {checking = false} = {}) => {
+    curDoi = doiVal || '';
+    const href = curDoi ? `https://doi.org/${encodeURI(curDoi)}` : link;
+    doiLine.textContent = curDoi ? `doi:${curDoi}` : '';
+    doiLine.hidden = !curDoi;
+
+    out.textContent = '';
+    if (href) {
+      el('a', {class: 'pill out', href, target: '_blank', rel: 'noopener', text: curDoi ? 'DOI 열기' : '원문 열기'}, out);
+      const copy = el('button', {class: 'pill', type: 'button', text: '링크 복사'}, out);
+      copy.addEventListener('click', () => copyText(href, '복사했습니다'));
+    }
+    const cite = el('button', {class: 'pill', type: 'button', text: '인용 복사'}, out);
+    cite.addEventListener('click', () => copyCitation(item));
+    // The same paper as a reference manager wants it, for the half of writing that is not reading.
+    const bib = el('button', {class: 'pill', type: 'button', text: 'BibTeX'}, out);
+    bib.addEventListener('click', () => copyText(bibtexOf(item), 'BibTeX를 복사했습니다'));
+
+    doiBar.textContent = '';
+    if (curDoi) {
+      doiBar.hidden = false;
+      el('span', {class: 'doi-code', text: curDoi}, doiBar);
+      const row = el('div', {class: 'doi-actions'}, doiBar);
+      const copyDoi = el('button', {class: 'doi-btn', type: 'button', text: 'DOI 복사'}, row);
+      copyDoi.addEventListener('click', () => copyText(curDoi, 'DOI를 복사했습니다'));
+      const copyDoiLink = el('button', {class: 'doi-btn', type: 'button', text: 'DOI 링크 복사'}, row);
+      copyDoiLink.addEventListener('click', () => copyText(href, 'DOI 링크를 복사했습니다'));
+    } else if (link) {
+      doiBar.hidden = false;
+      el('span', {class: 'doi-code', text: link}, doiBar);
+      const row = el('div', {class: 'doi-actions'}, doiBar);
+      const copyUrl = el('button', {class: 'doi-btn', type: 'button', text: '링크 복사'}, row);
+      copyUrl.addEventListener('click', () => copyText(link, '복사했습니다'));
+    } else if (checking) {
+      doiBar.hidden = false;
+      el('span', {class: 'doi-code', text: 'DOI 확인 중…'}, doiBar);
+    } else {
+      doiBar.hidden = true;
+    }
+  };
+  const needsConfirm = !curDoi || titleLooksPolluted(item.data.title);
+  paintLinks(curDoi, {checking: needsConfirm && !curDoi && !link});
+  if (needsConfirm) {
+    resolvePaperMeta(item).then(meta => {
+      if (!meta || $('detail').hidden || body.dataset.key !== key) return;
+      if (meta.title && meta.title !== nameEl.textContent) {
+        nameEl.textContent = meta.title;
+        $('detail-title').textContent = meta.title;
+      }
+      paintLinks(meta.doi || curDoi, {checking: false});
+    }).catch(() => {
+      if (!$('detail').hidden && body.dataset.key === key) paintLinks(curDoi, {checking: false});
     });
   }
-  const cite = el('button', {class: 'pill', type: 'button', text: '인용 복사'}, out);
-  cite.addEventListener('click', () => copyCitation(item));
-  // The same paper as a reference manager wants it, for the half of writing that is not reading.
-  const bib = el('button', {class: 'pill', type: 'button', text: 'BibTeX'}, out);
-  bib.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(bibtexOf(item)); toast('BibTeX를 복사했습니다'); }
-    catch (_) { toast('복사하지 못했습니다'); }
-  });
 
   // Expandable research team affiliations right inside the title card.
   const knownAffs = (factsFor(key) && Array.isArray(factsFor(key).affs) && factsFor(key).affs.length)
@@ -2450,7 +2663,7 @@ async function playOn() {
   if (!next) { toast('목록의 마지막 논문까지 다 읽었습니다'); return false; }
   listen.chaining = true;
   try {
-    const title = clean(next.data.title) || '제목 없음';
+    const title = displayTitleOf(next) || '제목 없음';
     toast(T('다음 논문 · {0}', title));
     await openListen(next);
     // Only the paper that was actually opened is read: one with no body leaves no player behind.
@@ -2516,7 +2729,7 @@ function carNowPlaying(item, playing) {
   listen.toldCar = said;
   try {
     if (item && typeof MediaMetadata === 'function') {
-      session.metadata = new MediaMetadata({title: clean(item.data.title) || '논문',
+      session.metadata = new MediaMetadata({title: displayTitleOf(item) || '논문',
         artist: authorsOf(item) || '논문', album: venueOf(item) || ''});
     }
     session.playbackState = playing ? 'playing' : 'paused';
@@ -2548,7 +2761,7 @@ async function openListen(item) {
   listen.lookAt = null; listen.ownVoiceAsked = false;
   localStorage.setItem(KEYS.last, item.key);   // so the library can offer to carry on
   localStorage.setItem(KEYS.kind, 'listen');
-  $('listen-title').textContent = clean(item.data.title) || '논문';
+  $('listen-title').textContent = displayTitleOf(item) || '논문';
   const body = clearTranscript();
   $('listen-bar').hidden = true;
   openSheet('listen', leftListen);
@@ -2573,7 +2786,7 @@ async function openListen(item) {
   }
   const {text, onlyAbstract} = said;
 
-  const paper = readable(text, {title: clean(item.data.title)});
+  const paper = readable(text, {title: displayTitleOf(item)});
   listen.paper = paper;
   if (onlyAbstract) toast('본문 색인이 없어 초록을 읽습니다');
   const engine = speechEngine(window);
@@ -2599,7 +2812,7 @@ async function openListen(item) {
     if (wantsMac()) useBaked();
   }).catch(() => {});
   listen.saying = listen.translation && localStorage.getItem(KEYS.said) === 'tr' ? 'tr' : 'raw';
-  if (listen.saying === 'tr') listen.paper = fromNote(listen.translation.html, {title: clean(item.data.title)});
+  if (listen.saying === 'tr') listen.paper = fromNote(listen.translation.html, {title: displayTitleOf(item)});
   buildSaying();
 
   const withCaptions = reading();
@@ -2781,10 +2994,16 @@ export function hasBaked(title, names = bakedNames) {
 
 async function findBaked(item, {refresh = false} = {}) {
   if (!dropbox.linked) return null;
-  const title = clean(item.data.title) || '논문';
+  const rawTitle = clean(item.data.title) || '논문';
+  const cleanTitle = displayTitleOf(item) || rawTitle;
+  const candidates = cleanTitle !== rawTitle ? [rawTitle, cleanTitle] : [rawTitle];
   if (!bakedList) bakedList = bakedIndex({dropbox, folder: audioFolder()});
   try {
-    const found = await bakedAudio({title, folder: audioFolder(), dropbox, cache: fileCache, index: bakedList, refresh});
+    let found = null;
+    for (const title of candidates) {
+      found = await bakedAudio({title, folder: audioFolder(), dropbox, cache: fileCache, index: bakedList, refresh});
+      if (found) break;
+    }
     if (!found) return null;
     const marks = await bakedMarks({path: found.path, dropbox});
     return {...found, marks};
@@ -3265,7 +3484,7 @@ async function openPaper(item, {at = 0} = {}) {
   // The library offers back whichever of the two a paper was last left in the middle of.
   localStorage.setItem(KEYS.last, item.key);
   localStorage.setItem(KEYS.kind, 'read');
-  $('paper-title').textContent = clean(item.data.title) || '논문';
+  $('paper-title').textContent = displayTitleOf(item) || '논문';
   $('paper-view').textContent = '';
   $('paper-article').textContent = '';
   $('paper-strip').hidden = true;
@@ -3365,13 +3584,13 @@ async function readAlong(item, attachment) {
   if ($('paper').hidden || paper.item !== item) return;
   void attachment;
 
-  listen.paper = readable(text, {title: clean(item.data.title)});
+  listen.paper = readable(text, {title: displayTitleOf(item)});
   listen.list = readingUnits(listen.paper, {captions: false});
   paper.text = readingUnits(listen.paper, {captions: true});   // captions included: a figure is worth finding
   if (!paper.articlePages) {
     if (!paper.guide) paper.guide = extractPaperGuide([], {readablePaper: listen.paper});
     paper.article = buildArticle([], {
-      title: clean(item.data.title), authors: authorsOf(item), venue: venueOf(item),
+      title: displayTitleOf(item), authors: authorsOf(item), venue: venueOf(item),
       year: yearOf(item), abstract: clean(item.data.abstractNote),
       guide: paper.guide, readablePaper: listen.paper
     });
@@ -4277,8 +4496,12 @@ async function buildPaperGuide(item) {
   paper.pageSizes = pageSizes || null;
   const readablePaper = listen.item && listen.item.key === item.key ? listen.paper : null;
   paper.guide = extractPaperGuide(pages, {readablePaper, bookmarks});
+  if (!doiOf(item) && pages && pages.get(1)) {
+    const foundDoi = extractDoiFromText(pages.get(1));
+    if (foundDoi) saveCachedMeta(item.key, {title: displayTitleOf(item), doi: foundDoi});
+  }
   paper.article = buildArticle(pages, {
-    title: clean(item.data.title),
+    title: displayTitleOf(item),
     authors: authorsOf(item),
     venue: venueOf(item),
     year: yearOf(item),
@@ -4728,7 +4951,7 @@ async function recolourMark(hex) {
 /* The PDF handed to whatever else the phone can open it with — a reader, mail, Files. */
 async function sharePaper() {
   if (!paper.bytes || !paper.item) { toast('아직 PDF가 열리지 않았습니다'); return; }
-  const name = `${clean(paper.item.data.title) || 'paper'}`.replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80) + '.pdf';
+  const name = `${displayTitleOf(paper.item) || 'paper'}`.replace(/[\\/:*?"<>|]/g, ' ').slice(0, 80) + '.pdf';
   try {
     const file = new File([paper.bytes], name, {type: 'application/pdf'});
     if (navigator.canShare && navigator.canShare({files: [file]})) {

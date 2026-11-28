@@ -6,6 +6,8 @@
 
    None of this touches the DOM, so the searching and the sorting are checked without a phone. */
 
+import {cleanPaperTitle} from './figures.js';
+
 const hayOf = new WeakMap();
 
 /* Latin accents are folded, so Muller finds Müller; Hangul is composed, so a name typed on the
@@ -23,7 +25,7 @@ export function haystack(item) {
   const people = (data.creators || []).map(c => `${c.lastName || ''} ${c.firstName || ''} ${c.name || ''}`);
   const tags = (data.tags || []).map(t => t.tag);
   const text = fold([
-    data.title, data.publicationTitle, data.bookTitle, data.repository, data.publisher,
+    data.title, cleanPaperTitle(data.title), data.publicationTitle, data.bookTitle, data.repository, data.publisher,
     data.date, data.DOI, data.shortTitle, data.abstractNote, ...people, ...tags
   ].filter(Boolean).join(' '));
   hayOf.set(item, text);
@@ -54,7 +56,7 @@ export const SORTS = [
 
 const yearOf = item => Number((String(item.data?.date || '').match(/\b(1[6-9]\d\d|20\d\d|21\d\d)\b/) || [])[1] || 0);
 const ratingOf = item => Number((String(item.data?.extra || '').match(/^\s*Rating:\s*([0-5])\s*$/im) || [])[1] || 0);
-const titleOf = item => fold(item.data?.title || '');
+const titleOf = item => fold(cleanPaperTitle(item.data?.title || ''));
 const when = (item, field) => String(item.data?.[field] || '');
 
 /* A sort always falls back to the most recently added, so two papers of the same year or the same

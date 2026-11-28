@@ -1551,3 +1551,156 @@ export function majorSectionsOf(article, guide) {
   const rank = x => (x.kind === 'abstract' ? 0 : x.kind === 'refs' ? 2 : 1);
   return out.sort((a, b) => (rank(a) - rank(b)) || ((a.page || 1) - (b.page || 1)));
 }
+
+/* ---- Title Line-Number Cleaning, DOI Extraction & Multi-Source Confirmation ----------------- */
+const TITLE_NUM_KEEP_BEFORE = /\b(?:type|class|group|cluster|system|phase|stage|factor|subunit|domain|site|region|box|gene|protein|enzyme|receptor|channel|kinase|polymerase|nuclease|case|part|section|chapter|figure|fig|table|vol|no|autoinducer|crispr|cas|strain|line|clone|sp|ssp|subsp|var|chromosome|chr|exon|intron|codons?|motif|family|clade|lineage|tier|level|grade|rank|step|day|week|month|year|hour|min|at|of|in|to|for|with|from|between|than|over|under|per|into|and|or|vs|versus|plus|minus)\.?\s*$/i;
+const TITLE_NUM_KEEP_AFTER = /^\s*(?:[-–—/%°′'’:,]|mM|µM|μM|nM|pM|M|mg|µg|μg|ng|kg|g|mL|µL|μL|L|bp|kb|Mb|Gb|nt|aa|kDa|Da|nm|µm|μm|mm|cm|m|km|Å|Hz|kHz|MHz|s|ms|min|h|hr|hrs|d|days?|weeks?|months?|years?|fold|times|million|billion|thousand|percent|st|nd|rd|th|D|H|C|N|P|S|O|K|V|W|Pa|Gy)\b/i;
+
+/* Strip confirmed sequential PDF margin line numbers leaked into scraped titles, e.g.
+   "1 Dual ATPase-activated DNA hemimethylation and cleavage by 2 the MANTIS defence system"
+   -> "Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system".
+   Requires >= 2 consecutive integers (n at start, n+1 at a realistic line-wrap stride, etc.)
+   and rejects numbers adjacent to scientific identifiers or units so "Type 4", "class 2",
+   "autoinducer 2", "1 million", "1-butanol", and "1000 Genomes" stay untouched. */
+export function cleanPaperTitle(raw) {
+  let s = repairLigatures(String(raw == null ? '' : raw)).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const lead = /^(\d{1,2})\s+(?=[A-Za-z\u00C0-\u024F\uAC00-\uD7A3“"'(\[])/.exec(s);
+  if (lead) {
+    const startNum = Number(lead[1]);
+    const restAfterLead = s.slice(lead[1].length);
+    if (startNum >= 1 && startNum <= 25 && !TITLE_NUM_KEEP_AFTER.test(restAfterLead)) {
+      const cuts = [{start: 0, end: lead[0].length, num: startNum}];
+      let expect = startNum + 1;
+      let cursor = lead[0].length;
+      while (expect <= startNum + 10) {
+        const re = new RegExp(`\\s+${expect}\\s+(?=[A-Za-z\\u00C0-\\u024F\\uAC00-\\uD7A3“"'(\\[])`, 'g');
+        re.lastIndex = cursor;
+        let found = null;
+        let m;
+        while ((m = re.exec(s))) {
+          const stride = m.index - cursor;
+          if (stride < 12) continue;
+          if (stride > 135) break;
+          const before = s.slice(Math.max(0, m.index - 28), m.index);
+          const after = s.slice(m.index + m[0].length - 1);
+          if (TITLE_NUM_KEEP_BEFORE.test(before) || TITLE_NUM_KEEP_AFTER.test(after)) continue;
+          found = {start: m.index, end: m.index + m[0].length, num: expect};
+          break;
+        }
+        if (!found) break;
+        cuts.push(found);
+        cursor = found.end;
+        expect++;
+      }
+      if (cuts.length >= 2) {
+        let out = '';
+        let pos = 0;
+        for (let i = 0; i < cuts.length; i++) {
+          out += s.slice(pos, cuts[i].start);
+          if (i > 0) out += ' ';
+          pos = cuts[i].end;
+        }
+        out += s.slice(pos);
+        s = out.replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+  return s;
+}
+
+export function titleLooksPolluted(raw) {
+  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+  if (!s) return false;
+  if (cleanPaperTitle(s) !== s) return true;
+  if (/^\d{1,2}\s+[A-Z\u00C0-\u024F]/.test(s) && !TITLE_NUM_KEEP_AFTER.test(s.replace(/^\d{1,2}/, ''))) return true;
+  if (/\.pdf$/i.test(s)) return true;
+  return false;
+}
+
+export function normalizeDoi(raw) {
+  let s = repairLigatures(String(raw == null ? '' : raw)).trim();
+  if (!s) return '';
+  s = s.replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)/i, '').trim();
+  const m = /(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)/.exec(s);
+  if (!m) return '';
+  return m[1].replace(/[.,;)\]]+$/, '');
+}
+
+export function extractDoiFromText(text) {
+  const s = String(text || '');
+  if (!s) return '';
+  const head = s.split('\f')[0].slice(0, 5000);
+  const stamped = /(?:preprint\s+doi|doi\.org\/|doi\s*[:：]\s*(?:https?:\/\/(?:dx\.)?doi\.org\/)?)\s*(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)/i.exec(head);
+  if (stamped) return normalizeDoi(stamped[1]);
+  const bare = /\b(10\.\d{4,9}\/[-._;()/:A-Za-z0-9]+)\b/.exec(head);
+  return bare ? normalizeDoi(bare[1]) : '';
+}
+
+const titleWordTokens = text => cleanPaperTitle(String(text || ''))
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  .replace(/\b\d{1,3}\b/g, ' ')
+  .replace(/[^a-z0-9\uac00-\ud7a3]+/g, ' ')
+  .trim()
+  .split(/\s+/)
+  .filter(w => w.length >= 2);
+
+function authorSurnames(list) {
+  const out = new Set();
+  for (const a of list || []) {
+    const raw = typeof a === 'string' ? a : (a && (a.lastName || a.family || a.name || a.display_name)) || '';
+    const last = String(raw).trim().split(/[\s,]+/).filter(Boolean);
+    if (!last.length) continue;
+    const picked = (typeof a === 'object' && a && (a.lastName || a.family)) ? last[last.length - 1] : last[last.length - 1];
+    const norm = normAuthor(picked);
+    if (norm.length >= 2) out.add(norm);
+  }
+  return out;
+}
+
+/* Cross-confirm a candidate authoritative title/DOI from Crossref or OpenAlex against the local
+   paper record. Uses word-token Dice similarity (ignoring stray line numbers) + author-surname
+   confirmation for search results so a wrong paper can never overwrite title or DOI. */
+export function confirmRemoteMetadata({localTitle = '', authors = [], doi = ''} = {}, candidate = null, {fromExactDoi = false} = {}) {
+  const localClean = cleanPaperTitle(localTitle);
+  const localDoi = normalizeDoi(doi);
+  if (!candidate || typeof candidate !== 'object') {
+    return {confirmed: false, score: 0, title: localClean, doi: localDoi};
+  }
+  const remoteRaw = Array.isArray(candidate.title) ? candidate.title[0] : candidate.title;
+  const remoteClean = cleanPaperTitle(String(remoteRaw || '').replace(/<[^>]+>/g, ' '));
+  const remoteDoi = normalizeDoi(candidate.doi || candidate.DOI || '');
+  const aToks = titleWordTokens(localClean);
+  const bToks = titleWordTokens(remoteClean);
+  if (!aToks.length || !bToks.length) {
+    return {confirmed: false, score: 0, title: localClean, doi: localDoi};
+  }
+  const setA = new Set(aToks);
+  const setB = new Set(bToks);
+  let overlap = 0;
+  for (const w of setA) if (setB.has(w)) overlap++;
+  const dice = (2 * overlap) / (setA.size + setB.size);
+  const contain = overlap / Math.min(setA.size, setB.size);
+  const localAuth = authorSurnames(authors);
+  const remoteAuth = authorSurnames(candidate.authors || candidate.author || []);
+  let authorOk = true;
+  if (!fromExactDoi && localAuth.size && remoteAuth.size) {
+    authorOk = false;
+    for (const s of localAuth) if (remoteAuth.has(s)) { authorOk = true; break; }
+  }
+  const minDice = fromExactDoi ? 0.65 : 0.80;
+  const minContain = fromExactDoi ? 0.85 : 0.90;
+  const confirmed = authorOk && (dice >= minDice || (Math.min(setA.size, setB.size) >= 5 && contain >= minContain));
+  if (!confirmed) {
+    return {confirmed: false, score: dice, title: localClean, doi: localDoi};
+  }
+  const adoptTitle = remoteClean && (titleLooksPolluted(localTitle) || titleLooksPolluted(localClean) || dice >= 0.88)
+    ? remoteClean : localClean;
+  return {
+    confirmed: true,
+    score: Number(dice.toFixed(3)),
+    title: adoptTitle || localClean,
+    doi: localDoi || remoteDoi
+  };
+}

@@ -1107,7 +1107,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
   .row.nav:hover, .menu-row:hover, .found:hover, .mark-row:hover, .sent:hover, .out-row:hover,
   button.set-row:hover, .resume button:hover, .recent-row .face:hover { background:var(--press); }
   .pill:hover, .chip:hover, .scope-chip:hover, .held:hover, .pin-chip:hover, .art-page-tag:hover,
-  .strip-jump:hover, .strip-sec:hover, .strip-fig:hover, .lb-fig-chip:hover { background:var(--track-hover); }
+  .strip-jump:hover, .strip-sec:hover, .strip-fig:hover, .lb-fig-chip:hover, .doi-btn:hover { background:var(--track-hover); }
   .art-fig-link:hover, .art-cite:hover, .art-sup:hover { background:color-mix(in srgb,var(--link) 18%,transparent); }
   .art-fig-title:hover, .art-fig-more:hover { color:var(--link); }
   .icon-btn:hover, .text-btn:hover, .tab:hover, .pdf-count:hover, .bare-back:hover, .aff-toggle:hover,
@@ -1132,6 +1132,17 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
      for. The same half-of-the-difference that centres the list moves it. */
   .rail { right:max(0px, calc(50% - 380px)); }
 }
+
+/* Dedicated DOI & DOI-link copy strip sitting below the action pills in the detail hero card. */
+.doi-bar { margin-top:6px; padding:8px 10px; border-radius:10px; background:var(--canvas);
+           display:flex; flex-direction:column; gap:7px; }
+.doi-bar[hidden] { display:none; }
+.doi-code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; line-height:1.35;
+            color:var(--muted); overflow-wrap:anywhere; user-select:all; -webkit-user-select:all; }
+.doi-actions { display:flex; flex-wrap:wrap; gap:6px; }
+.doi-btn { display:inline-flex; align-items:center; height:30px; padding:0 11px; border-radius:999px;
+           background:var(--track); font-size:12px; font-weight:650; color:var(--ink); }
+.doi-btn:active { background:var(--track-hover); }
 
 /* Expandable research team affiliations inside the paper detail hero card. */
 .aff-box { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); }

@@ -7,7 +7,8 @@ import {
   isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
   orderPageItems, buildArticle, tokenizeParagraph,
   extractAffiliationsFromText, parseOpenAlexAffiliations,
-  classifyMajorSection, majorSectionsOf
+  classifyMajorSection, majorSectionsOf,
+  cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata
 } from '../figures.js';
 
 test('ligatures and typographic minuses match mentions while mapping back to raw offsets', () => {
@@ -309,4 +310,75 @@ test('repairLigatures & normalizeRun fix corrupt Aptos/Calibri/PUA/Type1 ligatur
   assert.equal(norm.text, 'Shown in fig. 1b with effector');
   const hits = mentionSpans(norm.text);
   assert.equal(raw.slice(rawOffset(norm.map, hits[0].start), rawOffset(norm.map, hits[0].end)), 'Ʊg. 1b');
+});
+
+test('cleanPaperTitle strips sequential margin line numbers without harming real scientific numbers, and confirmRemoteMetadata validates Crossref/OpenAlex hits', () => {
+  // Real bioRxiv line-number leaks
+  assert.equal(
+    cleanPaperTitle('1 Dual ATPase-activated DNA hemimethylation and cleavage by 2 the MANTIS defence system'),
+    'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system'
+  );
+  assert.equal(
+    cleanPaperTitle('1 Supporting Information 2 Cysteine-mediated cyclic metabolism drives the 3 microbial degradation'),
+    'Supporting Information Cysteine-mediated cyclic metabolism drives the microbial degradation'
+  );
+  assert.equal(titleLooksPolluted('1 Dual ATPase-activated DNA hemimethylation and cleavage by 2 the MANTIS defence system'), true);
+
+  // Real scientific numbers in titles MUST stay untouched
+  for (const good of [
+    'Phosphorothioate DNA modification by BREX Type 4 systems in the human gut microbiome',
+    'Evolutionary classification of CRISPR–Cas systems: a burst of class 2 and derived variants',
+    'Chemotaxis towards autoinducer 2 mediates autoaggregation in Escherichia coli',
+    'Continuous evolution of user-defined genes at 1 million times the genomic mutation rate',
+    'Characterization of two novel plasmids from Geobacillus sp. 610 and 1121 strains',
+    'Calcium binding to thermitase at 0, 5, and 100 mM calcium',
+    '1-Butanol and isobutanol production in bacteria',
+    '1000 Genomes Project phase 2 analysis'
+  ]) {
+    assert.equal(cleanPaperTitle(good), good, `untouched: ${good}`);
+    assert.equal(titleLooksPolluted(good), false, `not polluted: ${good}`);
+  }
+
+  // DOI normalization & page-1 extraction
+  assert.equal(normalizeDoi('https://doi.org/10.64898/2026.09.23.753747.'), '10.64898/2026.09.23.753747');
+  assert.equal(
+    extractDoiFromText('bioRxiv preprint doi: https://doi.org/10.64898/2026.09.23.753747; posted Sept 24.\fPage 2 doi:10.1038/other'),
+    '10.64898/2026.09.23.753747'
+  );
+
+  // Strict cross-confirmation accepts true match & rejects wrong paper/author
+  const ok = confirmRemoteMetadata({
+    localTitle: '1 Dual ATPase-activated DNA hemimethylation and cleavage by 2 the MANTIS defence system',
+    authors: [{lastName: 'Shaw', firstName: 'Steven J'}],
+    doi: ''
+  }, {
+    title: 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system',
+    doi: '10.64898/2026.09.23.753747',
+    authors: [{family: 'Shaw', given: 'Steven J.'}]
+  }, {fromExactDoi: false});
+  assert.equal(ok.confirmed, true);
+  assert.equal(ok.doi, '10.64898/2026.09.23.753747');
+  assert.equal(ok.title, 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system');
+
+  const wrongAuthor = confirmRemoteMetadata({
+    localTitle: 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system',
+    authors: [{lastName: 'Shaw'}],
+    doi: ''
+  }, {
+    title: 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system',
+    doi: '10.9999/wrong',
+    authors: [{family: 'CompletelyDifferent'}]
+  }, {fromExactDoi: false});
+  assert.equal(wrongAuthor.confirmed, false, 'mismatched author rejects search candidate');
+
+  const wrongTitle = confirmRemoteMetadata({
+    localTitle: 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system',
+    authors: [{lastName: 'Shaw'}],
+    doi: '10.64898/2026.09.23.753747'
+  }, {
+    title: 'Completely unrelated crystal structure of a plant kinase',
+    doi: '10.64898/2026.09.23.753747',
+    authors: [{family: 'Shaw'}]
+  }, {fromExactDoi: true});
+  assert.equal(wrongTitle.confirmed, false, 'unrelated title rejected even under exact DOI');
 });

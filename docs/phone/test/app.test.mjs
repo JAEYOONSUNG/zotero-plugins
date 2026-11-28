@@ -4491,3 +4491,67 @@ test('R1-R20 편의성 개선: 구역 퀵버튼 점프·이전 위치 복귀·�
   barFold.dispatchEvent(new open.window.Event('click'));
   assert.equal(bar.classList.contains('compact'), false);
 });
+
+test('polluted line-numbered titles are cleaned, confirmed via Crossref/fulltext, and DOI copy buttons sit below pills', async () => {
+  const polluted = {
+    key: 'MANTIS1', version: 1,
+    data: {
+      key: 'MANTIS1', version: 1, itemType: 'journalArticle',
+      title: '1 Dual ATPase-activated DNA hemimethylation and cleavage by 2 the MANTIS defence system',
+      creators: [{creatorType: 'author', firstName: 'Steven J', lastName: 'Shaw'}],
+      date: '2026', DOI: '', url: '', tags: [], collections: []
+    }
+  };
+  const base = fakeServer({
+    items: [polluted],
+    children: [{key: 'ATT_M1', data: {itemType: 'attachment', contentType: 'application/pdf', filename: 'shaw.pdf'}}],
+    fulltext: 'bioRxiv preprint doi: https://doi.org/10.64898/2026.09.23.753747; not certified.\nAbstract\nMANTIS defends bacteria.'
+  });
+  const server = {
+    sent: base.sent,
+    async fetchImpl(url, opts) {
+      if (String(url).startsWith('https://api.crossref.org/works/10.64898')) {
+        return new Response(JSON.stringify({
+          status: 'ok',
+          message: {
+            DOI: '10.64898/2026.09.23.753747',
+            title: ['Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system'],
+            author: [{family: 'Shaw', given: 'Steven J.'}]
+          }
+        }), {status: 200, headers: {'Content-Type': 'application/json'}});
+      }
+      return base.fetchImpl(url, opts);
+    }
+  };
+  const copied = [];
+  const open = await boot({server, nav: {clipboard: {writeText: async txt => { copied.push(txt); }}}});
+  await open.settle();
+  const doc = open.document;
+
+  // List row already renders the cleaned title without margin line numbers 1 and 2
+  const rowTitle = doc.querySelector('#list .row h2').textContent;
+  assert.equal(rowTitle, 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system');
+
+  // Opening detail resolves & confirms DOI from fulltext/Crossref and paints .doi-bar below .pills
+  doc.querySelector('#list .row').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle();
+  await open.settle();
+
+  const hero = doc.querySelector('#detail-body .hero');
+  assert.equal(hero.querySelector('.name').textContent, 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system');
+  assert.equal(hero.querySelector('.doi').textContent, 'doi:10.64898/2026.09.23.753747');
+  assert.deepEqual([...hero.querySelectorAll('.pills > *')].map(c => c.textContent), ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX']);
+  const doiBar = hero.querySelector('.doi-bar');
+  assert.equal(doiBar.hidden, false);
+  assert.equal(doiBar.querySelector('.doi-code').textContent, '10.64898/2026.09.23.753747');
+  const doiBtns = [...doiBar.querySelectorAll('.doi-btn')];
+  assert.deepEqual(doiBtns.map(b => b.textContent), ['DOI 복사', 'DOI 링크 복사']);
+
+  doiBtns[0].dispatchEvent(new open.window.Event('click'));
+  doiBtns[1].dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.deepEqual(copied, [
+    '10.64898/2026.09.23.753747',
+    'https://doi.org/10.64898/2026.09.23.753747'
+  ]);
+});
