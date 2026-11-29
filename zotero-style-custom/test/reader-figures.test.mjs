@@ -251,4 +251,7 @@ test('recoverFromPageTexts recovers multiple figures/tables sharing one combined
  assert.match(got[0].text, /Binding kinetics/);
  assert.match(got[1].text, /Cryo-EM map/);
  assert.match(got[2].text, /refinement statistics/);
+ assert.equal(FIG.parseCaptionText('FIG 1 Genetic organization of the SspFGH defense system', 4)?.id, 'main:1');
+ assert.equal(FIG.parseCaptionText('TABLE 1 Effects of PT-based SspFGH system on phage infectivity', 6)?.id, 'table:1');
+ assert.equal(FIG.parseCaptionText('Figure 2C shows that the mutant is inactive.', 5), null);
 });

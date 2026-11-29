@@ -454,3 +454,54 @@ test('buildArticle keeps parent level-1 headings, splits Nature Results, promote
   assert.match(affs[3].n, /^Gansu Key Laboratory of Crop Science/);
   assert.equal(affs[4].n, 'Manchester Institute of Biotechnology, University of Manchester, Manchester, UK');
 });
+
+test('space-separated captions, letter-spaced Science & heading-less PNAS refs, initials-first authors, spacing accents, PUA dashes/small-caps, and stricter affiliations', () => {
+  // Spacing diacritics, PUA em-dash/hyphen, Adobe small-caps (spares currency €50)
+  assert.equal(
+    repairLigatures('Tu€bingen T€ubingen Fo€rster Lu¨bbe Montre´al Sz´eliov products\uE0D5albeit S\uF6BAADENOSYL \uF764-ribulose \uF76C-arabinose costs €50'),
+    'Tübingen Tübingen Förster Lübbe Montréal Széliov products—albeit S-ADENOSYL D-ribulose L-arabinose costs €50'
+  );
+
+  // ASM/Springer/RSC bold space-separated captions accepted; mid-sentence prose mentions rejected
+  const cap1 = parseCaptionText('FIG 1 Genetic organization of the SspFGH defense system', 4);
+  const cap2 = parseCaptionText('TABLE 1 Effects of PT-based SspFGH system on phage infectivity', 6);
+  const cap3 = parseCaptionText('Figure 1 pDNA concentration (A) and Acetate concentration (B)', 2);
+  assert.equal(cap1?.id, 'main:1');
+  assert.equal(cap2?.id, 'table:1');
+  assert.equal(cap3?.id, 'main:1');
+  assert.equal(parseCaptionText('Figure 2C shows that the mutant is inactive.', 5), null);
+  assert.equal(parseCaptionText('Table 4 and Supplementary Data 2) confirmed it.', 6), null);
+  assert.equal(parseCaptionText('FIG 1 Legend (Continued)', 5), null);
+
+  // Letter-spaced Science REFERENCES AND NOTES + initials-first authors
+  const sciGuide = extractPaperGuide(new Map([
+    [1, 'Abstract\nWe tracked phage evolution across islands.'],
+    [5, 'RE FE RENCES AND N OT ES\n1. K. E. Wommack, R. R. Colwell, Microbiol. Mol. Biol. Rev. 64, 69–114 (2000).\n2. M. Delbrück, J. Gen. Physiol. 23, 643–660 (1940).']
+  ]));
+  assert.equal(sciGuide.references.length, 2);
+  assert.equal(sciGuide.references[0].firstAuthor, 'Wommack');
+  assert.equal(sciGuide.references[1].firstAuthor, 'Delbrück');
+
+  // Heading-less PNAS numbered bibliography fallback
+  const pnasGuide = extractPaperGuide(new Map([
+    [1, 'Introduction\nDNA phosphorothioation occurs across diverse bacteria.'],
+    [5, 'buffer B over 30 min.\n1. Eckstein F, Gish G (1989) Phosphorothioates in molecular biology. Trends Biochem Sci 14:97–100.\n2. Wang L, et al. (2007) Phosphorothioation of DNA by dnd genes. Nat Chem Biol 3:709–710.\n3. Zhou X, et al. (2005) A novel DNA modification. Mol Microbiol 57:1428–1438.']
+  ]));
+  assert.equal(pnasGuide.references.length, 3);
+  assert.equal(pnasGuide.references[0].firstAuthor, 'Eckstein');
+
+  // Affiliations reject Downloaded at, Edited/Reviewed by, Communicated by, and trim trailing footnotes/prose spillover
+  const hardAffs = extractAffiliationsFromText([
+    'Downloaded at YONSEI UNIVERSITY on January 15, 2021',
+    'Edited by: Trevor Carlos Charles, University of Waterloo, Canada Reviewed by: Dave Ow',
+    'Communicated by James C. Wang, Harvard University, Cambridge, MA, July 29, 1997',
+    '1Biotechnology Center, Dresden University of Technology, 01062 Dresden, Germany and 2DNA-Protein Interactions Unit, University of Bristol, UK. †These authors contributed equally',
+    '3Sarafan ChEM-H, Stanford University, Stanford, CA, USA. *Corresponding author. Tel. (650) 555-0100',
+    '4School of Medicine, Tokyo Medical University. Using different strains of T5-like phages we tested resistance.'
+  ].join('\n'));
+  assert.equal(hardAffs.length, 4);
+  assert.equal(hardAffs[0].n, 'Biotechnology Center, Dresden University of Technology, 01062 Dresden, Germany');
+  assert.equal(hardAffs[1].n, 'DNA-Protein Interactions Unit, University of Bristol, UK');
+  assert.equal(hardAffs[2].n, 'Sarafan ChEM-H, Stanford University, Stanford, CA, USA');
+  assert.equal(hardAffs[3].n, 'School of Medicine, Tokyo Medical University');
+});

@@ -77,6 +77,10 @@
       case '\uE09D': // Publisher PUA "ft"
       case '\uE201': // Publisher PUA "ft"
         return (isAsciiLetter(prev) || isAsciiLetter(next)) ? 'ft' : null;
+      case '\uE0D5': // Publisher PUA em-dash
+        return (isAsciiLetter(prev) || isAsciiLetter(next)) ? '\u2014' : null;
+      case '\uF6BA': // Adobe/Nature PUA hyphen
+        return (isAsciiLetter(prev) || isAsciiLetter(next)) ? '-' : null;
       case '\u00C6': // Æ — Legacy Type1/MacRoman "fi" between lowercase
         return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fi' : null;
       case '\u00D8': // Ø — Legacy Type1/MacRoman "fl" between lowercase
@@ -87,10 +91,16 @@
         return (next === 'l' || next === 'L' || next === 'g' || next === 'M' || next === 'm') ? '\u03BC' : null;
       case '\u0003': // Oxford/NAR Symbol font U+0003 = "β" before hyphen
         return next === '-' ? '\u03B2' : null;
-      default:
+      default: {
+        const code = ch.charCodeAt(0);
+        if (code >= 0xF761 && code <= 0xF77A) return String.fromCharCode(code - 0xF761 + 65);
         return null;
+      }
     }
   }
+
+  const UMLAUT_MAP = {a: 'ä', e: 'ë', i: 'ï', o: 'ö', u: 'ü', y: 'ÿ', A: 'Ä', E: 'Ë', I: 'Ï', O: 'Ö', U: 'Ü'};
+  const ACUTE_MAP = {a: 'á', e: 'é', i: 'í', o: 'ó', u: 'ú', y: 'ý', A: 'Á', E: 'É', I: 'Í', O: 'Ó', U: 'Ú'};
 
   function repairCorruptLigatures(source) {
     if (!source) return '';
@@ -102,7 +112,14 @@
       if (rep !== null) { out += rep; changed = true; }
       else out += ch;
     }
-    return changed ? out : source;
+    const base = changed ? out : source;
+    if (!/[\u00A8\u00B4\u20AC]/.test(base)) return base;
+    return base
+      .replace(/([A-Za-z])([aeiouyAEIOUY])[\u00A8\u20AC](?=[A-Za-z])/g, (_, p, v) => p + (UMLAUT_MAP[v] || v))
+      .replace(/([A-Za-z])[\u00A8\u20AC]([aeiouyAEIOUY])(?=[A-Za-z])/g, (_, p, v) => p + (UMLAUT_MAP[v] || v))
+      .replace(/([A-Za-z])([aeiouyAEIOUY])\u00B4(?=[A-Za-z])/g, (_, p, v) => p + (ACUTE_MAP[v] || v))
+      .replace(/([A-Za-z])\u00B4([aeiouyAEIOUY])(?=[A-Za-z])/g, (_, p, v) => p + (ACUTE_MAP[v] || v))
+      .replace(/([A-Za-z])\u00B4([aeiouy])(?![A-Za-z])/g, (_, p, v) => p + (ACUTE_MAP[v] || v));
   }
 
   /* Ligatures expand, zero-width characters go, every kind of space is a space,

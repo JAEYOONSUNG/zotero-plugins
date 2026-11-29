@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v37';
+export const BUILD = 'nonmun-v38';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -4511,8 +4511,9 @@ async function buildPaperGuide(item) {
   paper.pageSizes = pageSizes || null;
   const readablePaper = listen.item && listen.item.key === item.key ? listen.paper : null;
   paper.guide = extractPaperGuide(pages, {readablePaper, bookmarks});
-  if (!doiOf(item) && pages && pages.get(1)) {
-    const foundDoi = extractDoiFromText(pages.get(1));
+  if (!doiOf(item) && pages && pages.size) {
+    const foundDoi = extractDoiFromText(pages.get(1) || '')
+      || (pages.size > 1 ? extractDoiFromText(pages.get(pages.size) || '') : '');
     if (foundDoi) saveCachedMeta(item.key, {title: displayTitleOf(item), doi: foundDoi});
   }
   paper.article = buildArticle(pages, {

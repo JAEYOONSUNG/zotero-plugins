@@ -216,19 +216,25 @@ function classifyCaption(label, kindHint) {
   };
 }
 
-/* Match a caption that starts a line/entry (optionally after a bioRxiv margin line number like "1369 Figure 2 | ..."). */
-const RECOVER_CAPTION_RE = /^\s*(?:\d{1,5}\s+)?((?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:fig(?:ure)?|table)\.?\s*(?:S?\d{1,3}))\s*([|.:–—])(?:\s+(.*)|$)/i;
+/* Match a caption that starts a line/entry (punctuated OR bold space-separated ASM/Springer/RSC style). */
+const RECOVER_CAPTION_RE = /^\s*(?:\d{1,5}\s+)?((?:(?:supplementary|supplemental|extended\s+data|source\s+data)\s+)?(?:fig(?:ure)?|table)\.?\s*(?:S?\d{1,3}))(?:\s*([|.:–—])(?:\s+(.*)|$)|\s+((?:[A-Z\u00C0-\u024F(]|pDNA|mRNA|tRNA|rRNA|sRNA|cDNA|gDNA|ssDNA|dsDNA|d-|l-).*))$/i;
+const RECOVER_PROSE_LEAD_RE = /^(?:shows?|showed|illustrates?|depicts?|presents?|compares?|indicates?|demonstrates?|reveals?|summarizes?|lists?|contains?|confirms?|displays?|highlights?|was|were|is|are|has|have|can|may|will|and|or|in|for|of|with|to|by|from|at|as|legend\s*\(continued\))\b/i;
 
 function parseCaptionText(text, page) {
   const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
   const m = RECOVER_CAPTION_RE.exec(cleaned);
   if (!m) return null;
   const label = m[1].replace(/\s+/g, ' ').replace(/\.$/, '').trim();
-  const sep = m[2];
-  const rest = String(m[3] || '').trim();
+  const sep = m[2] || '';
+  const rest = String(m[2] ? (m[3] || '') : (m[4] || '')).trim();
   if (sep === '.' && rest && !/^(?:[A-Z(]|\d|[a-z]{1,4}[A-Z])/.test(rest)) return null;
-  if (sep === '.' && /^(?:shows?|showed|illustrates?|depicts?|presents?|compares?|indicates?|demonstrates?|reveals?)\b/i.test(rest)) return null;
-  const full = `${label} ${sep}${rest ? ' ' + rest : ''}`.replace(/\s+/g, ' ').trim();
+  if ((sep === '.' || !sep) && RECOVER_PROSE_LEAD_RE.test(rest)) return null;
+  if (!sep) {
+    if (!rest || rest.split(/\s+/).length < 3 || /^[,;)\]]/.test(rest) || /^[a-z]\b/.test(rest)) return null;
+  }
+  const full = sep
+    ? `${label} ${sep}${rest ? ' ' + rest : ''}`.replace(/\s+/g, ' ').trim()
+    : `${label} ${rest}`.replace(/\s+/g, ' ').trim();
   const info = classifyCaption(label, /\btable\b/i.test(label) ? 'table' : 'figure');
   return {...info, page, text: full};
 }
@@ -691,7 +697,7 @@ function citationSpans(text, refs) {
   return out.sort((a, b) => a.start - b.start);
 }
 
-const api = {normalizeRun, rawOffset, 
+const api = {normalizeRun, rawOffset, parseCaptionText,
   mentionsIn,
   mentionSpans,
   matchMention,
