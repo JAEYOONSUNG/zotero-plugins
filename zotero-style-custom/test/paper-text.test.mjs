@@ -64,6 +64,7 @@ test("ligatures, soft hyphens, odd spaces and zero-width characters are cleaned;
     "Affiliations effector scaffold sufficient differing off-target Systematic attachment software modification influence specific efficiency"
   );
   assert.equal(PT.normalizeText("LƯƠNG Ưng Ōsaka Østergaard GACGTØC"), "LƯƠNG Ưng Ōsaka Østergaard GACGTØC");
+  assert.equal(PT.normalizeText("25 \u0004l and 50 \u0004g \u0003-sheet"), "25 μl and 50 μg β-sheet");
   // Split PDF spans ("e" + "Ư" + "ector") resolve across adjacent parts while preserving highlight rects
   const joined = PT._.joinParts([
     {str: "e", x: 72, y: 100, w: 5, h: 10, size: 10, sup: false},

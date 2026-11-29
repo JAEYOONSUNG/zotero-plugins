@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v36';
+export const BUILD = 'nonmun-v37';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -2033,19 +2033,6 @@ async function openDetail(key) {
   };
   const needsConfirm = !curDoi || titleLooksPolluted(item.data.title);
   paintLinks(curDoi, {checking: needsConfirm && !curDoi && !link});
-  if (needsConfirm) {
-    resolvePaperMeta(item).then(meta => {
-      if (!meta || $('detail').hidden || body.dataset.key !== key) return;
-      if (meta.title && meta.title !== nameEl.textContent) {
-        nameEl.textContent = meta.title;
-        $('detail-title').textContent = meta.title;
-      }
-      paintLinks(meta.doi || curDoi, {checking: false});
-    }).catch(() => {
-      if (!$('detail').hidden && body.dataset.key === key) paintLinks(curDoi, {checking: false});
-    });
-  }
-
   // Expandable research team affiliations right inside the title card.
   const knownAffs = (factsFor(key) && Array.isArray(factsFor(key).affs) && factsFor(key).affs.length)
     ? factsFor(key).affs : (affCache.get(key) || []);
@@ -2068,8 +2055,10 @@ async function openDetail(key) {
     affBtn.setAttribute('aria-expanded', String(open));
     if (!open || affLoaded) return;
     affLoaded = true;
-    if (knownAffs.length) {
-      renderAffiliationRows(knownAffs, affPanel);
+    const liveAffs = knownAffs.length ? knownAffs : (affCache.get(key) || []);
+    if (liveAffs.length) {
+      paintAffPreview(liveAffs);
+      renderAffiliationRows(liveAffs, affPanel);
       return;
     }
     affPanel.textContent = '';
@@ -2078,6 +2067,24 @@ async function openDetail(key) {
     paintAffPreview(list);
     renderAffiliationRows(list, affPanel);
   });
+
+  if (needsConfirm) {
+    resolvePaperMeta(item).then(meta => {
+      if (!meta || $('detail').hidden || body.dataset.key !== key) return;
+      if (meta.title && meta.title !== nameEl.textContent) {
+        nameEl.textContent = meta.title;
+        $('detail-title').textContent = meta.title;
+      }
+      paintLinks(meta.doi || curDoi, {checking: false});
+      const freshAffs = affCache.get(key);
+      if (freshAffs && freshAffs.length) {
+        if (!affPrev.textContent) paintAffPreview(freshAffs);
+        if (!affPanel.hidden && !affPanel.querySelector('.aff-row')) renderAffiliationRows(freshAffs, affPanel);
+      }
+    }).catch(() => {
+      if (!$('detail').hidden && body.dataset.key === key) paintLinks(curDoi, {checking: false});
+    });
+  }
 
   // Listening to the paper: the text Zotero indexed, body only.
   const listenCard = el('section', {class: 'card'}, body);
@@ -4021,17 +4028,40 @@ function flashLanded(node) {
   setTimeout(() => { try { node.classList.remove('art-landed'); } catch (_) {} }, 950);
 }
 
+function setSectionFolded(secEl, collapsed) {
+  if (!secEl) return;
+  secEl.classList.toggle('art-collapsed', collapsed);
+  const body = secEl.querySelector('.art-sec-body');
+  if (body) body.hidden = collapsed;
+  const toggle = secEl.querySelector('.art-sec-toggle');
+  if (toggle) {
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-label', collapsed ? t('구역 펼치기') : t('구역 접기'));
+  }
+  // If this is a level-1 section, fold/unfold all child level-2/3 subsections up to the next level-1 heading.
+  if (Number(secEl.dataset && secEl.dataset.secLevel) <= 1) {
+    let sib = secEl.nextElementSibling;
+    while (sib && sib.classList && sib.classList.contains('art-sec') && Number(sib.dataset && sib.dataset.secLevel) > 1) {
+      sib.hidden = collapsed;
+      sib = sib.nextElementSibling;
+    }
+  }
+}
+
 function scrollArticleToElement(node) {
   const host = $('paper-article');
   if (!host || !node) return false;
-  // Unfold any collapsed parent section before scrolling into it.
+  // Unfold any collapsed parent section (or collapsed level-1 owner of a hidden level-2 subsection).
   const sec = typeof node.closest === 'function' ? node.closest('.art-sec') : null;
-  if (sec && sec.classList.contains('art-collapsed')) {
-    sec.classList.remove('art-collapsed');
-    const body = sec.querySelector('.art-sec-body');
-    if (body) body.hidden = false;
-    const toggle = sec.querySelector('.art-sec-toggle');
-    if (toggle) { toggle.setAttribute('aria-expanded', 'true'); toggle.setAttribute('aria-label', t('구역 접기')); }
+  if (sec) {
+    if (sec.hidden) {
+      let prev = sec.previousElementSibling;
+      while (prev && prev.classList && prev.classList.contains('art-sec')) {
+        if (Number(prev.dataset && prev.dataset.secLevel) <= 1) { setSectionFolded(prev, false); break; }
+        prev = prev.previousElementSibling;
+      }
+    }
+    if (sec.classList.contains('art-collapsed')) setSectionFolded(sec, false);
   }
   const pg = Number(node.dataset && node.dataset.page) || (sec && Number(sec.dataset && sec.dataset.page)) || 0;
   if (pg > 0) {
@@ -4046,16 +4076,17 @@ function scrollArticleToElement(node) {
 
 function jumpToMajorSection(sec) {
   if (!sec) return;
-  rememberJumpOrigin();
   if (sec.kind === 'refs') {
     if (paper.viewMode === 'read') {
       paper.navTab = 'refs';
       togglePaperNav(true);
     } else {
+      rememberJumpOrigin();
       gotoPaperPage(sec.page || 1);
     }
     return;
   }
+  rememberJumpOrigin();
   paper.activeJumpId = sec.id;
   if (paper.viewMode === 'read' && !$('paper-article').hidden) {
     const host = $('paper-article');
@@ -4312,7 +4343,8 @@ function renderPaperArticle() {
   for (const sec of art.sections || []) {
     const secAttrs = {
       class: 'art-sec', 'data-page': String(sec.page || 1),
-      'data-sec-id': sec.id || '', 'data-sec-title': sec.heading || ''
+      'data-sec-id': sec.id || '', 'data-sec-title': sec.heading || '',
+      'data-sec-level': String(sec.level || 1)
     };
     if (majorByTarget.has(sec.id)) secAttrs['data-jump-anchor'] = majorByTarget.get(sec.id);
     const wrap = el('section', secAttrs, inner);
@@ -4331,12 +4363,7 @@ function renderPaperArticle() {
           class: 'art-sec-toggle', type: 'button', 'aria-expanded': 'true', 'aria-label': t('구역 접기'),
           html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>'
         }, row);
-        foldBtn.addEventListener('click', () => {
-          const collapsed = wrap.classList.toggle('art-collapsed');
-          bodyWrap.hidden = collapsed;
-          foldBtn.setAttribute('aria-expanded', String(!collapsed));
-          foldBtn.setAttribute('aria-label', collapsed ? t('구역 펼치기') : t('구역 접기'));
-        });
+        foldBtn.addEventListener('click', () => setSectionFolded(wrap, !wrap.classList.contains('art-collapsed')));
       }
     }
     for (const block of sec.blocks || []) {

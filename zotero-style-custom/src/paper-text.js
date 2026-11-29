@@ -83,6 +83,10 @@
         return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fl' : null;
       case '\u009B': // C1 control "ff" between lowercase
         return (isLowerAscii(prev) && isLowerAscii(next)) ? 'ff' : null;
+      case '\u0004': // Oxford/NAR Symbol font U+0004 = "μ" before metric units
+        return (next === 'l' || next === 'L' || next === 'g' || next === 'M' || next === 'm') ? '\u03BC' : null;
+      case '\u0003': // Oxford/NAR Symbol font U+0003 = "β" before hyphen
+        return next === '-' ? '\u03B2' : null;
       default:
         return null;
     }

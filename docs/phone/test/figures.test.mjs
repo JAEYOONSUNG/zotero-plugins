@@ -406,3 +406,51 @@ test('cleanPaperTitle strips sequential margin line numbers without harming real
   }, {fromExactDoi: true});
   assert.equal(wrongTitle.confirmed, false, 'unrelated title rejected even under exact DOI');
 });
+
+test('buildArticle keeps parent level-1 headings, splits Nature Results, promotes lead abstract, rescues bio-unit control glyphs, and filters noisy affiliations/headings', () => {
+  // Bio-unit control glyphs & stray control bytes
+  assert.equal(repairLigatures('Add 25 \u0004l and 50 \u0004g to \u0003-sheet \u001D\u001E'), 'Add 25 μl and 50 μg to β-sheet ');
+
+  // Parent level-1 heading ("RESULTS") immediately followed by level-2 subheading, plus Nature "Results\nFirst line..." & lead abstract
+  const naturePages = new Map([
+    [1, [
+      'Bacteria deploy diverse antiviral defence systems to protect hosts against bacteriophage predation across natural microbial communities. Here we systematically profile defence architectures across thousands of genomes and uncover unexpected modularity.',
+      'Results\nDiscovery of the Ssp PT modification system across marine vibrios reveals coordinated DNA sensing and cleavage.',
+      'Dnd Abi2Nhi PrrC BstA RMGao Cas KiwaAbi2 DndNhiAbiHPrrC Pif DRT Dsr Lit OldAditi',
+      'METHODS',
+      'Biochemical cleavage assays in purified buffers',
+      'Purified MtsD was incubated in 25 \u0004l reactions containing 50 \u0004g substrate and a central \u0003-sheet domain.'
+    ].join('\n\n')]
+  ]);
+  const guide = extractPaperGuide(naturePages);
+  const art = buildArticle(naturePages, {title: 'Test Nature Paper', guide});
+  assert.match(art.abstract, /Bacteria deploy diverse antiviral/, 'untitled page-1 Nature summary promoted to abstract');
+  const heads = art.sections.map(s => [s.level, s.heading]);
+  assert.deepEqual(heads, [
+    [1, 'Results'],
+    [1, 'METHODS'],
+    [2, 'Biochemical cleavage assays in purified buffers']
+  ], 'parent METHODS preserved before level-2 child, Nature Results split cleanly, and gene-list diagram row rejected as subheading');
+  const majors = majorSectionsOf(art, guide);
+  assert.ok(majors.find(m => m.kind === 'results')?.targetId, 'Results quick-jump has direct DOM targetId');
+  assert.ok(majors.find(m => m.kind === 'methods')?.targetId, 'Methods quick-jump has direct DOM targetId');
+  assert.match(art.sections[2].blocks[0].text, /25 μl reactions containing 50 μg substrate and a central β-sheet/);
+
+  // Hardened affiliation extractor: rejects prose/masthead/copyright/download stamps & splits fused lines
+  const noisyPage1 = [
+    'nature microbiology Article',
+    'Downloaded from academic.oup.com/nar/article/51/7/3288/ by user',
+    '© 2020 Shulami et al. Published under exclusive license by The American Society for Biochemistry',
+    'Check for updates Conventional genome engineering with broad range of TAM sequences including CRISPR.',
+    '1Seattle Biomedical Research Institute, 307 Westlake Avenue North, Seattle, WA 98109, USA 2 School of Medicine, University of Washington, Seattle, WA, USA',
+    '3College of Life Sciences, Longdong University, Qingyang 745000, P.R. China 4Gansu Key Laboratory of Crop Science, Lanzhou, China',
+    '5Manchester Institute of Biotechnology, University of Manchester, Manchester, UK 2 @Twitter'
+  ].join('\n');
+  const affs = extractAffiliationsFromText(noisyPage1);
+  assert.equal(affs.length, 5, 'extracted all 5 real institutions after splitting fused lines and rejecting boilerplate');
+  assert.match(affs[0].n, /^Seattle Biomedical Research Institute.*USA$/);
+  assert.match(affs[1].n, /^School of Medicine, University of Washington/);
+  assert.match(affs[2].n, /^College of Life Sciences, Longdong University.*China$/);
+  assert.match(affs[3].n, /^Gansu Key Laboratory of Crop Science/);
+  assert.equal(affs[4].n, 'Manchester Institute of Biotechnology, University of Manchester, Manchester, UK');
+});

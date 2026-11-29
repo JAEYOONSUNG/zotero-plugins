@@ -65,7 +65,14 @@ function expandLigature(ch, prev, next) {
       return (isLowerAscii(prev) && isLowerAscii(next)) ? 'fl' : null;
     case '\u009B': // C1 control "ff" between lowercase (e\x9Biciency -> efficiency)
       return (isLowerAscii(prev) && isLowerAscii(next)) ? 'ff' : null;
+    case '\u0004': // Oxford/NAR Symbol font U+0004 = "μ" before metric units (25 \x04l, 50 \x04g, \x04M, \x04m)
+      return (next === 'l' || next === 'L' || next === 'g' || next === 'M' || next === 'm') ? '\u03BC' : '';
+    case '\u0003': // Oxford/NAR Symbol font U+0003 = "β" before hyphen (Isopropyl-\x03-, \x03-sheet)
+      return next === '-' ? '\u03B2' : '';
     default:
+      if ((ch >= '\u0000' && ch <= '\u0008') || ch === '\u000B' || ch === '\u000E' || (ch >= '\u000F' && ch <= '\u001F') || (ch >= '\u007F' && ch <= '\u009F')) {
+        return '';
+      }
       return null;
   }
 }
@@ -996,8 +1003,10 @@ function looksLikeDiagramNoise(text) {
   if (/^[ACGTUNacgtun\s\d'′’35-]+$/.test(s)) return true;
   const words = s.split(/\s+/).filter(Boolean);
   if (words.length >= 4 && !/[.!?。？！]/.test(s)) {
-    const codeLike = words.filter(w => /^[A-Z0-9][A-Za-z0-9_/-]{0,12}$/.test(w) && (/\d/.test(w) || /[A-Z]{2,}/.test(w))).length;
-    if (codeLike / words.length >= 0.65 && s.length < 180) return true;
+    const codeLike = words.filter(w =>
+      (/^[A-Z0-9][A-Za-z0-9_/-]{0,16}$/.test(w) && (/\d/.test(w) || /[A-Z]{2,}/.test(w) || /[a-z][A-Z]/.test(w)))
+    ).length;
+    if (codeLike / words.length >= 0.55 && s.length < 220) return true;
   }
   return false;
 }
@@ -1044,8 +1053,11 @@ function looksLikeSubheading(line, nextBlock = '') {
   if (!/[A-Za-z\uAC00-\uD7A3]{3,}/.test(line)) return false;
   if (/^(?:[A-Za-z]\s+){2,}[A-Za-z]$/.test(line)) return false;
   const realWords = words.filter(w => /^[A-Za-z\u00C0-\u024F\uAC00-\uD7A3][a-z\u00C0-\u024F\uAC00-\uD7A3'-]{2,}$/.test(w)).length;
-  const codeWords = words.filter(w => /^[A-Z0-9][A-Za-z0-9_/-]{1,}$/.test(w) && (/\d/.test(w) || /^[A-Z]{2,}$/.test(w))).length;
-  if (!numbered && (realWords < 2 || (codeWords / words.length) >= 0.45)) return false;
+  const longProseWords = words.filter(w => /^[A-Za-z\u00C0-\u024F\uAC00-\uD7A3][a-z\u00C0-\u024F\uAC00-\uD7A3'-]{3,}$/.test(w)).length;
+  const codeWords = words.filter(w =>
+    /^[A-Z0-9][A-Za-z0-9_/-]{1,}$/.test(w) && (/\d/.test(w) || /^[A-Z]{2,}$/.test(w) || /[a-z][A-Z]/.test(w))
+  ).length;
+  if (!numbered && (realWords < 2 || longProseWords < 1 || (codeWords / words.length) >= 0.4)) return false;
   return true;
 }
 
@@ -1116,6 +1128,25 @@ export function buildArticle(pageTexts, {
         kept.push(line);
       }
       if (!kept.length) continue;
+
+      // Split a major section heading glued to line 1 of a multi-line block (e.g. Nature "Results\nDiscovery of...")
+      if (kept.length > 1 && kept[0].length < 80) {
+        const firstLine = kept[0];
+        if (REF_HEAD_RE.test(firstLine)) { inRefs = true; inBack = false; inAbstract = false; continue; }
+        if (ART_BACK_RE.test(firstLine)) { inBack = true; inAbstract = false; continue; }
+        if (inRefs && ART_POST_REF_HEAD.test(firstLine)) {
+          inRefs = false; inBack = false; inAbstract = false; started = true;
+          const cleanHead = firstLine.replace(/^(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+/, '').replace(/[:.]\s*$/, '');
+          curSec = ensureSection(cleanHead, page, 1);
+          kept.shift();
+        } else if (ART_MAJOR_HEAD.test(firstLine)) {
+          inRefs = false; inBack = false; started = true;
+          const cleanHead = firstLine.replace(/^(?:\d+(?:\.\d+)*|[IVX]+)[.)]?\s+/, '').replace(/[:.]\s*$/, '');
+          if (/^(?:abstract|summary|초록)$/i.test(cleanHead)) inAbstract = true;
+          else { inAbstract = false; curSec = ensureSection(cleanHead, page, 1); }
+          kept.shift();
+        }
+      }
 
       // Single-line section headings & transitions
       if (kept.length === 1 && kept[0].length < 120) {
@@ -1199,8 +1230,32 @@ export function buildArticle(pageTexts, {
     }
   }
 
-  let cleanSections = sections.filter(s => s.blocks.length > 0);
+  // Keep non-empty sections AND parent level-1 headings (e.g. "RESULTS") immediately followed by child subsections
+  let cleanSections = [];
+  for (let i = 0; i < sections.length; i++) {
+    const s = sections[i];
+    if (s.blocks.length > 0) { cleanSections.push(s); continue; }
+    if (s.level === 1 && s.heading) {
+      let hasChild = false;
+      for (let j = i + 1; j < sections.length; j++) {
+        if (sections[j].level <= 1) break;
+        if (sections[j].blocks.length > 0) { hasChild = true; break; }
+      }
+      if (hasChild) cleanSections.push(s);
+    }
+  }
   let finalAbstract = abstractParts.join('\n\n').trim() || repairLigatures(String(abstract || '')).replace(/\s+/g, ' ').trim();
+  // Nature-family articles omit an explicit "Abstract" heading: promote the page-1 lead summary before Results/Intro
+  if (!finalAbstract && cleanSections.length >= 2 && !cleanSections[0].heading && cleanSections[0].page === 1
+    && cleanSections[0].blocks.length >= 1 && classifyMajorSection(cleanSections[1].heading)) {
+    const firstBlock = cleanSections[0].blocks[0];
+    if (firstBlock && firstBlock.page === 1 && firstBlock.text.length >= 220 && firstBlock.text.length <= 2200
+      && !/[†‡§¶]|@/.test(firstBlock.text)) {
+      finalAbstract = firstBlock.text;
+      cleanSections[0].blocks.shift();
+      if (!cleanSections[0].blocks.length) cleanSections.shift();
+    }
+  }
 
   // Fallback to Zotero readablePaper when PDF text extraction yielded no body (e.g. offline/PDF unavailable)
   const countWords = secs => secs.reduce((n, s) =>
@@ -1368,9 +1423,11 @@ const COUNTRY_HINTS = [
   [/\bireland\b/i, 'IE'],
   [/\btaiwan\b/i, 'TW']
 ];
-const AFF_INST_RE = /\b(?:university|universit[éä]|institute|institut|department|school|centre|center|laborator(?:y|ies)|hospital|college|faculty|division|consortium|biolabs|labs|medical|biosciences|biochemistry|biology|genetics|microbiology|chemistry|engineering|academy|clinic|mrc|cnrs|inserm|max planck|eth|embl|mit|caltech|scripps|broad|sanger|pasteur|weizmann|riken|kaist|postech)\b/i;
-const AFF_STOP_RE = /^\s*(?:abstract|summary|introduction|background|keywords?|key words|significance|highlights|correspondence|communicating authors?|\*\s*correspond|#\s*these authors|these authors contributed|present address|e-?mail|received|accepted)\b/i;
-const AFF_SKIP_RE = /\b(?:biorxiv preprint|medrxiv preprint|copyright holder|all rights reserved|creative commons|cc-by|not certified by peer review|https?:\/\/doi\.org)\b|[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i;
+const AFF_INST_RE = /\b(?:university|universit[éä]|institute|institut|department|school\s+of|college\s+of|faculty\s+of|division\s+of|centre\s+(?:for|of)|center\s+(?:for|of)|laborator(?:y|ies)(?!-)|hospital|clinic|academy\s+of|consortium|biolabs|max\s+planck|broad\s+institute|wellcome\s+sanger|cnrs|inserm|eth\s+zurich|embl|caltech|scripps|pasteur|weizmann|riken|kaist|postech|howard\s+hughes|fred\s+hutchinson|key\s+laboratory|research\s+cent(?:er|re)|research\s+institute|medical\s+cent(?:er|re)|cancer\s+cent(?:er|re)|genoscope|graduate\s+school)\b/i;
+const AFF_STOP_RE = /^\s*(?:abstract|summary|introduction|background|keywords?|key words|significance|highlights|correspondence|communicating authors?|\*\s*correspond|#\s*these authors|these authors contributed|present address|e-?mail|received|accepted|results|check for updates)\b/i;
+const AFF_SKIP_RE = /\b(?:biorxiv preprint|medrxiv preprint|copyright holder|all rights reserved|creative commons|cc-by|not certified by peer review|https?:\/\/doi\.org|downloaded\s+from|exclusive\s+licen[cs]e|published\s+(?:under|by|online)|check\s+for\s+updates|open\s+access|nature\s+(?:microbiology|biotechnology|communications|genetics|medicine|methods|reviews))\b|[©®ª]|[\w.%+-]+@[\w.-]+\.[a-z]{2,}/i;
+const AFF_PROSE_RE = /\b(?:we\s+(?:show|found|demonstrate|report|present|identified|developed|characterized|describe|investigated|discovered|engineered|analyzed)|here,\s*we|although|however|whereas|therefore|furthermore|nevertheless|consisting\s+of|respectively|conventional\s+genome|broad\s+range\s+of|is\s+a\s+|are\s+a\s+|was\s+used|were\s+used|has\s+been|have\s+been)\b/i;
+const AFF_SPLIT_COUNTRY_RE = /\b(USA|U\.S\.A\.|United States|UK|U\.K\.|United Kingdom|P\.?R\.?\s*China|China|Japan|Germany|France|Korea|South Korea|Canada|Australia|Switzerland|Israel|Netherlands|Sweden|Denmark|Spain|Italy|Singapore|India|Taiwan)\b\.?\s+(?=\d{1,2}\s*[A-Z\u00C0-\u024F])/g;
 
 function inferCountry(line) {
   for (const [re, code] of COUNTRY_HINTS) if (re.test(line)) return code;
@@ -1445,19 +1502,25 @@ function stripPage1MarginLineNumbers(pageText) {
 export function extractAffiliationsFromText(fulltext) {
   const firstPage = repairLigatures(String(fulltext || '').split('\f')[0] || '');
   if (!firstPage.trim()) return [];
-  const rawLines = stripPage1MarginLineNumbers(firstPage).map(l => l.trim());
+  const rawLines = stripPage1MarginLineNumbers(firstPage)
+    .flatMap(l => l.replace(AFF_SPLIT_COUNTRY_RE, '$1\n').split('\n'))
+    .map(l => l.trim());
   const chunks = [];
   let cur = '';
   let inAffBlock = false;
   const flush = () => {
     const cleaned = cur
+      .replace(/^\s*[*†‡§¶#]*\s*(?:corresponding\s+author\.?\s*)?(?:mailing\s+address\s*:\s*)?/i, '')
       .replace(/https?:\/\/\S+/g, '')
+      .replace(/\s+\d{1,2}\s+@\w+\b.*$/g, '')
+      .replace(/\s+@\w+\b/g, '')
       .replace(/\s+,/g, ',')
       .replace(/,\s*,+/g, ',')
       .replace(/\s{2,}/g, ' ')
       .replace(/[.,;\s]+$/, '')
       .trim();
-    if (cleaned.length >= 12 && cleaned.length <= 280 && AFF_INST_RE.test(cleaned) && !AFF_SKIP_RE.test(cleaned)) {
+    if (cleaned.length >= 12 && cleaned.length <= 260 && /^[A-Z\u00C0-\u024F\uAC00-\uD7A3]/.test(cleaned)
+      && AFF_INST_RE.test(cleaned) && !AFF_SKIP_RE.test(cleaned) && !AFF_PROSE_RE.test(cleaned)) {
       chunks.push(cleaned);
     }
     cur = '';
@@ -1488,10 +1551,15 @@ export function extractAffiliationsFromText(fulltext) {
       }
     }
     if (cur) {
-      // Continuation line of the current numbered affiliation
+      // Continuation line of the current numbered affiliation; flush if cur already closed cleanly with a sentence stop or country
       if (/^[†‡§¶#*]\s*/.test(raw) || /^\d{1,4}$/.test(raw)) { flush(); continue; }
+      if (/\.\s*$/.test(cur) && (inferCountry(cur) || !AFF_INST_RE.test(raw))) {
+        flush();
+        if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && /^[A-Z\u00C0-\u024F]/.test(raw) && raw.length >= 16 && raw.length <= 240) cur = raw;
+        continue;
+      }
       cur += ' ' + raw;
-    } else if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && raw.length >= 16 && raw.length <= 240) {
+    } else if (AFF_INST_RE.test(raw) && !isAuthorBlock(raw) && /^[A-Z\u00C0-\u024F]/.test(raw) && raw.length >= 16 && raw.length <= 240) {
       cur = raw;
     }
   }
