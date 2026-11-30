@@ -1458,6 +1458,13 @@
   const CITE_NUM = /\s*[\[(]\s*(\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*)\s*[\])]/g;
   const CITE_NAME = String.raw`(?:(?:de|van|von|der|den|da|di|du|la|le|del)\s+)*\p{Lu}[\p{L}'\u2019-]+`;
   const CITE_AUTHOR = new RegExp(String.raw`\s*\((?:see\s+(?:also\s+)?|e\.g\.,?\s*|reviewed in\s+|cf\.\s*)?(?:${CITE_NAME}(?:\s+(?:et\s+al\.?|and|&)(?:\s+${CITE_NAME})?)?,?\s+(?:19|20)\d{2}[a-z]?(?:,\s*(?:19|20)\d{2}[a-z]?)*(?:;\s*)?)+\)`, 'gu');
+  const CITE_KEEP_PT = new Set(['figure', 'figures', 'fig', 'figs', 'table', 'tables', 'tab', 'panel', 'panels', 'lane', 'lanes', 'eq', 'eqn', 'equation', 'equations', 'ref', 'refs', 'reference', 'references', 'movie', 'video', 'supplementary', 'extended', 'vol', 'no', 'pp', 'ver', 'ch', 'sec', 'pt', 'art', 'st', 'dr', 'mr', 'ms', 'vs', 'log', 'ggplot', 'minimap', 'bowtie', 'deseq', 'hisat', 'mmseqs', 'sniffles', 'cas', 'macs', 'meme']);
+  const CITE_SOFT_PT = new Set([...CITE_KEEP_PT, 'alphafold', 'graphpad', 'python', 'windows', 'matlab', 'ubuntu', 'excel', 'office', 'prism', 'chrome', 'safari', 'firefox', 'imagej', 'chimera', 'pymol', 'phenix', 'refmac', 'relion', 'cryosparc', 'bowtie', 'samtools', 'diamond', 'mafft', 'muscle', 'clustal', 'spades', 'prokka', 'kraken', 'seurat', 'scanpy', 'ggplot', 'pytorch', 'tensorflow', 'fanzor', 'helitron', 'argonaute', 'rosetta', 'primer', 'mmseqs', 'motioncor', 'superdex', 'cytation', 'infinite', 'axioplan', 'walker', 'sensor', 'phaser']);
+  const CITE_CHEM_PT = /^(?:OH|CN|NH\d|CH\d|H\dO|PO\d|SO\d|NO\d|CO\d|OAc|Ac|OEt|OMe|Ph|Me|Et|Pr|Bu|d?[ACGTU]|Fe|Mg|Ca|Zn|Cu|Mn|Na|Cl)$/;
+  const CITE_CHEM_METAL_PT = /\b(?:H|Li|Be|B|C|N|O|F|Na|Mg|Al|Si|P|S|Cl|K|Ca|Ti|V|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|As|Se|Br|Rb|Sr|Y|Zr|Mo|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|I|Cs|Ba|La|Ce|Gd|Yb|W|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|U)$/;
+  const CITE_UNIT_SUP_PT = /^(?:m|cm|mm|nm|km|µm|μm|um|Å|l|L|s|g|M|mol|kcal|kJ|Hz|V|W|A|K|Pa|bar|J|N|C|x|y|n)$/i;
+  const CITE_SPACE_PREV_PT = /\b(?:fig|figs|figure|figures|table|tables|tab|panel|panels|lane|lanes|eq|eqs|eqn|equation|equations|step|steps|ref|refs|supplementary|extended|residues?|positions?|sites?|strains?|phages?|genes?|samples?|groups?|types?|classes?|clusters?|models?|orfs?|reads?|cells?|atoms?|copies|pairs?|cycles?|rounds?|trials?|phases?|stages?|states?|passages?|generations?|repeats?|domains?|subunits?|chains?|helices|strands?|exons?|introns?|chromosomes?|sections?|chapters?|boxes?|wells?|plates?|bands?|peaks?|fractions?|clones?|batches?|replicates?|conditions?|experiments?|cohorts?|patients?|subjects?|isolates?|variants?|mutants?|alleles?|loci|motifs?|blocks?|columns?|rows?|lines?|items?|parts?|cases?|levels?|grades?|ranks?|orders?|versions?|sets?|pools?|clades?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|at|of|in|by|for|to|from|with|between|among|around|about|over|under|than|containing|carrying|encoding|expressing|harbou?ring|comprising|including|were|are|is|was|has|have|had|into|onto|per|versus|vs|and|or|plus|minus|ratios?|ph|od|moi|kd|ic50|ec50|[a-z])$/i;
+  const CITE_SPACE_NEXT_PT = /^\s*(?:(?:,\s*)?(?:and|or|to|[\-\u2013\u2014])(?:\s|\b)|orders?|fold|bp|kb|kbp|mb|nt|aa|nm|[µμu]m|mm|cm|km|ml|[µμu]l|mg|[µμu]g|ng|pg|kg|mM|[µμu]M|nM|pM|M\b|kDa|Da|Å|angstroms?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|degrees?|percent|%|times|copies|atoms?|particles?|cells?|colonies|strains?|phages?|genes?|sites?|residues?|positions?|amino|nucleotides?|base|kilobase|megabase|micromolar|millimolar|nanomolar|rpm|respectively\b)/i;
   function spokenOf(text) {
     const singles = [];
     let m;
@@ -1466,15 +1473,52 @@
     const enumerated = singles.includes(1) && singles.includes(2);
     let out = text.replace(CITE_NUM, (all, nums, at) => {
       if (enumerated && /^\d$/.test(nums)) return all;
+      // Protocol step at sentence start "(2) Incubate..." or no space before "(" -> "ZorA(3)"
+      const before = text.slice(0, at);
+      if (all.startsWith('(') && (!before.trim() || !/\s$/.test(before))) return all;
       // "(Fig. 2)", "equation (3)", "step [2]" keep their number
-      if (/(?:\b(?:fig|figs|figure|figures|eq|eqs|equation|equations|table|tables|step|steps|ref|lane|lanes|panel|panels|section|chapter|no)\.?|[=<>\u00B1\u00D7])\s*$/i.test(text.slice(0, at))) return all;
+      if (/(?:\b(?:fig|figs|figure|figures|eq|eqs|equation|equations|table|tables|step|steps|ref|lane|lanes|panel|panels|section|chapter|no)\.?|[=<>\u00B1\u00D7])\s*$/i.test(before)) return all;
       return '';
     });
     out = out.replace(CITE_AUTHOR, '');
+    // Unicode superscript citations ("systems¹²", "work¹–³") while sparing powers of 10, charges, and unit squares
+    out = out.replace(/([\p{L}\p{N})\]."”’,;])([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:[,\u2013\u2014-][⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)(?![⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])/gu, (all, prev, sup, at, whole) => {
+      const before = whole.slice(0, at + prev.length);
+      if (/(?:^|[^\d.,])10\s*⁻?$/.test(before) || /⁻$/.test(before)) return all;
+      const pw = /(\p{L}+)$/u.exec(before);
+      if (pw && CITE_UNIT_SUP_PT.test(pw[1]) && /^[²³]$/.test(sup)) return all;
+      return prev;
+    });
+    // digits glued after closing paren / bracket / quote: "(CBASS)3.", "(3C/Hi-C)36", "‘Red Queen conflict’5,"
+    out = out.replace(/([)\]"”’])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/g, (all, close, digits, at, whole) => {
+      if (close === ')' && /^\d{1,2}$/.test(digits)) {
+        const open = whole.lastIndexOf('(', at);
+        if (open >= 0 && (CITE_CHEM_PT.test(whole.slice(open + 1, at).trim()) || CITE_CHEM_METAL_PT.test(whole.slice(0, open)))) return all;
+      }
+      return close;
+    });
+    // digits glued right after sentence/clause punctuation: "bacteria.1,2", "systems.12–15"
+    out = out.replace(/((?:\p{L}{2,}|[)\]"”’]))([.,;])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/gu, (all, lead, punct, digits, at, whole) => {
+      if (punct === '.' && CITE_KEEP_PT.has(lead.toLowerCase())) return all;
+      if (punct === '.' && /^\d{1,2}$/.test(digits) && CITE_SPACE_NEXT_PT.test(whole.slice(at + all.length))) return all;
+      return lead + punct;
+    });
     // superscript citations the PDF set as plain digits glued to the word: "with other synthetic DNA1,4,45."
     // A run with only a range and no clause end after it is a name ("SMC1–6 complexes"), and a hyphen joins a
     // product code ("FM4-64", "SQK-NBD112-24"): those stay.
     out = out.replace(/(?<![-\p{L}\p{N}])(\p{L}{2,})(\d{1,3}(?:[,\u2013\u2014]\d{1,3})+)(?=([.,;:!?)]*)(?:\s|$))/gu, (all, word, run, after) => run.includes(',') || /[.,;:!?]/.test(after) ? word : all);
+    // single glued citation off a plain lowercase word ("domains of life1.") or long Titlecase word before punctuation ("Corynebacterineae5.")
+    out = out.replace(/\b([a-z]{3,})(\d{1,3})(?=[\s.,;:!?)\]]|$)/g, (all, word) => CITE_KEEP_PT.has(word) ? all : word);
+    out = out.replace(/\b([A-Z][a-z]{5,})(\d{1,3})(?=[.,;:!?)](?:\s|$))/g, (all, word, num) => (CITE_SOFT_PT.has(word.toLowerCase()) && (/^[1-9]$/.test(num) || num === '200')) ? all : word);
+    // space-separated bare citation runs: "bacteria 12, 13.", "systems. 12–15"
+    out = out.replace(/((?:\p{L}{3,}|[)\]"”’])[.,;]?)\s+(\d{1,3}(?:(?:\s*,\s*\d{1,2}|\s*[\u2013\u2014]\s*\d{1,3})+))(?=[.,;:!?)]?(?:\s|$))/gu, (all, lead, run, at, whole) => {
+      if (/,\d{3}\b/.test(run)) return all;
+      if (!run.includes(',') && !/[.,;)\]"”’]$/.test(lead)) return all;
+      const base = lead.replace(/[.,;]$/, '');
+      if (CITE_SPACE_PREV_PT.test(base)) return all;
+      if (CITE_SPACE_NEXT_PT.test(whole.slice(at + all.length))) return all;
+      return lead;
+    });
     out = out.replace(/\s+([.,;:!?)])/g, '$1').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
     return out || text;
   }

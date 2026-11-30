@@ -734,3 +734,64 @@ test('a file asked for a sentence before it knows its own length is asked again 
   audio.to(5.9);
   assert.deepEqual(said, ['start'], 'reading the sentence that was asked for, not the first one');
 });
+
+test('iOS dropping a mid-file seek stays muted while settling and recovers on canplay/playing or reset-to-zero', async () => {
+  // Simulate iOS Safari ignoring pre-play currentTime even when readyState is 1, then allowing seek on canplay.
+  const audio = fakeAudio();
+  audio.readyState = 1;
+  audio.muted = false;
+  let allowSeek = false;
+  let held = 0;
+  Object.defineProperty(audio, 'currentTime', {
+    get() { return held; },
+    set(seconds) { if (allowSeek) held = seconds; },
+    configurable: true
+  });
+  const marks = [{at: 0, seconds: 5}, {at: 100, seconds: 6}, {at: 250, seconds: 4}];
+  const voice = bakedVoice({audio, marks});
+  const said = [];
+  voice.speak({at: 1, onstart: () => said.push('start'), onend: () => said.push('end')});
+  assert.equal(audio.muted, true, 'muted while settling so 0:00 is never heard aloud');
+  assert.equal(audio.currentTime, 0);
+  // First tick still near 0:00 while iOS ignores seeks — remains muted and re-seeks aggressively.
+  audio.to(0.25);
+  assert.equal(audio.muted, true);
+  // canplay fires once the stream is seekable: currentTime lands on 100 and unmutes.
+  allowSeek = true;
+  audio.fire('canplay');
+  assert.equal(audio.currentTime, 100, 're-applied target on canplay');
+  audio.to(100.3);
+  assert.equal(audio.muted, false, 'unmuted once arrived inside the target sentence');
+
+  // If iOS silently resets currentTime back to 0 mid-sentence (after background/reconnect), recover immediately.
+  held = 0.2;
+  audio.fire('timeupdate');
+  assert.equal(audio.currentTime, 100, 'reset to 0:00 was caught and re-seeked back to 100');
+  audio.to(101.0);
+  assert.equal(audio.muted, false);
+
+  // Resume after pause when iOS reset currentTime to 0: re-seeks before playing.
+  voice.pause();
+  held = 0;
+  voice.resume();
+  assert.equal(audio.currentTime, 100, 'resume re-seeks if iOS wiped currentTime while paused');
+
+  // Skipped gap between mark 1 (100..106) and mark 2 (250..254): mark 1 ends at 106, NOT 250!
+  audio.to(106.0);
+  assert.deepEqual(said, ['start', 'end'], 'stops at mark own end so filtered references in 106..250 are skipped');
+
+  // Forward seek onto a very short sentence (0.5s) where the first timeupdate already passed `until`:
+  // must unmute and finish cleanly instead of hanging in settling forever!
+  const shortMarks = [{at: 0, seconds: 2}, {at: 300, seconds: 0.5}, {at: 300.7, seconds: 3}];
+  const a2 = fakeAudio();
+  a2.readyState = 1; a2.muted = false;
+  let h2 = 0, allow2 = false;
+  Object.defineProperty(a2, 'currentTime', { get() { return h2; }, set(s) { if (allow2) h2 = s; }, configurable: true });
+  const v2 = bakedVoice({audio: a2, marks: shortMarks});
+  const s2 = [];
+  v2.speak({at: 1, onstart: () => s2.push('start1'), onend: () => s2.push('end1')});
+  allow2 = true;
+  a2.to(300.75); // jumped past until (300.7) on first tick!
+  assert.equal(a2.muted, false, 'short-mark forward seek unmuted cleanly');
+  assert.deepEqual(s2, ['start1', 'end1'], 'short-mark forward seek advances instead of hanging');
+});

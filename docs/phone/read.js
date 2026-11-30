@@ -177,9 +177,27 @@ function dehyphenate(text) {
    noun would have left the references in ("four types17", "a sulfur group18"). */
 const CITE_KEEP = new Set(['figure', 'figures', 'fig', 'figs', 'table', 'tables', 'tab', 'panel',
   'panels', 'lane', 'lanes', 'eq', 'eqn', 'equation', 'equations', 'ref', 'refs', 'reference',
-  'references', 'movie', 'video', 'supplementary', 'extended']);
-const CITE_WORD = /((?:\p{L}[\p{L}’'-]*)|[)\]])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})+)(?=[\s.,;:)\]]|$)/gu;
-const CITE_TAIL = /\b([a-z]{3,})(\d{1,3})(?=[\s.,;:)\]]|$)/g;
+  'references', 'movie', 'video', 'supplementary', 'extended',
+  'log', 'ggplot', 'minimap', 'bowtie', 'deseq', 'hisat', 'mmseqs', 'sniffles', 'cas', 'macs', 'meme']);
+const CITE_SOFT = new Set([...CITE_KEEP, 'alphafold', 'graphpad', 'python', 'windows', 'matlab',
+  'ubuntu', 'excel', 'office', 'prism', 'chrome', 'safari', 'firefox', 'imagej', 'chimera',
+  'pymol', 'phenix', 'refmac', 'relion', 'cryosparc', 'bowtie', 'samtools', 'diamond', 'mafft',
+  'muscle', 'clustal', 'spades', 'prokka', 'kraken', 'seurat', 'scanpy', 'ggplot', 'pytorch', 'tensorflow',
+  'fanzor', 'helitron', 'argonaute', 'rosetta', 'primer', 'mmseqs', 'motioncor', 'superdex', 'cytation', 'infinite', 'axioplan', 'walker', 'sensor', 'phaser']);
+const CITE_PAREN_PREV_MULTI = /(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no)\.?|[=<>\u00B1\u00D7])\s*$/i;
+const CITE_PAREN_PREV = /(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no|row|rows|column|columns|group|groups|type|types|class|classes|phase|stage|state|chain|cluster|model|box|case|item|part|version|level|grade|rank|trial|round|cycle|repeat|copy|copies|site|sites|band|peak|fraction|well|plate|sample|replicate|experiment|condition|set|pool|pair|clade|day|hour|week|month|year|n|p|k|m|t|r|z|f|df)\.?|[=<>\u00B1\u00D7])\s*$/i;
+const CITE_SPACE_PREV = /\b(?:fig|figs|figure|figures|table|tables|tab|panel|panels|lane|lanes|eq|eqs|eqn|equation|equations|step|steps|ref|refs|supplementary|extended|residues?|positions?|sites?|strains?|phages?|genes?|samples?|groups?|types?|classes?|clusters?|models?|orfs?|reads?|cells?|atoms?|copies|pairs?|cycles?|rounds?|trials?|phases?|stages?|states?|passages?|generations?|repeats?|domains?|subunits?|chains?|helices|strands?|exons?|introns?|chromosomes?|sections?|chapters?|boxes?|wells?|plates?|bands?|peaks?|fractions?|clones?|batches?|replicates?|conditions?|experiments?|cohorts?|patients?|subjects?|isolates?|variants?|mutants?|alleles?|loci|motifs?|blocks?|columns?|rows?|lines?|items?|parts?|cases?|levels?|grades?|ranks?|orders?|versions?|sets?|pools?|clades?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|at|of|in|by|for|to|from|with|between|among|around|about|over|under|than|containing|carrying|encoding|expressing|harbou?ring|comprising|including|were|are|is|was|has|have|had|into|onto|per|versus|vs|and|or|plus|minus|ratios?|ph|od|moi|kd|ic50|ec50|[a-z])$/i;
+const CITE_SPACE_NEXT = /^\s*(?:(?:,\s*)?(?:and|or|to|[\-\u2013\u2014])(?:\s|\b)|orders?|fold|bp|kb|kbp|mb|nt|aa|nm|[µμu]m|mm|cm|km|ml|[µμu]l|mg|[µμu]g|ng|pg|kg|mM|[µμu]M|nM|pM|M\b|kDa|Da|Å|angstroms?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|degrees?|percent|%|times|copies|atoms?|particles?|cells?|colonies|strains?|phages?|genes?|sites?|residues?|positions?|amino|nucleotides?|base|kilobase|megabase|micromolar|millimolar|nanomolar|rpm|respectively\b)/i;
+const CITE_CHEM_PAREN = /^(?:OH|CN|NH\d|CH\d|H\dO|PO\d|SO\d|NO\d|CO\d|OAc|Ac|OEt|OMe|Ph|Me|Et|Pr|Bu|d?[ACGTU]|Fe|Mg|Ca|Zn|Cu|Mn|Na|Cl)$/;
+const CITE_CHEM_METAL = /\b(?:H|Li|Be|B|C|N|O|F|Na|Mg|Al|Si|P|S|Cl|K|Ca|Ti|V|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|As|Se|Br|Rb|Sr|Y|Zr|Mo|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|I|Cs|Ba|La|Ce|Gd|Yb|W|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|U)$/;
+const CITE_UNIT_SUP = /^(?:m|cm|mm|nm|km|µm|μm|um|Å|l|L|s|g|M|mol|kcal|kJ|Hz|V|W|A|K|Pa|bar|J|N|C|x|y|n)$/i;
+const CITE_WORD = /((?:\p{L}[\p{L}’'-]*)|[)\]])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})+)(?=[\s.,;:!?)\]]|$)/gu;
+const CITE_TAIL = /\b([a-z]{3,})(\d{1,3})(?=[\s.,;:!?)\]]|$)/g;
+const CITE_TITLE_TAIL = /\b([A-Z][a-z]{5,})(\d{1,3})(?=[.,;:!?)](?:\s|$))/g;
+const CITE_AFTER_CLOSE = /([)\]"”’])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/g;
+const CITE_AFTER_PUNCT = /((?:\p{L}{2,}|[)\]"”’]))([.,;])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/gu;
+const CITE_SPACE_RUN = /((?:\p{L}{3,}|[)\]"”’])[.,;]?)\s+(\d{1,3}(?:(?:\s*,\s*\d{1,2}|\s*[\u2013\u2014]\s*\d{1,3})+))(?=[.,;:!?)]?(?:\s|$))/gu;
+const CITE_UNICODE_SUP = /([\p{L}\p{N})\]."”’,;])([⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:[,\u2013\u2014-][⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)(?![⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])/gu;
 const CITE_YEAR = /\b(?:19|20)\d\d[a-z]?\b/;
 /* What may stand inside a citation's brackets and nothing else: surnames and their particles,
    initials, "et al", a year, and the punctuation between them. A bracket with a verb in it is a
@@ -189,22 +207,93 @@ const citationInside = inner => {
   const body = String(inner).trim();
   if (!body) return false;
   if (/^\d{1,3}(?:\s*[,–—-]\s*\d{1,3})+$/.test(body)) return true;      // "(12, 13)", "(3-5)"
-  if (/^\d{2,3}$/.test(body)) return true;                                   // "(12)"; "(1)" is a list
+  if (/^\d{2,3}$/.test(body)) return true;                                   // "(12)"
   return CITE_YEAR.test(body) && CITE_ONLY.test(body);
 };
 const citeKeep = word => CITE_KEEP.has(String(word).toLowerCase());
+const CITE_PUNCT_KEEP = new Set([...CITE_KEEP, 'vol', 'no', 'pp', 'ver', 'ch', 'sec', 'pt', 'art', 'st', 'dr', 'mr', 'ms', 'vs']);
 export function withoutCitations(text) {
-  return String(text ?? '')
-    .replace(/\(([^()]{1,200})\)/g, (all, inner) => citationInside(inner) ? ' ' : all)
-    .replace(CITE_WORD, (all, lead) => citeKeep(lead) ? all : lead)
-    .replace(CITE_TAIL, (all, word) => citeKeep(word) ? all : word)
-    .replace(/\(\s*\)/g, '');
+  let s = String(text ?? '');
+  // Detect enumerations "(1) ... (2) ..." so single-digit Science citations "(2)", "(9)" go
+  // while enumerated clauses stay intact.
+  const singles = [];
+  for (const m of s.matchAll(/\s+\(\s*(\d{1,2})\s*\)/g)) singles.push(Number(m[1]));
+  const enumerated = singles.includes(1) && singles.includes(2);
+
+  s = s.replace(/\(([^()]{1,200})\)/g, (all, inner, at, whole) => {
+    const body = String(inner).trim();
+    if (/^\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*$/.test(body)) {
+      const before = whole.slice(0, at);
+      // At sentence start -> protocol step "(2) Incubate..."; no space before "(" -> "ZorA(3)".
+      if (!before.trim() || !/\s$/.test(before)) return all;
+      const single = /^\d{1,2}$/.test(body);
+      if ((single ? CITE_PAREN_PREV : CITE_PAREN_PREV_MULTI).test(before)) return all;
+      if (enumerated && /^\d$/.test(body)) return all;
+      return ' ';
+    }
+    return citationInside(inner) ? ' ' : all;
+  });
+  // Unicode superscript citations ("systems¹²", "work¹–³", "(CBASS)³.") — sparing powers of 10, charges, and unit squares.
+  s = s.replace(CITE_UNICODE_SUP, (all, prev, sup, at, whole) => {
+    const before = whole.slice(0, at + prev.length);
+    if (/(?:^|[^\d.,])10\s*⁻?$/.test(before) || /⁻$/.test(before)) return all;
+    const prevWord = /(\p{L}+)$/u.exec(before);
+    if (prevWord && CITE_UNIT_SUP.test(prevWord[1]) && /^[²³]$/.test(sup)) return all;
+    return prev;
+  });
+  // Digits glued after closing paren / bracket / quote: "(CBASS)3.", "(3C/Hi-C)36", "‘Red Queen conflict’5,"
+  s = s.replace(CITE_AFTER_CLOSE, (all, close, digits, at, whole) => {
+    if (close === ')' && /^\d{1,2}$/.test(digits)) {
+      const open = whole.lastIndexOf('(', at);
+      if (open >= 0 && (CITE_CHEM_PAREN.test(whole.slice(open + 1, at).trim()) || CITE_CHEM_METAL.test(whole.slice(0, open)))) return all;
+    }
+    return close;
+  });
+  // Digits glued right after sentence/clause punctuation: "bacteria.1,2", "systems.12–15", "evolution,5,6"
+  s = s.replace(CITE_AFTER_PUNCT, (all, lead, punct, digits, at, whole) => {
+    if (punct === '.' && CITE_PUNCT_KEEP.has(lead.toLowerCase())) return all;
+    if (punct === '.' && /^\d{1,2}$/.test(digits) && CITE_SPACE_NEXT.test(whole.slice(at + all.length))) return all;
+    return lead + punct;
+  });
+  // Multi-number glued citations off any word: "proteins7,8.", "family2–7", "pAgos9,10."
+  s = s.replace(CITE_WORD, (all, lead, run, at, whole) => {
+    if (citeKeep(lead)) return all;
+    const after = whole.slice(at + all.length);
+    const nextCh = after[0] || '';
+    // Keep "Csx26, 1 times" / "Cas5, 2 mM": a comma+space followed by a quantity/unit is a new clause, not a superscript list.
+    if (/,\s+\d/.test(run) && (/^[A-Z][a-z]{1,3}$/.test(lead) || CITE_SPACE_NEXT.test(after))) return all;
+    // Keep short code ranges like "SMC1–6 complexes" or "FM4-64" when no comma and no clause end follows.
+    if (!run.includes(',') && /^[A-Z]{2,5}$/.test(lead) && !/[.,;:!?)]/.test(nextCh)) return all;
+    if (run.includes('-') && !run.includes(',') && /^[A-Za-z]{2,4}$/.test(lead) && !/[.,;:!?)]/.test(nextCh)) return all;
+    return lead;
+  });
+  // Single glued citation off lowercase word ("life51", "types17") or Titlecase word before punctuation ("Corynebacterineae5.", "Cascade18.").
+  s = s.replace(CITE_TAIL, (all, word) => citeKeep(word) ? all : word);
+  s = s.replace(CITE_TITLE_TAIL, (all, word, num) => (CITE_SOFT.has(word.toLowerCase()) && (/^[1-9]$/.test(num) || num === '200')) ? all : word);
+  // Space-separated bare citation runs: "bacteria 12, 13.", "systems. 12–15", "(CBASS) 12–15."
+  // Require either a comma list or punctuation/closing bracket before the space so prose ranges like "cycles 2–4" stay intact.
+  s = s.replace(CITE_SPACE_RUN, (all, lead, run, at, whole) => {
+    // Never touch thousands numbers ("5,448", "1,800")
+    if (/,\d{3}\b/.test(run)) return all;
+    if (!run.includes(',') && !/[.,;)\]"”’]$/.test(lead)) return all;
+    const base = lead.replace(/[.,;]$/, '');
+    if (CITE_SPACE_PREV.test(base)) return all;
+    const after = whole.slice(at + all.length);
+    if (CITE_SPACE_NEXT.test(after)) return all;
+    return lead;
+  });
+  // Author affiliation superscripts if an author line reaches speech: require a given name before
+  // each surname ("Stephen Tang1, Valentin Conte1, Dennis J. Zhang2") so gene lists ("Cas5, Cas6, Cas7") stay untouched.
+  if ((s.match(/\b\p{Lu}[\p{L}.'-]+\s+\p{Lu}\p{Ll}{2,20}\d{1,2}(?:\s*,\s*\d{1,2})*(?=\s*[,&]|\s+and\b)/gu) || []).length >= 3) {
+    s = s.replace(/(\b\p{Lu}[\p{L}.'-]+\s+\p{Lu}\p{Ll}{2,20})\d{1,2}(?:\s*,\s*\d{1,2})*(?=\s*[,&]|\s+and\b)/gu, '$1');
+  }
+  return s.replace(/\(\s*\)/g, '');
 }
 
 /* What is said out loud: the citations go, the sentence on screen keeps them. */
 export function spokenForm(text) {
   return withoutCitations(text)
-    .replace(/\s*\[(?:\s*\d+\s*(?:[-–,]\s*\d+\s*)*)+\]/g, '')                      // [1], [2-4], [1,5]
+    .replace(/\s*\[(?:\s*\d+\s*(?:[-–—,]\s*\d+\s*)*)+\]/g, '')                      // [1], [2-4], [1,5]
     .replace(/\s*\((?:[^()]*?\b(?:et al\.?|and colleagues)[^()]*?|\s*(?:19|20)\d\d[a-z]?(?:\s*[;,]\s*(?:19|20)\d\d[a-z]?)*\s*)\)/g, '')
     .replace(/\s*\(\s*(?:fig(?:ure|s)?|table|eq|supplementary)\.?\s*[^)]{0,20}\)/gi, '')
     .replace(/\s+([.,;:!?])/g, '$1')
@@ -329,6 +418,11 @@ export function readable(raw, {title = ''} = {}) {
 
       const joined = dehyphenate(kept.join('\n')).replace(/\s{2,}/g, ' ').trim();
       if (joined.length < 3) continue;
+      // Nature's mid-paper "Online content" boilerplate + un-headed reference list right before Methods.
+      if (!inBack && (/^online\s+content\b/i.test(joined) && /\b(?:methods|additional references|doi)\b/i.test(joined)
+        || (kept.length >= 2 && kept.every(l => /^(?:\[\d{1,3}\]|\d{1,3}[.)]?)$/.test(l))))) {
+        inBack = true; backKind = 'references'; skipped.references++; continue;
+      }
       if (CAPTION.test(joined)) { captions.push({text: joined, page: pageNo}); skipped.captions++; continue; }
       if (joined.length <= STAMP_LENGTH * 6 && LICENCE.test(joined)) { skipped.furniture++; continue; }
       // The front matter only ever sits before the paper starts; after that an address in the

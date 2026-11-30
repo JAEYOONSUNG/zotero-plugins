@@ -994,3 +994,9 @@ test("a bioRxiv figure caption prefixed with a margin line number is captured as
   const res = PT.structure({ pages: [page(0, items)] });
   assert.ok(res.captions.some(c => c.kind === "figure" && c.label === "Figure 2"), "margin-numbered caption captured");
 });
+
+test("spokenOf strips glued citations after parens, quotes, punctuation, and Unicode superscripts while keeping scientific notation", () => {
+  assert.equal(PT.spokenOf("defence system (CBASS)3 and capture (3C/Hi-C)36 in a ‘Red Queen conflict’5."), "defence system (CBASS) and capture (3C/Hi-C) in a ‘Red Queen conflict’.");
+  assert.equal(PT.spokenOf("Conserved across bacteria.1,2 Predicted in Corynebacterineae5. Systems¹² and Refmac5. Also Refmac67."), "Conserved across bacteria. Predicted in Corynebacterineae. Systems and Refmac5. Also Refmac.");
+  assert.equal(PT.spokenOf("One ZorB D26 is engaged with ZorA(3) via Ca(OH)2 and Mg²⁺ over 4000 Å²."), "One ZorB D26 is engaged with ZorA(3) via Ca(OH)2 and Mg²⁺ over 4000 Å².");
+});

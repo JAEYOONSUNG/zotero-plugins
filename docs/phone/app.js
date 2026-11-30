@@ -32,9 +32,9 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v38';
+export const BUILD = 'nonmun-v39';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
-              rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', sort: 'np.sort', page: 'np.page.',
+              rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
               read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.', meta: 'np.meta.',
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
@@ -2007,7 +2007,7 @@ async function openDetail(key) {
     cite.addEventListener('click', () => copyCitation(item));
     // The same paper as a reference manager wants it, for the half of writing that is not reading.
     const bib = el('button', {class: 'pill', type: 'button', text: 'BibTeX'}, out);
-    bib.addEventListener('click', () => copyText(bibtexOf(item), 'BibTeX를 복사했습니다'));
+    bib.addEventListener('click', () => copyText(bibtexOf(item), t('BibTeX를 복사했습니다')));
 
     doiBar.textContent = '';
     if (curDoi) {
@@ -2015,9 +2015,9 @@ async function openDetail(key) {
       el('span', {class: 'doi-code', text: curDoi}, doiBar);
       const row = el('div', {class: 'doi-actions'}, doiBar);
       const copyDoi = el('button', {class: 'doi-btn', type: 'button', text: 'DOI 복사'}, row);
-      copyDoi.addEventListener('click', () => copyText(curDoi, 'DOI를 복사했습니다'));
+      copyDoi.addEventListener('click', () => copyText(curDoi, t('DOI를 복사했습니다')));
       const copyDoiLink = el('button', {class: 'doi-btn', type: 'button', text: 'DOI 링크 복사'}, row);
-      copyDoiLink.addEventListener('click', () => copyText(href, 'DOI 링크를 복사했습니다'));
+      copyDoiLink.addEventListener('click', () => copyText(href, t('DOI 링크를 복사했습니다')));
     } else if (link) {
       doiBar.hidden = false;
       el('span', {class: 'doi-code', text: link}, doiBar);
@@ -2090,7 +2090,8 @@ async function openDetail(key) {
   const listenCard = el('section', {class: 'card'}, body);
   const listenButton = el('button', {type: 'button', class: 'listen-start'}, listenCard);
   el('span', {class: 'play-mark', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>'}, listenButton);
-  el('span', {text: Number(localStorage.getItem(KEYS.at + key)) > 0 ? '본문 이어 듣기' : '본문 듣기'}, listenButton);
+  const hadListen = Number(localStorage.getItem(KEYS.at + key)) > 0 || !!(readBakedPlace(key)?.i > 0);
+  el('span', {text: hadListen ? '본문 이어 듣기' : '본문 듣기'}, listenButton);
   listenButton.addEventListener('click', () => openListen(state.items.find(x => x.key === key) || item));
   const paperButton = el('button', {type: 'button', class: 'paper-start'}, listenCard);
   el('span', {class: 'play-mark', html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/><path d="M10 13h6M10 17h4"/></svg>'}, paperButton);
@@ -2290,7 +2291,102 @@ async function bodyToRead(item) {
 
 const listen = {player: null, list: [], item: null, nodes: [], paper: null, wake: null, voices: [],
                 sleep: null, sleepAt: 0, sleepSection: '', scrolledAt: 0, chasing: false,
-                index: 0, saidTo: 0, hum: null, chaining: false, ahead: '', toldCar: '', undoLead: null, leadAt: -1};
+                index: 0, saidTo: 0, hum: null, chaining: false, ahead: '', toldCar: '', undoLead: null, leadAt: -1,
+                bakedMarks: [], standin: false, standinAt: -1, savedAt: 0, savedPct: 0};
+
+/* The reader's exact place inside a baked audiobook, kept separately from the phone voice's own
+   sentence count so reopening a paper never clamps or scales a baked index through Zotero's
+   fulltext (or abstract-only) sentence list. Storing both the mark index and its audio timestamp
+   also lets a scope change or newly-filtered reference block land on the exact same moment. */
+export function readBakedPlace(key) {
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(KEYS.bakedAt + key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return null;
+    const i = Number(obj.i), t = Number(obj.t), n = Number(obj.n);
+    if (!Number.isFinite(i) && !Number.isFinite(t)) return null;
+    return {i: Number.isFinite(i) ? Math.max(0, Math.round(i)) : 0,
+            t: Number.isFinite(t) ? Math.max(0, t) : 0,
+            n: Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0};
+  } catch (_) { return null; }
+}
+function writeBakedPlace(key, {index = 0, at = 0, total = 0} = {}) {
+  if (!key) return;
+  try {
+    localStorage.setItem(KEYS.bakedAt + key, JSON.stringify({
+      i: Math.max(0, Math.round(Number(index) || 0)),
+      t: Math.max(0, Math.round((Number(at) || 0) * 100) / 100),
+      n: Math.max(0, Math.round(Number(total) || 0))
+    }));
+  } catch (_) {}
+}
+function clearBakedPlace(key) {
+  if (!key) return;
+  try { localStorage.removeItem(KEYS.bakedAt + key); } catch (_) {}
+}
+export function restoreBakedIndex(saved, marks) {
+  const list = Array.isArray(marks) ? marks : [];
+  if (!list.length || !saved) return 0;
+  const idx = Number(saved.i), sec = Number(saved.t), count = Number(saved.n);
+  // Same mark list length and matching timestamp: return the exact saved index.
+  if (Number.isInteger(idx) && idx >= 0 && idx < list.length && count === list.length) {
+    const mAt = Number(list[idx] && list[idx].at) || 0;
+    if (!(sec > 0) || Math.abs(mAt - sec) <= 1.2) return idx;
+  }
+  // Timestamp match: finds the exact moment even if filtered marks shifted indices.
+  if (Number.isFinite(sec) && sec > 0) {
+    let best = 0;
+    for (let k = 0; k < list.length; k++) {
+      const mAt = Number(list[k] && list[k].at) || 0;
+      const mEnd = mAt + (Number(list[k] && list[k].seconds) || 0);
+      if (sec >= mAt - 0.35 && sec <= mEnd + 0.35) return k;
+      if (mAt <= sec + 0.35) best = k;
+      else return Math.abs(mAt - sec) < Math.abs((Number(list[best] && list[best].at) || 0) - sec) ? k : best;
+    }
+    return best;
+  }
+  if (Number.isInteger(idx) && idx >= 0) {
+    return count > 1 && count !== list.length ? placeAcross(idx, count, list.length) : Math.min(list.length - 1, idx);
+  }
+  return 0;
+}
+function standinStart(key, rawTotal) {
+  const savedBaked = wantsMac() ? readBakedPlace(key) : null;
+  const savedAt = Math.max(0, Number(localStorage.getItem(KEYS.at + key)) || 0);
+  const savedPct = Math.min(100, Math.max(0, Number(localStorage.getItem(KEYS.pct + key)) || 0));
+  let at = 0;
+  if (rawTotal > 0) {
+    if (savedBaked && savedBaked.n > 1) at = placeAcross(savedBaked.i, savedBaked.n, rawTotal);
+    else if (wantsMac() && savedPct > 0) at = Math.min(rawTotal - 1, Math.round((savedPct / 100) * (rawTotal - 1)));
+    else at = Math.min(rawTotal - 1, savedAt);
+  }
+  return {at, savedBaked, savedAt, savedPct};
+}
+function saveListenPlace() {
+  const item = listen.item;
+  if (!item || !listen.player) return;
+  const st = listen.player.state();
+  if (!st || !st.total) return;
+  if (listen.saying === 'mac') {
+    const mark = listen.bakedMarks && listen.bakedMarks[st.index];
+    let sec = Number(mark && mark.at) || 0;
+    const audio = listen.baked && listen.baked.audio;
+    if (audio && mark) {
+      const cur = Number(audio.currentTime) || 0;
+      const mEnd = sec + (Number(mark.seconds) || 0);
+      if (cur >= sec - 0.25 && cur <= mEnd + 0.5) sec = cur;
+    }
+    writeBakedPlace(item.key, {index: st.index, at: sec, total: st.total});
+    localStorage.setItem(KEYS.at + item.key, String(st.index));
+    if (st.total > 1) localStorage.setItem(KEYS.pct + item.key, String(Math.round(st.index / (st.total - 1) * 100)));
+    return;
+  }
+  if (listen.standin && st.status === 'idle') return;
+  localStorage.setItem(KEYS.at + item.key, String(st.index));
+  if (st.total > 1) localStorage.setItem(KEYS.pct + item.key, String(Math.round(st.index / (st.total - 1) * 100)));
+}
 
 /* Stops reading after a while, or at the end of the part being read, so a paper can be put on at
    night without talking until morning. */
@@ -2337,13 +2433,15 @@ async function holdScreen(on) {
 export function cameBack() {
   if (!listen.player || listen.player.state().status !== 'playing') return false;
   holdScreen(true);
-  if (listen.hum) { try { const p = listen.hum.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {} }
+  // A baked file already owns the audio session on iOS; playing a second silent WAV over it can fight WebKit.
+  if (listen.hum && listen.saying !== 'mac') { try { const p = listen.hum.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {} }
   listen.player.wake();
   void takeBakedOver();        // away for a while is long enough for the Mac to have finished one
   return true;
 }
 
 function leftListen() {
+  saveListenPlace();
   if (listen.player && $('paper').hidden) listen.player.stop();
   if ($('paper').hidden) { setSleep('0'); carControls(false); }   // a timer belongs to the paper it was set on
   holdScreen(false);
@@ -2360,7 +2458,7 @@ function playMark(button, playing) {
 /* One player, two screens: the transcript marks the sentence, the PDF turns to its page. What
    they share — the place in the paper, the screen staying awake, the line underneath — is done
    once here. */
-function paintReading(state) {
+function paintReading(state, eventType = '') {
   const playing = state.status === 'playing';
   /* The paper this is about, held before anything below can change it: carrying on to the next
      paper swaps listen.item halfway down this function, and the place reached in this one was
@@ -2389,8 +2487,25 @@ function paintReading(state) {
     : listen.sleepSection ? `${listen.sleepSection}까지`
     : `남은 ${Math.max(1, Math.round(left / 60))}분`;
   if (item) {
-    localStorage.setItem(KEYS.at + item.key, String(state.index));
-    if (state.total > 1) localStorage.setItem(KEYS.pct + item.key, String(Math.round(state.index / (state.total - 1) * 100)));
+    if (listen.saying === 'mac') {
+      listen.standin = false;
+      const mark = listen.bakedMarks && listen.bakedMarks[state.index];
+      const markAt = Number(mark && mark.at) || 0;
+      writeBakedPlace(item.key, {index: state.index, at: markAt, total: state.total});
+      localStorage.setItem(KEYS.at + item.key, String(state.index));
+      if (state.total > 1) localStorage.setItem(KEYS.pct + item.key, String(Math.round(state.index / (state.total - 1) * 100)));
+    } else if (listen.standin && state.status === 'idle' && (eventType === 'status' || !eventType)) {
+      // Passive stand-in load while waiting for Dropbox findBaked(): do not overwrite the saved
+      // baked position or scale-clobber KEYS.at / KEYS.pct.
+    } else if (listen.standin && playing && state.index === listen.standinAt) {
+      // User tapped Play within the brief window before findBaked() finished: keep saved baked place
+      // intact so useBaked() can snap straight to the exact saved baked mark moments later.
+    } else {
+      listen.standin = false;
+      localStorage.setItem(KEYS.at + item.key, String(state.index));
+      if (state.total > 1) localStorage.setItem(KEYS.pct + item.key, String(Math.round(state.index / (state.total - 1) * 100)));
+      if (playing || eventType === 'sentence') clearBakedPlace(item.key);
+    }
   }
   // The paper has ended, and where it got to is written down: now the next one may begin, rather
   // than leaving a car silent.
@@ -2702,8 +2817,11 @@ function silentLoop() {
 }
 function carControls(on) {
   const session = navigator.mediaSession;
-  const hum = on ? silentLoop() : listen.hum;
-  if (hum) { try { if (on) hum.play(); else hum.pause(); } catch (_) {} }
+  // Only run the silent WAV loop when speechSynthesis needs an audio session; a baked <audio>
+  // file holds its own session on iOS and a competing <audio> element can interrupt it.
+  const needHum = on && listen.saying !== 'mac';
+  const hum = needHum ? silentLoop() : listen.hum;
+  if (hum) { try { if (needHum) hum.play(); else hum.pause(); } catch (_) {} }
   if (!session || typeof session.setActionHandler !== 'function') return;
   const act = fn => () => { if (listen.player) fn(listen.player); };
   const handlers = on ? {play: act(p => p.play()), pause: act(p => p.pause()),
@@ -2766,6 +2884,34 @@ async function openListen(item) {
   try {
     said = await bodyToRead(item);
   } catch (error) {
+    // Even if Zotero Cloud hasn't indexed fulltext yet (and there's no abstract), a paper the Mac
+    // already baked on Dropbox can still be played directly at its exact saved position.
+    const bakedOnly = wantsMac() ? await findBaked(item).catch(() => null) : null;
+    if (bakedOnly && listen.item === item) {
+      const made = bakedEngine(bakedOnly, bakedOnly.marks);
+      if (made.marks.length) {
+        if (listen.baked) listen.baked.release();
+        listen.baked = made;
+        listen.paper = null; listen.original = null; listen.translation = null;
+        listen.engine = speechEngine(window);
+        listen.saying = 'mac';
+        const start = standinStart(item.key, 0);
+        listen.savedAt = start.savedAt; listen.savedPct = start.savedPct;
+        listen.standin = true; listen.standinAt = 0;
+        const rate = readRate();
+        if (useBaked({resumeSaved: true})) {
+          buildRates(rate); buildSizes(); buildScope(); buildChain(); paintVolume(); buildSections();
+          $('listen').classList.toggle('driving', driving());
+          $('listen-drive').setAttribute('aria-pressed', String(driving()));
+          carControls(driving());
+          setSleep('0');
+          for (const option of $('listen-sleep').querySelectorAll('option')) option.selected = option.value === '0';
+          $('listen-bar').hidden = false;
+          return;
+        }
+      }
+      made.release();
+    }
     clearTranscript();
     const card = el('section', {class: 'card'}, body);
     el('h3', {text: '읽을 본문이 없습니다'}, card);
@@ -2796,16 +2942,19 @@ async function openListen(item) {
   // Whatever was playing from a file is let go of here, or the paper before it would read on
   // underneath this one: the PDF screen makes one of these too.
   if (listen.baked) { listen.baked.release(); listen.baked = null; }
+  listen.bakedMarks = [];
   findBaked(item).then(found => {
-    if (!found || listen.item !== item) return;
+    if (listen.item !== item) return;
+    if (!found) { listen.standin = false; return; }
     listen.baked = bakedEngine(found, found.marks);
-    if (!listen.baked.marks.length) { listen.baked.release(); listen.baked = null; return; }
+    if (!listen.baked.marks.length) { listen.baked.release(); listen.baked = null; listen.standin = false; return; }
     buildSaying();
     /* The Mac's voice is the whole reason the paper was baked, so it is what reads — the phone's
        own voice stands in until the file is found, and stays only if that is what was asked for.
        A choice made by hand is kept: 원문 means the phone's voice, 번역 means the translation. */
-    if (wantsMac()) useBaked();
-  }).catch(() => {});
+    if (wantsMac()) useBaked({resumeSaved: true});
+    else listen.standin = false;
+  }).catch(() => { if (listen.item === item) listen.standin = false; });
   listen.saying = listen.translation && localStorage.getItem(KEYS.said) === 'tr' ? 'tr' : 'raw';
   if (listen.saying === 'tr') listen.paper = fromNote(listen.translation.html, {title: displayTitleOf(item)});
   buildSaying();
@@ -2820,13 +2969,17 @@ async function openListen(item) {
   paintVoice(lang);
   const chosen = pickVoice(listen.voices, lang, localStorage.getItem(KEYS.voice + lang) || '');
   const rate = readRate();
-  const at = Math.min(listen.list.length - 1, Math.max(0, Number(localStorage.getItem(KEYS.at + item.key)) || 0));
+  const start = standinStart(item.key, listen.list.length);
+  listen.savedAt = start.savedAt;
+  listen.savedPct = start.savedPct;
+  listen.standin = dropbox.linked && wantsMac() && listen.saying !== 'tr' && (!!start.savedBaked || start.savedPct > 0);
+  listen.standinAt = start.at;
 
   if (listen.player) listen.player.stop();
   listen.player = createPlayer({engine, rate, volume: readVolume(),
     lang: chosen ? chosen.lang : lang, voiceURI: chosen ? chosen.voiceURI : '',
-    onChange: event => paintReading(event.state)});
-  listen.player.load(listen.list, {at});
+    onChange: event => paintReading(event.state, event.type)});
+  listen.player.load(listen.list, {at: start.at});
 
   // The voices arrive late on iOS; refill the menu when they do.
   try {
@@ -3019,7 +3172,7 @@ function bakedEngine(found, marks) {
   /* One file, and a voice over whichever of its sentences are being read: leaving the reference
      list out changes which sentences those are, and the voice has to be told, because what the
      player calls sentence n is a place in this file. */
-  return {url, audio, path: (found && found.path) || '', streamed: !bytes,
+  return {url, audio, path: (found && found.path) || '', streamed: !bytes, createdAt: Date.now(),
           marks: at, names: named, engine: bakedVoice({audio, marks: at}),
           voice: (list = at) => bakedVoice({audio, marks: list}),
           release() { try { audio.pause(); } catch (_) {} if (mine) { try { URL.revokeObjectURL(mine); } catch (_) {} } }};
@@ -3039,25 +3192,170 @@ export function chapterNames(marks) {
    The marks and the units are made together and have to stay in step: the player asks the file
    for sentence n, and n is a place in the file, so a sentence left out of the one must be left
    out of the other. */
-const REF_CHAPTER = /\ucc38\uace0\s*\ubb38\ud5cc|references?|bibliography|literature cited|works cited/i;
+const REF_CHAPTER = /\ucc38\uace0\s*\ubb38\ud5cc|references?|bibliography|literature cited|works cited|additional references/i;
+/* A bare reference number from a numbered bibliography column ("1.", "14.", "[12]", "Online content 14.")
+   that PDF extraction pulled out as a run of consecutive standalone numbers. */
+const BARE_REF_NUM = /^(?:online\s+content\s+)?(?:\[\s*\d{1,3}\s*\]|\d{1,3}[.)]?)$/i;
+const ONLINE_CONTENT_NOTE = /^(?:online\s+content\b|and\s+competing\s+interests[;,]?\s+and\s+statements\s+of\s+data\s+and\s+code\s+availability\b)/i;
+const REF_NON_SURNAME = /^(?:however|thus|moreover|notably|interestingly|similarly|conversely|indeed|therefore|finally|importantly|remarkably|surprisingly|collectively|specifically|additionally|alternatively|furthermore|nevertheless|meanwhile|here|next|first|second|third|then|note|together|overall|instead|although|whereas|while|when|because|since|after|before|during|given|using|unlike|hence|accordingly|consequently|particularly|strikingly|unexpectedly|intriguingly|consistent|previously|recently|currently|traditionally|classically|typically|generally|usually|often|sometimes|rarely|never|always|both|either|neither|each|every|some|many|most|several|other|another|these|those|this|that|such|fig|figure|table|panel|supplementary|extended|methods|results|discussion|introduction|abstract|conclusion|conclusions|limitations|acknowledgements|reporting|statistics|data|code|software)$/i;
+const REF_TAIL_JOURNAL = /(?:^|\b)(?:Nature|Science|Cell|PNAS|eLife|PLoS|bioRxiv|medRxiv|Methods|USA|Biol\.|Microbiol\.|Chem\.|Genet\.|Immunol\.|Med\.|Res\.|Rev\.|Acad\.|Sci\.|Soc\.|Biochem\.|Spectr\.|Commun\.|Rep\.|Lett\.|J\.|Gene|B|A)\s+\d{1,4}(?:\s*\([^)]+\))?\s*[,:]\s*(?:\d{1,6}(?:\s*(?:to|[\-\u2013\u2014])\s*\d{1,6}(?:\.e\d+)?)?|[a-z]{1,6}\d{3,8}|[A-Z]{2,6}\d?-\d{3,6}-\d{4})\.?\s*$/;
+const REF_TAIL_PURE = /^(?:[A-Z]\s+)?\d{1,4}\s*,\s*(?:\d{1,6}\s*(?:to|[\-\u2013\u2014])\s*\d{1,6}(?:\.e\d+)?|\d{5,8}|[a-z]{1,6}\d{3,8}|[A-Z]{2,6}\d?-\d{3,6}-\d{4}|\d{2,4})\.?\s*$/;
+const REF_JOURNAL_FRAG = /^(?:Nat|Proc|Natl|Acad|Sci|Rev|Microbiol|Mol|Biol|Spectr|Philos|Trans|R\.?\s*Soc|Biochem|J|Curr|Opin|Front|Int|Med|FEMS|Cell|Host|Microbe|Nucleic|Acids|Res|Chem|Genet|Immunol|PLoS|Commun|Rep|Lett|Struct|Bacteriol|Virol|Biotechnol|Comput|Syst|Appl|Environ|Clin|Exp|Eur|Am|Br|Ann|Annu|Trends|Genome|Genes|Dev|EMBO|FEBS|IEEE|ACM|BMC|PNAS|USA|Methods|Evol|Ecol|Pathog|Infect|Dis|Hum|Plant|Anim|Neurosci|Pharmacol|Physiol|Biophys|B)(?:\.|\s+(?:Acad|Med|Mol|Biol|Microbiol|Soc|Host|Microbe|Acids|Res|Rev|Sci|Lett|Rep|Commun|Genet|Chem|Immunol|Biotechnol|Struct|Bacteriol|Virol|USA|Evol|Ecol|Pathog|Dis|Natl|Trans|Opin|Cell)\.?){0,3}\.?$/;
+const REF_RESTART = /^(?:Methods|Online\s+Methods|Materials\s+and\s+Methods|Experimental\s+(?:Procedures|Methods)|Reporting\s+Summary|Extended\s+Data|Supplementary\s+(?:Information|Methods|Note|Text|Discussion)|Statistics\s+and\s+reproducibility|Data\s+availability|Code\s+availability|Acknowledgements?|Funding|Author\s+contributions?)\b/i;
+
+const REF_UN_DOTTED_AUTHORS = /(?:\b(?!(?:Type|Class|Group|Phase|Stage|Part|Fig|Table|Panel|Lane|Line|Step|Band|Peak|Site|Gene|Strain|Phage|Model|State|Chain|Factor|Subunit|Domain|Region|Module|System|Complex|Enzyme|Protein|Helix|Strand|Loop|Alpha|Beta|Gamma|Delta|Sigma|Omega)\b)\p{Lu}\p{Ll}{1,20}\s+\p{Lu}{1,2}(?:\s*,\s*|\s+(?:&|and)\s+)){3,}/u;
+function looksRefAuthor(text) {
+  const body = clean(text);
+  if (body.length < 15) return false;
+  const m = /^(?:\[\d{1,3}\]\s*|\d{1,3}[.)]\s+)?(?:(?:van|von|de|del|der|den|da|di|du|la|le|el)\s+)?(\p{Lu}[\p{L}\u2019'-]{1,25}),\s+\p{Lu}\.(?:\s*[\p{Lu}-]\.)*(?:\s*(?:,|&|and\b|et\s+al\b)|\s+\p{Lu}[\p{L}\d])/u.exec(body);
+  if (m && !REF_NON_SURNAME.test(m[1])) return true;
+  // Consecutive un-dotted author list, e.g. "Doi K, Mori K, Martono H, Nagayoshi Y, Fujino Y"
+  // (works even when speechText stripped "(2013)" before baking; never trips on "Type IA, Type IB").
+  if (REF_UN_DOTTED_AUTHORS.test(body) && !/^(?:The|This|These|Those|Here|In|We|Our|For|To|By|An|A)\s/i.test(body)) return true;
+  return false;
+}
+function looksRefTail(text) {
+  const body = clean(text);
+  if (!body || body.length > 90) return false;
+  return REF_TAIL_JOURNAL.test(body) || REF_TAIL_PURE.test(body);
+}
 /* A bibliography entry, once it has become a sentence: a run of surnames and bare initials, a
-   year, and nothing anybody would say out loud. The Mac bakes the body alone, but a reference
-   list that ran on without a heading is read as body and ends up in the file. */
+   year (or author-initials / volume-page citation tail even when the year was stripped before baking),
+   and nothing anybody would say out loud. */
 export function looksReference(text) {
   const body = clean(text);
   if (body.length < 40) return false;
+  if (looksRefAuthor(body)) return true;
   if (!/\b(?:19|20)\d\d[a-z]?\b/.test(body)) return false;
-  const initials = (body.split(/\s+/).filter(word => /^\p{Lu}{1,3}[.,;]?$/u.test(word))).length;
-  return initials >= 4 && (body.match(/,/g) || []).length >= 4;
+  // Surname + 1-2 letter initial pairs (avoids mistaking DNA/ATP/III/Type IA in prose for initials).
+  const pairs = body.match(/\b\p{Lu}\p{Ll}{1,20},?\s+\p{Lu}\.?(?:\s*\p{Lu}\.?)?(?=[,;.]|\s+(?:&|and|et\s+al)\b)/gu) || [];
+  return pairs.length >= 3 && (body.match(/,/g) || []).length >= 3 && !/^(?:The|This|These|Those|Here|We|Our|To|In|For|However|Thus|Moreover)\s/i.test(body);
 }
 export const isReferenceMark = (mark, titles) =>
   REF_CHAPTER.test(String((mark && mark.chapterTitle) || (titles && titles.get(Number(mark && mark.chapter))) || ''))
   || looksReference(mark && mark.text);
 
+/* Sequence-aware reference detector for already-baked audiobooks.
+   Nature/Science/Cell PDFs often put an un-headed reference list right before Methods — split across
+   dozens of tiny marks ("1.", "2.", "3.", ..., "Bainton, R. J. ...", "Proc.", "Natl Acad.", "Sci.",
+   "USA 36, 344 to 355."). Detecting them in sequence skips both the vertical number runs and the split
+   journal/title fragments while leaving isolated numbered rules inside body prose untouched. */
+export function referenceMask(marks, titles = null) {
+  const all = Array.isArray(marks) ? marks : [];
+  const n = all.length;
+  const mask = new Array(n).fill(false);
+  if (!n) return mask;
+  const chapRef = new Array(n).fill(false);
+  const bareNum = new Array(n).fill(false);
+  const strong = new Array(n).fill(false);
+  const frag = new Array(n).fill(false);
+  const online = new Array(n).fill(false);
+  const restart = new Array(n).fill(false);
+  const chName = new Array(n).fill('');
+
+  for (let i = 0; i < n; i++) {
+    const m = all[i];
+    const t = clean(m && m.text);
+    const ch = String((m && m.chapterTitle) || (titles && titles.get(Number(m && m.chapter))) || '');
+    chName[i] = ch;
+    chapRef[i] = REF_CHAPTER.test(ch);
+    bareNum[i] = BARE_REF_NUM.test(t);
+    online[i] = ONLINE_CONTENT_NOTE.test(t);
+    strong[i] = looksReference(t) || looksRefAuthor(t) || looksRefTail(t);
+    frag[i] = REF_JOURNAL_FRAG.test(t);
+    restart[i] = REF_RESTART.test(t) && !/^Methods\s+(?:Mol|Enzymol|Biol|Cell|Microbiol|in)\b/i.test(t) && !looksRefTail(t);
+  }
+
+  // Consecutive bare-number runs ("1.", "2.", "3.", ...): never body prose, always a reference column.
+  const numRun = new Array(n).fill(false);
+  for (let i = 0; i < n; ) {
+    if (!bareNum[i]) { i++; continue; }
+    let j = i;
+    while (j < n && (bareNum[j] || (online[j] && j + 1 < n && bareNum[j + 1]))) j++;
+    let numCount = 0;
+    for (let k = i; k < j; k++) if (bareNum[k]) numCount++;
+    if (numCount >= 2) {
+      for (let k = i; k < j; k++) numRun[k] = true;
+    }
+    i = j;
+  }
+
+  const isAnchor = i => strong[i] || numRun[i];
+  const hasNearbyAnchor = (from, span = 8) => {
+    for (let k = from + 1; k < Math.min(n, from + 1 + span); k++) {
+      if (restart[k]) return false;
+      if (isAnchor(k)) return true;
+    }
+    return false;
+  };
+  const looksBodyProse = i => {
+    const t = clean(all[i] && all[i].text);
+    return t.length >= 50 && !strong[i] && !frag[i] && !bareNum[i] && !numRun[i] && !online[i] && !chapRef[i];
+  };
+
+  let inRefs = false;
+  for (let i = 0; i < n; i++) {
+    if (chapRef[i]) { mask[i] = true; continue; }
+    if (inRefs) {
+      if (restart[i]) { inRefs = false; continue; }
+      if (i > 0 && chName[i] && chName[i] !== chName[i - 1] && !chapRef[i]) { inRefs = false; continue; }
+      // Check if references genuinely ended and body prose resumed (3 consecutive body prose sentences
+      // with no reference anchors/fragments anywhere in the next 6 marks).
+      let refAhead = false;
+      for (let k = i; k < Math.min(n, i + 6); k++) {
+        if (restart[k]) break;
+        if (isAnchor(k) || frag[k] || bareNum[k] || online[k]) { refAhead = true; break; }
+      }
+      if (!refAhead && looksBodyProse(i) && (i + 1 >= n || looksBodyProse(i + 1))) {
+        inRefs = false;
+        continue;
+      }
+      mask[i] = true;
+      continue;
+    }
+    // Opening a reference block: an Online content header leading into refs, a consecutive number run,
+    // or a cluster of >= 2 bibliographic anchors within a short window.
+    if (online[i] && hasNearbyAnchor(i, 4)) {
+      inRefs = true; mask[i] = true; continue;
+    }
+    if (numRun[i]) {
+      mask[i] = true;
+      if (hasNearbyAnchor(i, 6)) inRefs = true;
+      continue;
+    }
+    if (strong[i] && hasNearbyAnchor(i, 8)) {
+      inRefs = true; mask[i] = true; continue;
+    }
+    if (looksReference(all[i] && all[i].text)) {
+      mask[i] = true;
+    }
+  }
+
+  // Catch any single bare number ("45.") sitting immediately before a masked reference mark.
+  for (let i = n - 2; i >= 0; i--) {
+    if (!mask[i] && bareNum[i] && mask[i + 1]) mask[i] = true;
+  }
+  return mask;
+}
+
+/* Garbled custom-encoded figure-axis marks from older PDF extractions (e.g. ".", ", (, 7, ' / ((0 9 & < + 6 / 7:.")
+   carry no pronounceable words and only stall or confuse a listener. */
+function looksGarbledMark(text) {
+  const s = clean(text);
+  if (!s) return true;
+  if (/[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(s)) return false;
+  if (!/\p{L}/u.test(s)) return !/^\d{1,3}\.$/.test(s); // "." or ", ( 7 / 9" with no letters at all
+  const nonSpace = s.replace(/\s+/g, '');
+  const letters = (nonSpace.match(/\p{L}/gu) || []).length;
+  const words = (s.match(/[A-Za-z]{3,}/g) || []).length;
+  return nonSpace.length >= 12 && words < 2 && letters / nonSpace.length < 0.25;
+}
+
 export function bakedParts(marks, names = null, want = {}) {
   const all = Array.isArray(marks) ? marks : marks && Array.isArray(marks.marks) ? marks.marks : [];
   const titles = names || chapterNames(marks);
-  const kept = all.filter(mark => mark && mark.text && (want.references || !isReferenceMark(mark, titles)));
+  const refMask = want.references ? null : referenceMask(all, titles);
+  const kept = all.filter((mark, i) => mark && mark.text && !looksGarbledMark(mark.text) && (want.references || !refMask[i]));
   const units = kept.map((mark, index) => ({
     text: mark.text, spoken: mark.text, page: 0, index,
     section: mark.chapterTitle || titles.get(Number(mark.chapter)) || '', lead: ''
@@ -3083,22 +3381,43 @@ export const wantsMac = (said = localStorage.getItem(KEYS.said)) => said !== 'tr
 export const placeAcross = (at, from, to) =>
   from > 1 && to > 0 ? Math.min(to - 1, Math.max(0, Math.round((at / (from - 1)) * (to - 1)))) : 0;
 
-function useBaked({play = false, keep = ''} = {}) {
+function useBaked({play = false, keep = '', keepAt = -1, resumeSaved = false} = {}) {
   if (!listen.baked) return false;
   const was = listen.player ? listen.player.state() : null;
   const playing = play || (was ? was.status === 'playing' : false);
   const made = bakedParts(listen.baked.marks, listen.baked.names, unitsFor(reading()));
   if (!made.units.length) return false;
+  const wasStandin = listen.standin;
   listen.saying = 'mac';
+  listen.standin = false;
   listen.list = made.units;
-  // A scope changed in the middle of a paper comes back to the sentence it was changed on; a
-  // voice swapped in the middle of one carries on from where that one had got to.
-  const at = keep ? Math.max(0, made.units.findIndex(unit => unit.text === keep))
-                  : was ? placeAcross(was.index, was.total, made.units.length) : 0;
+  listen.bakedMarks = made.marks;
+  // A scope changed in the middle of a paper comes back to the sentence it was changed on (or its
+  // timestamp if that mark was filtered); reopening a baked paper resumes its own exact saved mark
+  // instead of drifting through the phone voice's different sentence count.
+  let at = 0;
+  if (keep) {
+    const foundIdx = made.units.findIndex(unit => unit.text === keep);
+    at = foundIdx >= 0 ? foundIdx : (keepAt > 0 ? restoreBakedIndex({t: keepAt}, made.marks) : 0);
+  } else if (resumeSaved && wasStandin && (!playing || (was && was.index === listen.standinAt)) && listen.item) {
+    const saved = readBakedPlace(listen.item.key);
+    if (saved) {
+      at = restoreBakedIndex(saved, made.marks);
+    } else if (listen.savedPct > 0) {
+      const pctOfAt = made.units.length > 1 ? Math.round((listen.savedAt / (made.units.length - 1)) * 100) : 0;
+      at = listen.savedAt > 0 && listen.savedAt < made.units.length && Math.abs(pctOfAt - listen.savedPct) <= 2
+        ? listen.savedAt
+        : Math.min(made.units.length - 1, Math.round((listen.savedPct / 100) * (made.units.length - 1)));
+    } else {
+      at = was ? placeAcross(was.index, was.total, made.units.length) : 0;
+    }
+  } else {
+    at = was ? placeAcross(was.index, was.total, made.units.length) : 0;
+  }
   if (!$('listen').hidden) renderTranscript(listen.list);
   if (listen.player) listen.player.stop();
   listen.player = createPlayer({engine: listen.baked.voice(made.marks), rate: readRate(), volume: readVolume(),
-    onChange: event => paintReading(event.state)});
+    onChange: event => paintReading(event.state, event.type)});
   listen.player.load(listen.list, {at});
   keepAfterListening(listen.baked);
   watchBaked(listen.baked);
@@ -3143,15 +3462,17 @@ async function takeBakedOver() {
 /* Back to the phone's own voice: either asked for, or because the file could not be played — a
    signal that dies mid-journey must not leave a silent car. */
 function useOwnVoice({play = false} = {}) {
-  if (!listen.engine) return false;
+  if (!listen.engine || !listen.paper) return false;
   const was = listen.player ? listen.player.state() : null;
   const playing = play || (was ? was.status === 'playing' : false);
   listen.saying = listen.saying === 'tr' ? 'tr' : 'raw';
+  listen.standin = false;
+  listen.bakedMarks = [];
   listen.list = readingUnits(listen.paper, unitsFor(reading()));
   if (!$('listen').hidden) renderTranscript(listen.list);
   if (listen.player) listen.player.stop();
   listen.player = createPlayer({engine: listen.engine, rate: readRate(), volume: readVolume(),
-    onChange: event => paintReading(event.state)});
+    onChange: event => paintReading(event.state, event.type)});
   const lang = paperLanguage(listen.list);
   const voice = pickVoice(listen.voices || [], lang, localStorage.getItem(KEYS.voice + lang) || '');
   if (voice) listen.player.setVoice(voice.voiceURI, voice.lang || lang);
@@ -3165,11 +3486,33 @@ function useOwnVoice({play = false} = {}) {
 
 /* A paper streamed once is put away on the phone after a minute of real listening — long enough to
    mean it, so a journey with no signal has the file and a paper merely glanced at costs nothing. */
+const BAKED_LINK_TTL = 3 * 3600 * 1000;
 function watchBaked(baked) {
   if (!baked || !baked.audio || baked.watchingError) return;
   baked.watchingError = true;
-  baked.audio.addEventListener('error', () => {
+  baked.audio.addEventListener('error', async () => {
     if (listen.saying !== 'mac') return;
+    // Dropbox temporary links expire after 4 hours: if this page stayed open that long, try one
+    // silent link refresh at the exact saved mark before dropping to the phone's own voice.
+    const aged = baked.streamed && !baked.refreshed && (Date.now() - (baked.createdAt || 0) > BAKED_LINK_TTL);
+    const item = listen.item;
+    if (aged && item) {
+      baked.refreshed = true;
+      saveListenPlace();
+      const fresh = await findBaked(item, {refresh: true}).catch(() => null);
+      if (fresh && listen.item === item && listen.saying === 'mac') {
+        const next = bakedEngine(fresh, fresh.marks);
+        if (next.marks.length) {
+          next.refreshed = true;
+          if (listen.baked) listen.baked.release();
+          listen.baked = next;
+          listen.standin = true;
+          listen.standinAt = listen.player ? listen.player.state().index : 0;
+          if (useBaked({play: true, resumeSaved: true})) return;
+        }
+        next.release();
+      }
+    }
     if (useOwnVoice()) toast('맥 음성을 받지 못해 폰 목소리로 읽습니다');
   }, {once: true});
 }
@@ -3200,7 +3543,7 @@ function buildSaying() {
   if (!listen.translation && !listen.baked) return;
   const track = el('nav', {class: 'seg small-seg', role: 'group', 'aria-label': t('읽을 말')}, row);
   el('span', {class: 'ind', 'aria-hidden': 'true'}, track);
-  const choices = listen.baked ? [['mac', '맥 음성'], ['raw', '폰 음성']] : [['raw', '원문']];
+  const choices = listen.baked ? (listen.paper ? [['mac', '맥 음성'], ['raw', '폰 음성']] : [['mac', '맥 음성']]) : [['raw', '원문']];
   if (listen.translation) choices.push(['tr', '번역']);
   for (const [id, label] of choices) {
     const button = el('button', {type: 'button', 'aria-pressed': String(id === listen.saying), text: label}, track);
@@ -3253,7 +3596,11 @@ function buildScope() {
       slide(track);
       // The Mac's voice is a file: leaving the references out of it leaves out the sentences
       // themselves, which is the whole list the player is reading and the voice is speaking.
-      if (listen.saying === 'mac') { useBaked({keep: unit ? unit.text : ''}); return; }
+      if (listen.saying === 'mac') {
+        const curMark = listen.bakedMarks && listen.bakedMarks[listen.player.state().index];
+        useBaked({keep: unit ? unit.text : '', keepAt: Number(curMark && curMark.at) || -1});
+        return;
+      }
       listen.list = readingUnits(listen.paper, unitsFor(id));
       renderTranscript(listen.list);
       // Where the reader was stays where the reader was, even though the list around it changed.
@@ -3435,6 +3782,7 @@ function leftPaper() {
   $('paper-article').textContent = '';
   $('paper-strip').hidden = true;
   $('paper-strip').textContent = '';
+  saveListenPlace();
   if (listen.player && $('listen').hidden) listen.player.stop();
   holdScreen(false);
 }
@@ -3593,16 +3941,32 @@ async function readAlong(item, attachment) {
     else if (!$('paper-stage').hidden && paper.viewMode === 'read') renderPaperArticle();
   }
   if (!listen.list.length) return;
+  const rate = Number(localStorage.getItem(KEYS.rate)) || 1;
+  // Already playing or loaded on this exact paper's baked audiobook (e.g. opened PDF from Listen):
+  // keep the live baked player running seamlessly without tearing down or re-seeking.
+  if (listen.saying === 'mac' && listen.baked && listen.player && listen.item && listen.item.key === item.key) {
+    buildRates(rate, $('paper-rate'));
+    bar.hidden = false;
+    $('paper-view').classList.add('with-player');
+    $('paper-article').classList.add('with-player');
+    paintReading(listen.player.state());
+    return;
+  }
   const lang = paperLanguage(listen.list);
   listen.engine = engine;
   listen.voices = engine.voices();
   const chosen = pickVoice(listen.voices, lang, localStorage.getItem(KEYS.voice + lang) || '');
-  const rate = Number(localStorage.getItem(KEYS.rate)) || 1;
-  const place = Math.min(listen.list.length - 1, Math.max(0, Number(localStorage.getItem(KEYS.at + item.key)) || 0));
+  listen.saying = 'raw';
+  listen.bakedMarks = [];
+  const start = standinStart(item.key, listen.list.length);
+  listen.savedAt = start.savedAt;
+  listen.savedPct = start.savedPct;
+  listen.standin = dropbox.linked && wantsMac() && (!!start.savedBaked || start.savedPct > 0);
+  listen.standinAt = start.at;
   if (listen.player) listen.player.stop();
   listen.player = createPlayer({engine, rate, volume: readVolume(), lang: chosen ? chosen.lang : lang,
-    voiceURI: chosen ? chosen.voiceURI : '', onChange: event => paintReading(event.state)});
-  listen.player.load(listen.list, {at: place});
+    voiceURI: chosen ? chosen.voiceURI : '', onChange: event => paintReading(event.state, event.type)});
+  listen.player.load(listen.list, {at: start.at});
   buildRates(rate, $('paper-rate'));
   bar.hidden = false;
   $('paper-view').classList.add('with-player');
@@ -3614,13 +3978,14 @@ async function readAlong(item, attachment) {
   if (listen.baked) { listen.baked.release(); listen.baked = null; }
   if (!wantsMac()) return;
   findBaked(item).then(found => {
-    if (!found || paper.item !== item || $('paper').hidden) return;
+    if (paper.item !== item || $('paper').hidden) return;
+    if (!found) { listen.standin = false; return; }
     const baked = bakedEngine(found, found.marks);
-    if (!baked.marks.length) { baked.release(); return; }
+    if (!baked.marks.length) { baked.release(); listen.standin = false; return; }
     if (listen.baked) listen.baked.release();
     listen.baked = baked;
-    if (useBaked()) toast('맥에서 구운 음성으로 읽습니다');
-  }).catch(() => {});
+    if (useBaked({resumeSaved: true})) toast('맥에서 구운 음성으로 읽습니다');
+  }).catch(() => { if (paper.item === item) listen.standin = false; });
 }
 
 /* Finding a word in the paper without a text layer: the sentences Zotero indexed each know which
@@ -5531,8 +5896,8 @@ function wire() {
   for (const type of ['input', 'change']) {
     $('listen-vol').addEventListener(type, event => setVolume((Number(event.target.value) || 0) / 100));
   }
-  // The screen going away stops the voice rather than leaving it talking to nobody.
-  addEventListener('pagehide', () => { if (listen.player) listen.player.stop(); });
+  // The screen going away saves the exact place first, then stops the voice rather than leaving it talking to nobody.
+  addEventListener('pagehide', () => { saveListenPlace(); if (listen.player) listen.player.stop(); });
   $('collections-back').addEventListener('click', () => closeSheet('collections'));
   $('btn-settings').addEventListener('click', () => openSettings());
   $('btn-settings-main').addEventListener('click', () => openSettings());
@@ -5651,8 +6016,11 @@ function wire() {
     $('q').focus();
     drawRecent();
   });
-  // Back from another app, or from a locked screen: the reading picks itself up.
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'hidden') cameBack(); });
+  // Going away saves the exact mark & timestamp; coming back picks up where we left off.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveListenPlace();
+    else cameBack();
+  });
   // Whatever was changed with no signal goes out the moment there is some.
   addEventListener('online', () => { restState(); flushWrites({quiet: false}); });
   addEventListener('offline', restState);

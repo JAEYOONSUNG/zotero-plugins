@@ -192,9 +192,21 @@
     lane -- and even those because a publisher sometimes sets them without the space. A longer
     list costs citations: "classified into four types17" and "a sulfur group18" are references,
     not names, and sparing every common noun would have read both numbers out. */
- const CITE_KEEP=new Set(['figure','figures','fig','figs','table','tables','tab','panel','panels','lane','lanes','eq','eqn','equation','equations','ref','refs','reference','references','movie','video','supplementary','extended']);
- const CITE_WORD=/((?:\p{L}[\p{L}’'-]*)|[)\]])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})+)(?=[\s.,;:)\]]|$)/gu;
- const CITE_TAIL=/\b([a-z]{3,})(\d{1,3})(?=[\s.,;:)\]]|$)/g;
+ const CITE_KEEP=new Set(['figure','figures','fig','figs','table','tables','tab','panel','panels','lane','lanes','eq','eqn','equation','equations','ref','refs','reference','references','movie','video','supplementary','extended','log','ggplot','minimap','bowtie','deseq','hisat','mmseqs','sniffles','cas','macs','meme']);
+ const CITE_SOFT=new Set([...CITE_KEEP,'alphafold','graphpad','python','windows','matlab','ubuntu','excel','office','prism','chrome','safari','firefox','imagej','chimera','pymol','phenix','refmac','relion','cryosparc','bowtie','samtools','diamond','mafft','muscle','clustal','spades','prokka','kraken','seurat','scanpy','ggplot','pytorch','tensorflow','fanzor','helitron','argonaute','rosetta','primer','mmseqs','motioncor','superdex','cytation','infinite','axioplan','walker','sensor','phaser']);
+ const CITE_PAREN_PREV_MULTI=/(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no)\.?|[=<>\u00B1\u00D7])\s*$/i;
+ const CITE_PAREN_PREV=/(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no|row|rows|column|columns|group|groups|type|types|class|classes|phase|stage|state|chain|cluster|model|box|case|item|part|version|level|grade|rank|trial|round|cycle|repeat|copy|copies|site|sites|band|peak|fraction|well|plate|sample|replicate|experiment|condition|set|pool|pair|clade|day|hour|week|month|year|n|p|k|m|t|r|z|f|df)\.?|[=<>\u00B1\u00D7])\s*$/i;
+ const CITE_SPACE_PREV=/\b(?:fig|figs|figure|figures|table|tables|tab|panel|panels|lane|lanes|eq|eqs|eqn|equation|equations|step|steps|ref|refs|supplementary|extended|residues?|positions?|sites?|strains?|phages?|genes?|samples?|groups?|types?|classes?|clusters?|models?|orfs?|reads?|cells?|atoms?|copies|pairs?|cycles?|rounds?|trials?|phases?|stages?|states?|passages?|generations?|repeats?|domains?|subunits?|chains?|helices|strands?|exons?|introns?|chromosomes?|sections?|chapters?|boxes?|wells?|plates?|bands?|peaks?|fractions?|clones?|batches?|replicates?|conditions?|experiments?|cohorts?|patients?|subjects?|isolates?|variants?|mutants?|alleles?|loci|motifs?|blocks?|columns?|rows?|lines?|items?|parts?|cases?|levels?|grades?|ranks?|orders?|versions?|sets?|pools?|clades?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|at|of|in|by|for|to|from|with|between|among|around|about|over|under|than|containing|carrying|encoding|expressing|harbou?ring|comprising|including|were|are|is|was|has|have|had|into|onto|per|versus|vs|and|or|plus|minus|ratios?|ph|od|moi|kd|ic50|ec50|[a-z])$/i;
+ const CITE_SPACE_NEXT=/^\s*(?:(?:,\s*)?(?:and|or|to|[\-\u2013\u2014])(?:\s|\b)|orders?|fold|bp|kb|kbp|mb|nt|aa|nm|[µμu]m|mm|cm|km|ml|[µμu]l|mg|[µμu]g|ng|pg|kg|mM|[µμu]M|nM|pM|M\b|kDa|Da|Å|angstroms?|hours?|minutes?|seconds?|days?|weeks?|months?|years?|degrees?|percent|%|times|copies|atoms?|particles?|cells?|colonies|strains?|phages?|genes?|sites?|residues?|positions?|amino|nucleotides?|base|kilobase|megabase|micromolar|millimolar|nanomolar|rpm|respectively\b)/i;
+ const CITE_CHEM_PAREN=/^(?:OH|CN|NH\d|CH\d|H\dO|PO\d|SO\d|NO\d|CO\d|OAc|Ac|OEt|OMe|Ph|Me|Et|Pr|Bu|d?[ACGTU]|Fe|Mg|Ca|Zn|Cu|Mn|Na|Cl)$/;
+ const CITE_CHEM_METAL=/\b(?:H|Li|Be|B|C|N|O|F|Na|Mg|Al|Si|P|S|Cl|K|Ca|Ti|V|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|As|Se|Br|Rb|Sr|Y|Zr|Mo|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|I|Cs|Ba|La|Ce|Gd|Yb|W|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|U)$/;
+ const CITE_PUNCT_KEEP=new Set([...CITE_KEEP,'vol','no','pp','ver','ch','sec','pt','art','st','dr','mr','ms','vs']);
+ const CITE_WORD=/((?:\p{L}[\p{L}’'-]*)|[)\]])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})+)(?=[\s.,;:!?)\]]|$)/gu;
+ const CITE_TAIL=/\b([a-z]{3,})(\d{1,3})(?=[\s.,;:!?)\]]|$)/g;
+ const CITE_TITLE_TAIL=/\b([A-Z][a-z]{5,})(\d{1,3})(?=[.,;:!?)](?:\s|$))/g;
+ const CITE_AFTER_CLOSE=/([)\]"”’])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/g;
+ const CITE_AFTER_PUNCT=/((?:\p{L}{2,}|[)\]"”’]))([.,;])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/gu;
+ const CITE_SPACE_RUN=/((?:\p{L}{3,}|[)\]"”’])[.,;]?)\s+(\d{1,3}(?:(?:\s*,\s*\d{1,2}|\s*[\u2013\u2014]\s*\d{1,3})+))(?=[.,;:!?)]?(?:\s|$))/gu;
  const CITE_YEAR=/\b(?:19|20)\d\d[a-z]?\b/;
  /* What may stand inside a citation's brackets and nothing else: surnames and their particles,
     initials, "et al", a year, and the punctuation between them. A parenthesis with a verb in it
@@ -204,16 +216,62 @@
   const body=String(inner).trim();
   if(!body)return false;
   if(/^\d{1,3}(?:\s*[,–—-]\s*\d{1,3})+$/.test(body))return true;   // "(12, 13)", "(3-5)"
-  if(/^\d{2,3}$/.test(body))return true;                                     // "(12)"; "(1)" is a list
+  if(/^\d{2,3}$/.test(body))return true;                                     // "(12)"
   return CITE_YEAR.test(body)&&CITE_ONLY.test(body);
  };
  const citeKeep=word=>CITE_KEEP.has(String(word).toLowerCase());
  function withoutCitations(text){
   let s=clean(text);if(!s)return s;
-  s=s.replace(/\(([^()]{1,200})\)/g,(all,inner)=>citationInside(inner)?' ':all);
-  s=s.replace(/\s*\[\s*\d{1,3}\s*(?:[,–—-]\s*\d{1,3}\s*)*\]/g,'');
-  s=s.replace(CITE_WORD,(all,lead,digits)=>citeKeep(lead)?all:lead);
+  const singles=[];
+  for(const m of s.matchAll(/\s+\(\s*(\d{1,2})\s*\)/g))singles.push(Number(m[1]));
+  const enumerated=singles.includes(1)&&singles.includes(2);
+  s=s.replace(/\(([^()]{1,200})\)/g,(all,inner,at,whole)=>{
+   const body=String(inner).trim();
+   if(/^\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*$/.test(body)){
+    const before=whole.slice(0,at);
+    if(!before.trim()||!/\s$/.test(before))return all;
+    const single=/^\d{1,2}$/.test(body);
+    if((single?CITE_PAREN_PREV:CITE_PAREN_PREV_MULTI).test(before))return all;
+    if(enumerated&&/^\d$/.test(body))return all;
+    return ' ';
+   }
+   return citationInside(inner)?' ':all;
+  });
+  s=s.replace(/\s*\[\s*\d{1,3}\s*(?:[,–—-]\s*\d{1,3}\s*)*\]/g,(all,at,whole)=>CITE_PAREN_PREV.test(whole.slice(0,at))?all:'');
+  s=s.replace(CITE_AFTER_CLOSE,(all,close,digits,at,whole)=>{
+   if(close===')'&&/^\d{1,2}$/.test(digits)){
+    const open=whole.lastIndexOf('(',at);
+    if(open>=0&&(CITE_CHEM_PAREN.test(whole.slice(open+1,at).trim())||CITE_CHEM_METAL.test(whole.slice(0,open))))return all;
+   }
+   return close;
+  });
+  s=s.replace(CITE_AFTER_PUNCT,(all,lead,punct,digits,at,whole)=>{
+   if(punct==='.'&&CITE_PUNCT_KEEP.has(lead.toLowerCase()))return all;
+   if(punct==='.'&&/^\d{1,2}$/.test(digits)&&CITE_SPACE_NEXT.test(whole.slice(at+all.length)))return all;
+   return lead+punct;
+  });
+  s=s.replace(CITE_WORD,(all,lead,run,at,whole)=>{
+   if(citeKeep(lead))return all;
+   const after=whole.slice(at+all.length);
+   const nextCh=after[0]||'';
+   if(/,\s+\d/.test(run)&&(/^[A-Z][a-z]{1,3}$/.test(lead)||CITE_SPACE_NEXT.test(after)))return all;
+   if(!run.includes(',')&&/^[A-Z]{2,5}$/.test(lead)&&!/[.,;:!?)]/.test(nextCh))return all;
+   if(run.includes('-')&&!run.includes(',')&&/^[A-Za-z]{2,4}$/.test(lead)&&!/[.,;:!?)]/.test(nextCh))return all;
+   return lead;
+  });
   s=s.replace(CITE_TAIL,(all,word)=>citeKeep(word)?all:word);
+  s=s.replace(CITE_TITLE_TAIL,(all,word,num)=>(CITE_SOFT.has(word.toLowerCase())&&(/^[1-9]$/.test(num)||num==='200'))?all:word);
+  s=s.replace(CITE_SPACE_RUN,(all,lead,run,at,whole)=>{
+   if(/,\d{3}\b/.test(run))return all;
+   if(!run.includes(',')&&!/[.,;)\]"”’]$/.test(lead))return all;
+   const base=lead.replace(/[.,;]$/,'');
+   if(CITE_SPACE_PREV.test(base))return all;
+   if(CITE_SPACE_NEXT.test(whole.slice(at+all.length)))return all;
+   return lead;
+  });
+  if((s.match(/\b\p{Lu}[\p{L}.'-]+\s+\p{Lu}\p{Ll}{2,20}\d{1,2}(?:\s*,\s*\d{1,2})*(?=\s*[,&]|\s+and\b)/gu)||[]).length>=3){
+   s=s.replace(/(\b\p{Lu}[\p{L}.'-]+\s+\p{Lu}\p{Ll}{2,20})\d{1,2}(?:\s*,\s*\d{1,2})*(?=\s*[,&]|\s+and\b)/gu,'$1');
+  }
   return s.replace(/\s+([.,;:!?)\]])/g,'$1').replace(/\(\s*\)/g,'').replace(/\s{2,}/g,' ').trim();
  }
  const ROMAN={i:'1',ii:'2',iii:'3',iv:'4',v:'5',vi:'6',vii:'7',viii:'8',ix:'9',x:'10'};
@@ -576,7 +634,10 @@
      inRefs=false;sections.push({heading:lines[0].replace(/^\d+(?:\.\d+)*[.)]?\s+/,''),level:1,page:pageIndex,paragraphs:[]});continue;
     }
     const joined=lines.join(' ').replace(/(\w)- (\w)/g,'$1$2').replace(/\s+/g,' ').trim();if(!joined||joined.length<3)continue;
-    const sentences=splitSentences(joined).map(s=>({text:s,page:pageIndex,rects:[]}));
+    if(!inRefs&&((/^online\s+content\b/i.test(joined)&&/\b(?:methods|additional references|doi)\b/i.test(joined))
+      ||(lines.length>=2&&lines.every(l=>/^(?:\[\d{1,3}\]|\d{1,3}[.)]?)$/.test(l))))){inRefs=true;continue;}
+    const sentences=splitSentences(joined).filter(s=>/\p{L}/u.test(s)).map(s=>({text:s,page:pageIndex,rects:[]}));
+    if(!sentences.length)continue;
     if(inRefs){for(const s of sentences)references.push({text:s.text,page:s.page});continue;}
     sections[sections.length-1].paragraphs.push({sentences});
    }

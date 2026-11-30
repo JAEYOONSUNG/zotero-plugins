@@ -378,3 +378,47 @@ test('corrupt Aptos/Calibri/Type1 ligatures (ff, fi, fl, ti, tt, ft) are repaire
   assert.equal(line.text, 'The effector scaffold achieved sufficient efficiency during Systematic antiviral modification in software.');
   assert.equal(line.spoken, line.text);
 });
+
+test('inline citation numbers in all journal styles are stripped while scientific notation and enumerations stay', () => {
+  // Science single-digit parentheticals, Nature glued after parens/quotes/punctuation/Titlecase, Unicode superscripts, space-separated comma lists
+  assert.equal(spokenForm('Many enzymes belong to the most abundant gene family in nature (2), and act as wRNA (9).'),
+    'Many enzymes belong to the most abundant gene family in nature, and act as wRNA.');
+  assert.equal(spokenForm('antiviral defence system (CBASS)3 and chromosome capture (3C/Hi-C)36 reveal a ‘Red Queen conflict’5, with blunt DSB (DSB)13.'),
+    'antiviral defence system (CBASS) and chromosome capture (3C/Hi-C) reveal a ‘Red Queen conflict’, with blunt DSB (DSB).');
+  assert.equal(spokenForm('Conserved across bacteria.1,2 Predicted earlier in Corynebacterineae5. Complexed with Cascade18. Also pAgos9,10 and Drosha76–78,121.'),
+    'Conserved across bacteria. Predicted earlier in Corynebacterineae. Complexed with Cascade. Also pAgos and Drosha.');
+  assert.equal(spokenForm('Antiviral defence systems¹² and pathways¹–³ are widespread 12, 13.'),
+    'Antiviral defence systems and pathways are widespread.');
+  // Scientific identifiers, enumerations, chains, chemicals, units, and countable ranges must stay intact!
+  assert.equal(spokenForm('One ZorB D26 is engaged with ZorA(3) via Ca(OH)2 and Mg²⁺ over 4000 Å² at 10⁻³ M.'),
+    'One ZorB D26 is engaged with ZorA(3) via Ca(OH)2 and Mg²⁺ over 4000 Å² at 10⁻³ M.');
+  assert.equal(spokenForm('We used (1) transposon screens and (2) mutagenesis across cycles 2–4 and 5,448 atoms.'),
+    'We used (1) transposon screens and (2) mutagenesis across cycles 2–4 and 5,448 atoms.');
+  assert.equal(spokenForm('AlphaFold3 models of SMC1–6 complexes with FM4-64 dye.'),
+    'AlphaFold3 models of SMC1–6 complexes with FM4-64 dye.');
+  assert.equal(spokenForm('E complex consists of Cas5, Cas6, Cas7, and Cas8 with 5 times Csx26, 1 times Cas5.'),
+    'E complex consists of Cas5, Cas6, Cas7, and Cas8 with 5 times Csx26, 1 times Cas5.');
+  assert.equal(spokenForm('10 micromolar Zn(OAc)2 and 5 millimolar Mg(Ac)2 in ggplot2 with log2 fold change.'),
+    '10 micromolar Zn(OAc)2 and 5 millimolar Mg(Ac)2 in ggplot2 with log2 fold change.');
+  assert.equal(spokenForm('residues localize to patches 1, 3, and 4, and spacers 1, 2, or 4, adding 30,30 -cGAMP.'),
+    'residues localize to patches 1, 3, and 4, and spacers 1, 2, or 4, adding 30,30 -cGAMP.');
+  assert.equal(spokenForm('(2) Incubate on ice at a recognition site (7,10).'),
+    '(2) Incubate on ice at a recognition site.');
+});
+
+test('Nature mid-paper Online content and bare reference-number columns are skipped until Methods restarts', () => {
+  const raw = [
+    'Introduction', '',
+    'Phages infect bacteria across all ecosystems.', '',
+    'Online content Any methods, additional references and reporting summaries are available at a DOI.', '',
+    '1.\n2.\n3.', '',
+    'Bainton, R. J. et al. Tn7 transposition. Cell 72, 931-943 (1993).', '',
+    'Methods', '',
+    'Plasmids were constructed by Gibson assembly.'
+  ].join('\n');
+  const paper = readable(raw, {title: ''});
+  const said = units(paper).map(u => u.spoken).join(' ');
+  assert.match(said, /Phages infect bacteria/);
+  assert.match(said, /Plasmids were constructed/);
+  assert.ok(!/Online content|Bainton|\b1\.\b/.test(said), 'un-headed Nature ref block excluded from body');
+});

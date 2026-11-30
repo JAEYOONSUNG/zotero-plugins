@@ -449,18 +449,30 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
      says it when the one before it is done, and the player above queues the next sentence the
      moment the current one starts. Without a queue here, each of those would move the element and
      the file would jump to the end. */
-  let queue = [], playing = null, epoch = 0, watching = false;
+  let queue = [], playing = null, epoch = 0, watching = false, mutedForSeek = false;
 
+  const muteSeek = on => {
+    try {
+      if (on && !mutedForSeek && !audio.muted) { audio.muted = true; mutedForSeek = true; }
+      else if (!on && mutedForSeek) { audio.muted = false; mutedForSeek = false; }
+    } catch (_) {}
+  };
   const endOf = i => {
     const mark = list[i];
     if (!mark) return Infinity;
+    const ownEnd = Number(mark.at) + Number(mark.seconds || 0);
     const next = list[i + 1];
-    // Up to the next sentence, so the pause after this one belongs to it and nothing is clipped.
-    return Number.isFinite(Number(next && next.at)) ? Number(next.at) : Number(mark.at) + Number(mark.seconds || 0);
+    const nextAt = Number(next && next.at);
+    // Up to the next sentence when it follows straight on, so the pause after this one belongs to it
+    // and nothing is clipped. If marks in between were filtered out (e.g. a reference block), stop at
+    // this mark's own end so the player jumps across the skipped stretch instead of playing it.
+    if (Number.isFinite(nextAt) && nextAt >= ownEnd - 0.05 && nextAt <= ownEnd + 1.5) return nextAt;
+    return ownEnd;
   };
   function finish(how, reason) {
     const done = playing;
     playing = null;
+    muteSeek(false);
     if (!done) return;
     if (how === 'end') done.onend && done.onend();
     else done.onerror && done.onerror(reason || 'audio-failed');
@@ -472,7 +484,7 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
     const mark = list[item.at];
     if (!mark) { item.onerror && item.onerror('no-such-sentence'); pump(); return; }
     const begin = Number(mark.at) || 0, until = endOf(item.at);
-    let settling = false;
+    let settling = false, seekFrom = 0;
     try {
       audio.playbackRate = item.rate || 1;
       audio.volume = Math.min(1, Math.max(0, Number(item.volume) || 0));
@@ -484,31 +496,55 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
       const inside = item.continues && now >= begin - 0.08 && now < until - 0.05;
       // A seek of less than a frame is no seek: it would restart the sentence being played.
       if (!inside && Math.abs(now - begin) > 0.08) {
+        seekFrom = now;
         audio.currentTime = begin;
         settling = true;
-        /* An element that does not yet know how long the file is ignores a seek outright, and the
-           paper then starts from its first words rather than the sentence asked for. Ask again the
-           moment it knows. */
-        if (audio.readyState === 0 && typeof audio.addEventListener === 'function') {
-          audio.addEventListener('loadedmetadata', () => {
-            if (playing && playing.at === item.at && playing.settling) { try { audio.currentTime = begin; } catch (_) {} }
-          }, {once: true});
-        }
+        // On iOS Safari, a streamed element often ignores currentTime before play() or metadata,
+        // and would audibly read the opening seconds of the paper while settling. Keep it muted
+        // until the clock actually lands inside the target sentence.
+        if (begin > 0.5 && Math.abs((Number(audio.currentTime) || 0) - begin) > 0.5) muteSeek(true);
       }
     } catch (_) {}
-    playing = {...item, begin, until, settling, waited: 0, tries: 0};
+    playing = {...item, begin, until, settling, seekFrom, waited: 0, tries: 0};
     const mine = epoch;
     const started = audio.play();
-    if (started && typeof started.then === 'function') started.catch(error => { if (mine === epoch) finish('error', String(error && error.name || 'audio-failed')); });
+    if (started && typeof started.then === 'function') {
+      started.then(() => {
+        if (mine !== epoch || !playing || !playing.settling) return;
+        const cur = Number(audio.currentTime) || 0;
+        if (!audio.seeking && !landed(cur)) {
+          try { audio.currentTime = playing.begin; } catch (_) {}
+        }
+      }).catch(error => { if (mine === epoch) finish('error', String(error && error.name || 'audio-failed')); });
+    }
     item.onstart && item.onstart();
   }
   /* How many times the clock may say the file is somewhere else before the seek is asked for again:
      about five seconds of an element that reports four times a second. */
   const SETTLE_TICKS = 20;
-  const arrived = now => !!playing && now >= playing.begin - 0.25 && now < playing.until;
+  /* A backward seek leaves the clock ahead of `until` until it lands, so it must enter [begin, until).
+     A forward seek starts behind `begin`, so any clock >= begin (even right past a very short mark)
+     proves the seek landed and must not hang waiting for `now < until`. */
+  const landed = now => !!playing && now >= playing.begin - 0.25 && (playing.seekFrom < playing.begin || now < playing.until);
+  function nudgeSeek() {
+    if (!playing || !playing.settling) return;
+    const cur = Number(audio.currentTime) || 0;
+    if (!audio.seeking && landed(cur)) {
+      playing.settling = false; playing.waited = 0; muteSeek(false);
+      if (cur >= playing.until - 0.02) finish('end');
+      return;
+    }
+    if (audio.seeking) return;
+    try { audio.currentTime = playing.begin; } catch (_) {}
+  }
   function watch() {
     if (watching) return;
     watching = true;
+    /* An element that does not yet know its duration — or iOS WebKit resetting currentTime to 0
+       until canplay/playing — drops an early seek. Re-apply the target the moment seeking is ready. */
+    for (const ev of ['loadedmetadata', 'loadeddata', 'canplay', 'playing']) {
+      audio.addEventListener(ev, nudgeSeek);
+    }
     audio.addEventListener('timeupdate', () => {
       if (!playing || audio.paused) return;
       const now = Number(audio.currentTime) || 0;
@@ -519,20 +555,45 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
       if (playing.settling) {
         // Counted even while the element says it is still seeking: a seek that never lands must not
         // leave the paper silent for ever.
-        if (!audio.seeking && arrived(now)) { playing.settling = false; playing.waited = 0; return; }
-        if (++playing.waited <= SETTLE_TICKS) return;
+        if (!audio.seeking && landed(now)) {
+          playing.settling = false; playing.waited = 0; muteSeek(false);
+          if (now >= playing.until - 0.02) finish('end');
+          return;
+        }
+        playing.waited++;
+        // If iOS dropped the seek and is actively advancing near 0:00 (not seeking!), re-seek right away
+        // instead of letting the beginning of the paper play for 5 seconds.
+        const ready = audio.readyState === undefined || audio.readyState >= 1;
+        if (!audio.seeking && ready && now < playing.begin - 0.5 && (playing.waited === 1 || playing.waited === 3 || playing.waited === 6 || playing.waited === 12)) {
+          muteSeek(true);
+          try { audio.currentTime = playing.begin; } catch (_) {}
+          return;
+        }
+        if (playing.waited <= SETTLE_TICKS) return;
         playing.waited = 0;
-        if (playing.tries++) { finish('error', 'seek-failed'); return; }
+        if (playing.tries++) { muteSeek(false); finish('error', 'seek-failed'); return; }
         try { audio.currentTime = playing.begin; } catch (_) {}
         return;
       }
       if (audio.seeking) return;                     // sent somewhere and not there yet
+      // iOS Safari can silently reset a streamed audio element's clock back to 0 after backgrounding
+      // or a dropped connection. Catch it immediately rather than replaying the paper from the start.
+      if (playing.begin > 1.5 && now < playing.begin - 1.5) {
+        playing.settling = true; playing.seekFrom = now; playing.waited = 0; playing.tries = 0;
+        muteSeek(true);
+        try { audio.currentTime = playing.begin; } catch (_) {}
+        return;
+      }
       if (now >= playing.until - 0.02) finish('end');
     });
     // The element says when it has arrived; only believe it if it arrived where it was sent.
     audio.addEventListener('seeked', () => {
       if (!playing || !playing.settling) return;
-      if (arrived(Number(audio.currentTime) || 0)) { playing.settling = false; playing.waited = 0; }
+      const cur = Number(audio.currentTime) || 0;
+      if (landed(cur)) {
+        playing.settling = false; playing.waited = 0; muteSeek(false);
+        if (cur >= playing.until - 0.02) finish('end');
+      }
     });
     audio.addEventListener('ended', () => finish('end'));
     audio.addEventListener('error', () => finish('error'));
@@ -553,8 +614,37 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
        asking. An element that iOS paused while the app was away says so here, and the sentence
        is started again from its mark. */
     speaking() { try { return !!playing && !audio.paused && !audio.ended; } catch (_) { return false; } },
-    cancel() { epoch++; queue = []; playing = null; try { audio.pause(); } catch (_) {} },
-    pause() { try { audio.pause(); } catch (_) {} },
-    resume() { try { const p = audio.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {} }
+    cancel() { epoch++; queue = []; playing = null; muteSeek(false); try { audio.pause(); } catch (_) {} },
+    pause() { muteSeek(false); try { audio.pause(); } catch (_) {} },
+    resume() {
+      try {
+        const mine = epoch;
+        if (playing) {
+          const now = Number(audio.currentTime) || 0;
+          if (playing.begin > 0.5 && (now < playing.begin - 0.5 || now >= playing.until)) {
+            audio.currentTime = playing.begin;
+            const after = Number(audio.currentTime) || 0;
+            if (audio.seeking || Math.abs(after - playing.begin) > 0.25) {
+              playing.settling = true; playing.seekFrom = now; playing.waited = 0; playing.tries = 0;
+              muteSeek(true);
+            } else {
+              playing.settling = false; playing.waited = 0; muteSeek(false);
+            }
+          }
+        }
+        const p = audio.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (mine !== epoch || !playing || playing.begin <= 0.5) return;
+            const cur = Number(audio.currentTime) || 0;
+            if (!audio.seeking && cur < playing.begin - 0.5) {
+              playing.settling = true; playing.seekFrom = cur; playing.waited = 0; playing.tries = 0;
+              muteSeek(true);
+              try { audio.currentTime = playing.begin; } catch (_) {}
+            }
+          }).catch(() => {});
+        }
+      } catch (_) {}
+    }
   };
 }

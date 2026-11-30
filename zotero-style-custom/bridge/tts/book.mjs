@@ -27,7 +27,7 @@ export const BITRATE = 96000;         // AAC-LC mono: a paper hour is about 44 M
 
 /* Sentence ends, with the usual academic traps left alone: "et al.", "Fig. 3", "e.g.", initials,
    decimals and a citation's closing bracket after the stop. */
-const ABBREV = /\b(?:et al|e\.g|i\.e|cf|vs|approx|ca|Fig|Figs|Eq|Eqs|Tab|Ref|Refs|No|vol|pp|ed|eds|Dr|Prof|Mr|Mrs|Ms|St|Inc|Ltd|Co|Jr|Sr|[A-Z])\.$/;
+const ABBREV = /\b(?:et al|e\.g|i\.e|cf|vs|approx|ca|Fig|Figs|fig|figs|Eq|Eqs|eq|eqs|Tab|Ref|Refs|ref|refs|No|no|vol|pp|ed|eds|Dr|Prof|Mr|Mrs|Ms|St|Inc|Ltd|Co|Jr|Sr|[A-Z])\.$/;
 
 export function splitSentences(text) {
   const clean = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
@@ -70,6 +70,49 @@ export function breakLong(text, limit = MAX_PIECE) {
   return out.filter(Boolean);
 }
 
+/* Last-line defence against stray reference numbers reaching the voice when a caller hands over
+   text from an older or plain-text extraction: bare number-only sentences ("1.", "14.", "[12]")
+   are dropped outright, and leftover bracketed/glued citation numbers are stripped. */
+const BAKE_CITE_CHEM = /^(?:OH|CN|NH\d|CH\d|H\dO|PO\d|SO\d|NO\d|CO\d|OAc|Ac|OEt|OMe|Ph|Me|Et|Pr|Bu|d?[ACGTU]|Fe|Mg|Ca|Zn|Cu|Mn|Na|Cl)$/;
+const BAKE_CITE_METAL = /\b(?:H|Li|Be|B|C|N|O|F|Na|Mg|Al|Si|P|S|Cl|K|Ca|Ti|V|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|As|Se|Br|Rb|Sr|Y|Zr|Mo|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|I|Cs|Ba|La|Ce|Gd|Yb|W|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|U)$/;
+const BAKE_CITE_KEEP = new Set(['figure', 'figures', 'fig', 'figs', 'table', 'tables', 'tab', 'panel',
+  'panels', 'lane', 'lanes', 'eq', 'eqn', 'equation', 'equations', 'ref', 'refs', 'reference',
+  'references', 'movie', 'video', 'supplementary', 'extended', 'vol', 'no', 'pp', 'ver', 'ch', 'sec',
+  'log', 'ggplot', 'minimap', 'bowtie', 'deseq', 'hisat', 'mmseqs', 'sniffles', 'cas', 'macs', 'meme']);
+const BAKE_UNIT_NEXT = /^\s*(?:mM|[µμu]M|nM|pM|M\b|ml|[µμu]l|mg|[µμu]g|nm|[µμu]m|mm|cm|kDa|Da|bp|kb|Mb|hours?|minutes?|seconds?|%)/i;
+const BAKE_PAREN_PREV_MULTI = /(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no)\.?|[=<>\u00B1\u00D7])\s*$/i;
+const BAKE_PAREN_PREV = /(?:\b(?:fig|figs|figure|figures|eq|eqs|eqn|equation|equations|table|tables|tab|step|steps|ref|refs|lane|lanes|panel|panels|section|chapter|no|row|rows|column|columns|group|groups|type|types|class|classes|phase|stage|state|chain|cluster|model|box|case|item|part|version|level|grade|rank|trial|round|cycle|repeat|copy|copies|site|sites|band|peak|fraction|well|plate|sample|replicate|experiment|condition|set|pool|pair|clade|day|hour|week|month|year|n|p|k|m|t|r|z|f|df)\.?|[=<>\u00B1\u00D7])\s*$/i;
+export function sanitizeForBake(text) {
+  let s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  if (!s || !/\p{L}/u.test(s)) return '';
+  const singles = [];
+  for (const m of s.matchAll(/\s+\(\s*(\d{1,2})\s*\)/g)) singles.push(Number(m[1]));
+  const enumerated = singles.includes(1) && singles.includes(2);
+  s = s.replace(/\s+\(\s*(\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*)\s*\)/g, (all, nums, at, whole) => {
+    const before = whole.slice(0, at);
+    const single = /^\d{1,2}$/.test(nums);
+    if (!before.trim() || (single ? BAKE_PAREN_PREV : BAKE_PAREN_PREV_MULTI).test(before)) return all;
+    if (enumerated && /^\d$/.test(nums)) return all;
+    return '';
+  });
+  s = s.replace(/\s*\[\s*\d{1,3}(?:\s*[,–—-]\s*\d{1,3})*\s*\]/g, (all, at, whole) => BAKE_PAREN_PREV.test(whole.slice(0, at)) ? all : '');
+  s = s.replace(/([)\]"”’])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/g, (all, close, digits, at, whole) => {
+    if (close === ')' && /^\d{1,2}$/.test(digits)) {
+      const open = whole.lastIndexOf('(', at);
+      if (open >= 0 && (BAKE_CITE_CHEM.test(whole.slice(open + 1, at).trim()) || BAKE_CITE_METAL.test(whole.slice(0, open)))) return all;
+    }
+    return close;
+  });
+  s = s.replace(/((?:\p{L}{2,}|[)\]"”’]))([.,;])(\d{1,3}(?:\s?[,–—-]\s?\d{1,3})*)(?=[\s.,;:!?)\]]|$)/gu, (all, lead, punct, digits, at, whole) => {
+    if (punct === '.' && BAKE_CITE_KEEP.has(lead.toLowerCase())) return all;
+    if (punct === '.' && /^\d{1,2}$/.test(digits) && BAKE_UNIT_NEXT.test(whole.slice(at + all.length))) return all;
+    return lead + punct;
+  });
+  s = s.replace(/\b([a-z]{3,})(\d{1,3})(?=[\s.,;:!?)\]]|$)/g, (all, w) => BAKE_CITE_KEEP.has(w) ? all : w);
+  s = s.replace(/\s+([.,;:!?)\]])/g, '$1').replace(/\(\s*\)/g, '').replace(/\s{2,}/g, ' ').trim();
+  return /\p{L}/u.test(s) ? s : '';
+}
+
 /* chapters: [{title, text}] -> the pieces to synthesise, in order, each knowing its chapter and
    whether a sentence ended with it (so the gaps go in the right places). A chapter's title is spoken
    first, as its own piece, which is also what the chapter mark points at. */
@@ -77,7 +120,7 @@ export function plan(chapters, limit = MAX_PIECE) {
   const out = [];
   (Array.isArray(chapters) ? chapters : []).forEach((chapter, index) => {
     const title = String(chapter && chapter.title || '').replace(/\s+/g, ' ').trim();
-    const sentences = splitSentences(chapter && chapter.text);
+    const sentences = splitSentences(chapter && chapter.text).map(sanitizeForBake).filter(Boolean);
     if (!title && !sentences.length) return;
     const opens = out.length;
     if (title) out.push({chapter: index, text: title, heading: true, ends: true, head: true});

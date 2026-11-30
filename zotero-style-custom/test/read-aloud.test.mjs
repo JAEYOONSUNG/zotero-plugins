@@ -689,3 +689,18 @@ test('two presses in the same breath start the sentence once; changing the voice
  p.play();
  assert.equal(engine.log.filter(l=>l[0]==='speak').length,4,'and once it is sounding, play starts it over as before');
 });
+
+test('inline citation numbers after parens, quotes, punctuation, and Science single-digit brackets are stripped cleanly',()=>{
+ const S=t=>RA.speechText(t,'en');
+ assert.equal(S('Many enzymes belong to the most abundant gene family in nature (2), and act as wRNA (9).'),
+  'Many enzymes belong to the most abundant gene family in nature, and act as wRNA.');
+ assert.equal(S('antiviral defence system (CBASS)3 and chromosome capture (3C/Hi-C)36 reveal a ‘Red Queen conflict’5, with blunt DSB (DSB)13.'),
+  'antiviral defence system (CBASS) and chromosome capture (3C/Hi-C) reveal a ‘Red Queen conflict’, with blunt DSB (DSB).');
+ assert.equal(S('Conserved across bacteria.1,2 Predicted earlier in Corynebacterineae5. Complexed with Cascade18. Also pAgos9,10 and bacteria 12, 13.'),
+  'Conserved across bacteria. Predicted earlier in Corynebacterineae. Complexed with Cascade. Also pAgos and bacteria.');
+ assert.equal(S('One ZorB D26 is engaged with ZorA(3) via Ca(OH)2, using (1) screens and (2) mutagenesis.'),
+  'One ZorB D26 is engaged with ZorA(3) via Ca(OH)2, using (1) screens and (2) mutagenesis.');
+ const st=RA.plainTextStructure('Introduction\n\nPhages infect cells.\n\nOnline content Any methods, additional references are at a DOI.\n\n1.\n2.\n3.\n\nMethods\n\nCells were grown.');
+ const body=st.sections.flatMap(sec=>sec.paragraphs.flatMap(p=>p.sentences.map(s=>s.text)));
+ assert.deepEqual(body,['Phages infect cells.','Cells were grown.']);
+});

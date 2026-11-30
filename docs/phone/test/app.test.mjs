@@ -4555,3 +4555,124 @@ test('polluted line-numbered titles are cleaned, confirmed via Crossref/fulltext
     'https://doi.org/10.64898/2026.09.23.753747'
   ]);
 });
+
+test('구운 오디오북을 중간에 나갔다 다시 들어와도 초반부로 돌아가지 않고 정확히 듣던 문장부터 이어진다', async () => {
+  const sixMarks = {
+    title: 'Retron Septu defence', seconds: 30, audio: 'Retron Septu defence.m4b',
+    chapters: [{chapter: 0, at: 0, title: 'Introduction'}],
+    marks: [
+      {at: 0, seconds: 4, chapter: 0, text: 'First baked sentence.'},
+      {at: 4.2, seconds: 4, chapter: 0, text: 'Second baked sentence.'},
+      {at: 8.4, seconds: 4, chapter: 0, text: 'Third baked sentence.'},
+      {at: 12.6, seconds: 4, chapter: 0, text: 'Fourth baked sentence.'},
+      {at: 16.8, seconds: 4, chapter: 0, text: 'Fifth baked sentence.'},
+      {at: 21.0, seconds: 4, chapter: 0, text: 'Sixth baked sentence.'}
+    ]
+  };
+  // Deliberately give Zotero fulltext a DIFFERENT sentence count (18 sentences vs 6 baked marks!)
+  // Previously, reopening loaded raw 18 sentences at index 4 (22%) and placeAcross shrank it to 1 -> 0!
+  const longFulltext = 'Introduction\n\n' + Array.from({length: 18}, (_, i) => `Long raw Zotero sentence number ${i + 1} with enough words to be read.`).join(' ');
+  const {open} = await openListening({dropbox: bakedDropbox({marks: sixMarks}), fulltext: longFulltext});
+  await open.settle();
+  const itemKey = open.storage.get('np.last');
+
+  // Jump to mark 4 (Fifth baked sentence, at=16.8s) and play it
+  const sents = () => [...open.document.querySelectorAll('#listen .sent')];
+  sents()[4].dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle();
+  assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, 'Fifth baked sentence.');
+
+  // Leave the listening screen and reopen it 3 times in a row — must stay pinned to mark 4 every time!
+  for (let round = 0; round < 3; round++) {
+    open.document.getElementById('listen-back').dispatchEvent(new open.window.Event('click'));
+    await open.settle();
+    open.document.querySelector('#detail .listen-start').dispatchEvent(new open.window.Event('click'));
+    await open.settle();
+    await open.settle();
+    assert.equal(
+      open.document.querySelector('#listen .sent[aria-current="true"]').textContent,
+      'Fifth baked sentence.',
+      `reopen #${round + 1} must resume exact baked mark 4 instead of shrinking toward start`
+    );
+  }
+  // Pressing play resumes directly at 16.8s, not 0s
+  open.document.getElementById('listen-play').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(open.audios.at(-1).currentTime, 16.8);
+
+  // Also test v38 migration: only np.at + np.pct stored (no np.baked.at yet) — still lands on mark 4!
+  const storedV38 = {};
+  storedV38['np.at.' + itemKey] = '4';
+  storedV38['np.pct.' + itemKey] = '80';
+  const migrated = await openListening({dropbox: bakedDropbox({marks: sixMarks}), fulltext: longFulltext, stored: storedV38});
+  await migrated.open.settle();
+  assert.equal(
+    migrated.open.document.querySelector('#listen .sent[aria-current="true"]').textContent,
+    'Fifth baked sentence.',
+    'v38 np.at+np.pct migrates directly to mark 4 without shrinking through raw fulltext'
+  );
+});
+
+test('구운 파일 중간의 Nature 레퍼런스 숫자 열(1. 2. 3...)과 참고문헌 블록은 건너뛰고 Methods부터 이어 읽는다', async () => {
+  const {bakedParts} = await import('../app.js');
+  const natureBaked = {
+    chapters: [{chapter: 0, at: 0, title: ''}, {chapter: 1, at: 5, title: '본문'}],
+    marks: [
+      {at: 0, seconds: 4, chapter: 0, text: 'Selective TnsC recruitment.'},
+      {at: 5, seconds: 6, chapter: 1, text: 'Rational engineering of CRISPR-Cas9 enabled high-fidelity genome editors.'},
+      {at: 12, seconds: 8, chapter: 1, text: 'Online content Any methods, additional references and reporting summaries are available at a DOI.'},
+      {at: 21, seconds: 0.7, chapter: 1, text: '1.'},
+      {at: 22, seconds: 0.7, chapter: 1, text: '2.'},
+      {at: 23, seconds: 0.7, chapter: 1, text: '3.'},
+      {at: 24, seconds: 10, chapter: 1, text: 'Bainton, R. J., Kubo, K. M., Feng, J. & Craig, N. L. Tn7 transposition.'},
+      {at: 35, seconds: 3, chapter: 1, text: 'Cell 72, 931 to 943.'},
+      {at: 39, seconds: 6, chapter: 1, text: 'Strecker, J. et al RNA-guided DNA insertion with CRISPR-associated transposases.'},
+      {at: 46, seconds: 0.6, chapter: 1, text: 'Nat.'},
+      {at: 47, seconds: 0.6, chapter: 1, text: 'Rev.'},
+      {at: 48, seconds: 2.5, chapter: 1, text: '13, 722 to 736.'},
+      {at: 52, seconds: 8, chapter: 1, text: 'Methods Plasmid construction All V. cholerae constructs were subcloned.'},
+      {at: 61, seconds: 5, chapter: 1, text: '8.'},
+      {at: 67, seconds: 8, chapter: 1, text: 'When two REase genes are present, enzymes are designated Type IA, Type IB, Type IC, and Type ID.'}
+    ]
+  };
+  const body = bakedParts(natureBaked, null, {references: false});
+  const texts = body.units.map(u => u.text);
+  assert.ok(texts.includes('Rational engineering of CRISPR-Cas9 enabled high-fidelity genome editors.'));
+  assert.ok(texts.includes('Methods Plasmid construction All V. cholerae constructs were subcloned.'), 'Methods restarts cleanly');
+  assert.ok(texts.includes('When two REase genes are present, enzymes are designated Type IA, Type IB, Type IC, and Type ID.'), 'Type IA..ID body sentence is not falsely flagged');
+  assert.ok(!texts.includes('1.') && !texts.includes('2.') && !texts.includes('3.'), 'bare reference-number run skipped');
+  assert.ok(!texts.some(t => /Bainton|Strecker|Cell 72|Online content|Nat\.|13, 722/.test(t)), 'split Nature references skipped');
+
+  // Garbled custom-encoded figure-axis marks are also filtered out
+  const garbled = bakedParts({
+    chapters: [{chapter: 0, at: 0, title: ''}],
+    marks: [
+      {at: 0, seconds: 3, chapter: 0, text: 'Valid sentence here.'},
+      {at: 3.2, seconds: 0.4, chapter: 0, text: '.'},
+      {at: 3.8, seconds: 2.0, chapter: 0, text: ", (, 7, ' / ((0 9 & < + 6 / 7:."},
+      {at: 6.0, seconds: 3, chapter: 0, text: 'Next valid sentence.'}
+    ]
+  });
+  assert.deepEqual(garbled.units.map(u => u.text), ['Valid sentence here.', 'Next valid sentence.']);
+});
+
+test('Zotero 본문 색인이 없어도 Dropbox에 구운 파일이 있으면 바로 열리고 이전 위치에서 이어진다', async () => {
+  const fourMarks = {
+    title: 'Retron Septu defence', seconds: 20, audio: 'Retron Septu defence.m4b',
+    chapters: [{chapter: 0, at: 0, title: 'Introduction'}],
+    marks: [
+      {at: 0, seconds: 4, chapter: 0, text: 'Mark zero.'},
+      {at: 4.2, seconds: 4, chapter: 0, text: 'Mark one.'},
+      {at: 8.4, seconds: 4, chapter: 0, text: 'Mark two.'},
+      {at: 12.6, seconds: 4, chapter: 0, text: 'Mark three.'}
+    ]
+  };
+  const dropbox = bakedDropbox({marks: fourMarks});
+  const stored = {'np.baked.at.AAA': JSON.stringify({i: 2, t: 8.4, n: 4})};
+  const {open} = await openListening({dropbox, fulltext: null, abstract: '', stored});
+  await open.settle();
+  await open.settle();
+  const sents = [...open.document.querySelectorAll('#listen .sent')].map(n => n.textContent);
+  assert.deepEqual(sents, ['Mark zero.', 'Mark one.', 'Mark two.', 'Mark three.']);
+  assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, 'Mark two.');
+});

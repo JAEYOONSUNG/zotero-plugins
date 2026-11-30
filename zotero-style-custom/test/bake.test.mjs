@@ -587,3 +587,14 @@ test('a bake cancelled while it stands aside ends as cancelled, not as a file', 
   assert.equal(done.state, 'cancelled');
   assert.equal(done.file, null);
 });
+
+test('plan drops bare reference numbers (1. 2. 3.) and strips residual inline citations before baking', () => {
+  const pieces = B.plan([
+    {title: 'Results', text: '1. 2. 3. Defence system (CBASS)3 acts in nature (2), with Ca(OH)2 and ZorA(3). Conserved across bacteria.1,2'}
+  ]);
+  assert.deepEqual(pieces.map(p => p.text), [
+    'Results',
+    'Defence system (CBASS) acts in nature, with Ca(OH)2 and ZorA(3).',
+    'Conserved across bacteria.'
+  ]);
+});
