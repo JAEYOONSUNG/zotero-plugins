@@ -840,3 +840,81 @@ test('gapless playback: no extra audio.play() across boundaries, no pre-seek dou
   assert.deepEqual(seeks, [7.1]);
   assert.equal(audio.played, 2, 'exactly one play() after seeking to mark 3, never pre-seek resume()');
 });
+
+test('premature mid-sentence ended recovers in place instead of skipping the rest of the sentence', () => {
+  const audio = fakeAudio();
+  audio.duration = 5622;
+  const marks = [{at: 0, seconds: 10}, {at: 10.2, seconds: 12}, {at: 22.4, seconds: 8}];
+  const voice = bakedVoice({audio, marks});
+  const player = makePlayer({engine: voice, rate: 1});
+  player.load(units('Sentence zero.', 'Sentence one.', 'Sentence two.'));
+  player.play(0);
+  // Advance only 20% into sentence 0 (2.0s of 10.2s), then iOS fires a premature 'ended'!
+  audio.to(2.0);
+  audio.fire('ended');
+  assert.equal(player.state().index, 0, 'did NOT skip to sentence 1 at 20%');
+  assert.equal(player.state().status, 'playing');
+  assert.equal(audio.currentTime, 2.0, 'resumed from where the drop happened');
+  // Now finish sentence 0 normally -> advances cleanly to sentence 1.
+  audio.to(10.2);
+  assert.equal(player.state().index, 1, 'advanced only after 100% of sentence 0 finished');
+  // True end-of-file on the last sentence still finishes the paper.
+  player.seek(2);
+  audio.to(30.0);
+  audio.fire('ended');
+  assert.equal(player.state().status, 'done');
+});
+
+test('bounded landed() rejects bogus clock jumps far past until, live setRate never restarts, and dispose detaches listeners', () => {
+  const audio = fakeAudio();
+  const listeners = new Map();
+  audio.addEventListener = (ev, fn) => {
+    if (!listeners.has(ev)) listeners.set(ev, new Set());
+    listeners.get(ev).add(fn);
+  };
+  audio.removeEventListener = (ev, fn) => { listeners.get(ev)?.delete(fn); };
+  audio.fire = ev => { for (const fn of [...(listeners.get(ev) || [])]) fn(); };
+  let rateWrites = 0, heldRate = 1;
+  Object.defineProperty(audio, 'playbackRate', {
+    get() { return heldRate; },
+    set(v) { rateWrites++; heldRate = v; },
+    configurable: true
+  });
+
+  const marks = [{at: 0, seconds: 5}, {at: 100, seconds: 10}, {at: 110.2, seconds: 8}];
+  const voice = bakedVoice({audio, marks});
+  const player = makePlayer({engine: voice, rate: 1});
+  player.load(units('Intro.', 'Mid.', 'Next.'));
+
+  // Forward seek from 0 to 100, but a wild bogus clock spike reports 500 before landing at 100:
+  let heldTime = 0, allowSeek = false;
+  Object.defineProperty(audio, 'currentTime', {
+    get() { return heldTime; },
+    set(v) { if (allowSeek) heldTime = v; },
+    configurable: true
+  });
+  audio.to = s => { heldTime = s; audio.fire('timeupdate'); };
+  player.play(1);
+  audio.to(500); // way past until (110.2) — must NOT pass landed() and skip to index 2!
+  assert.equal(player.state().index, 1, 'bogus forward clock spike did not skip sentence 1');
+  allowSeek = true;
+  audio.to(100.1);
+  assert.equal(player.state().index, 1);
+
+  // Live setRate on bakedVoice changes speed without restarting/re-seeking or dropping queued speed:
+  const playedBefore = audio.played;
+  player.setRate(1.5);
+  assert.equal(audio.playbackRate, 1.5);
+  assert.equal(audio.defaultPlaybackRate, 1.5);
+  assert.equal(audio.played, playedBefore, 'setRate did not restart the sentence');
+  const writesAt15 = rateWrites;
+  audio.to(110.2);
+  assert.equal(player.state().index, 2, 'crossed cleanly to sentence 2');
+  assert.equal(audio.playbackRate, 1.5, 'queued sentence kept the live 1.5x speed');
+  assert.equal(rateWrites, writesAt15, 'no redundant playbackRate write across sentence boundary');
+
+  // dispose() removes every listener from the audio element:
+  voice.dispose();
+  const remaining = [...listeners.values()].reduce((n, set) => n + set.size, 0);
+  assert.equal(remaining, 0, 'all audio listeners detached cleanly on dispose');
+});

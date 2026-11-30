@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v40';
+export const BUILD = 'nonmun-v41';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', page: 'np.page.',
               pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
@@ -3172,10 +3172,17 @@ function bakedEngine(found, marks) {
   /* One file, and a voice over whichever of its sentences are being read: leaving the reference
      list out changes which sentences those are, and the voice has to be told, because what the
      player calls sentence n is a place in this file. */
+  let active = null;
+  const makeVoice = (list = at) => {
+    if (active && active.dispose) active.dispose();
+    active = bakedVoice({audio, marks: list});
+    return active;
+  };
   return {url, audio, path: (found && found.path) || '', streamed: !bytes, createdAt: Date.now(),
-          marks: at, names: named, engine: bakedVoice({audio, marks: at}),
-          voice: (list = at) => bakedVoice({audio, marks: list}),
-          release() { try { audio.pause(); } catch (_) {} if (mine) { try { URL.revokeObjectURL(mine); } catch (_) {} } }};
+          marks: at, names: named,
+          voice: makeVoice,
+          trace() { return active && active.trace ? active.trace() : []; },
+          release() { if (active && active.dispose) active.dispose(); active = null; try { audio.pause(); } catch (_) {} if (mine) { try { URL.revokeObjectURL(mine); } catch (_) {} } }};
 }
 /* The names the baker gave the chapters, by number, so the transcript can say which part of the
    paper a sentence is in. The sidecar numbers each sentence's chapter rather than naming it. */
