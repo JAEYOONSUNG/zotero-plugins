@@ -50,7 +50,16 @@ test('each order does what it says, and ties fall back to the newest addition', 
   assert.deepEqual(sortRows(LIB, 'rating').map(p => p.key), ['A', 'B', 'C']);
   // Korean collation puts Hangul before the Latin alphabet; that is the order a Korean reader expects.
   assert.deepEqual(sortRows(LIB, 'title').map(p => p.key), ['B', 'A', 'C']);
-  assert.equal(SORTS.length, 6);
+  assert.equal(SORTS.length, 8);
+  assert.deepEqual(SORTS.slice(6), [['jif', 'JIF'], ['cited', '인용']]);
+  const facts = {A: {jif: 44.7, cited: 120}, B: {jif: 64.8, cited: 1200}};
+  assert.deepEqual(sortRows(LIB, 'jif', {factsFor: k => facts[k]}).map(p => p.key), ['B', 'A', 'C']);
+  assert.deepEqual(sortRows(LIB, 'jif', {factsFor: k => facts[k], dir: 'asc'}).map(p => p.key), ['A', 'B', 'C'],
+    'missing JIF stays at the bottom even when ascending');
+  assert.deepEqual(sortRows(LIB, 'cited', {factsFor: k => facts[k]}).map(p => p.key), ['B', 'A', 'C']);
+  assert.equal(groupOf(LIB[2], 'jif', {factsFor: k => facts[k]}), 'JIF 없음');
+  assert.equal(groupOf(LIB[1], 'cited', {factsFor: k => facts[k]}), '인용 1,000+');
+  assert.equal(groupOf(LIB[2], 'cited', {factsFor: k => facts[k]}), '인용 없음');
   // Papers opened lately come first; the ones never opened keep the order they were added in.
   const seen = {A: 0, B: 500, C: 100};
   assert.deepEqual(sortRows(LIB, 'seen', {seenAt: key => seen[key]}).map(p => p.key), ['B', 'C', 'A']);

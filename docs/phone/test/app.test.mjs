@@ -535,7 +535,7 @@ test('the order can be changed, and it is remembered', async () => {
   button.dispatchEvent(new open.window.Event('click'));
   const rows = [...open.document.querySelectorAll('.menu.float .menu-row')];
   assert.deepEqual(rows.map(r => r.textContent.trim()),
-    ['최근 추가', '최근 본', '최근 변경', '연도', '별점', '제목'], 'every order is offered');
+    ['최근 추가', '최근 본', '최근 변경', '연도', '별점', '제목', 'JIF', '인용'], 'every order is offered');
   assert.equal(button.getAttribute('aria-expanded'), 'true');
   assert.equal(rows[0].getAttribute('aria-pressed'), 'true', 'with a tick against the one it is in');
   rows[5].dispatchEvent(new open.window.Event('click'));
@@ -4675,4 +4675,132 @@ test('Zotero 본문 색인이 없어도 Dropbox에 구운 파일이 있으면 �
   const sents = [...open.document.querySelectorAll('#listen .sent')].map(n => n.textContent);
   assert.deepEqual(sents, ['Mark zero.', 'Mark one.', 'Mark two.', 'Mark three.']);
   assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, 'Mark two.');
+});
+
+test('R1-R5: 맥 음성 필터, 정렬 방향 전환 필, 2슬롯 이어보기·닫기, 범위 선택', async () => {
+  const dropbox = bakedDropbox({has: ['/논문 음성/Retron Septu defence.m4b']});
+  const base = fakeServer();
+  const server = {
+    ...base,
+    fetchImpl: (url, init) => /dropboxapi\.com/.test(String(url)) ? dropbox.handle(String(url), init) : base.fetchImpl(url, init)
+  };
+  const open = await boot({
+    server,
+    stored: {
+      'np.user': '16265664', 'np.key': 'k'.repeat(24),
+      ...DROPBOX_LINKED,
+      'np.last': 'AAA', 'np.lastkind': 'listen', 'np.last.listen': 'AAA', 'np.last.listen.at': '2000', 'np.pct.AAA': '40',
+      'np.last.read': 'BBB', 'np.last.read.at': '1000', 'np.page.BBB': '5', 'np.of.BBB': '12'
+    }
+  });
+  await open.settle();
+  const doc = open.document;
+  // R3: dual-slot resume card shows primary + secondary row and dismisses cleanly
+  const card = doc.querySelector('#list .resume');
+  assert.ok(card, 'resume card renders');
+  assert.ok(card.querySelector('.resume-sub'), 'secondary resume row renders for 2nd paper');
+  card.querySelector('.resume-x').dispatchEvent(new open.window.Event('click'));
+  assert.equal(doc.querySelector('#list .resume'), null, 'dismiss removes resume card for session');
+
+  // R1: compound baked filter narrows to baked paper and shows count label
+  const bakedBtn = doc.getElementById('btn-baked');
+  assert.equal(bakedBtn.hidden, false);
+  bakedBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(bakedBtn.getAttribute('aria-pressed'), 'true');
+  assert.equal(doc.querySelectorAll('#list .row.paper').length, 1);
+  assert.match(doc.getElementById('count').textContent, /1편 · 맥 음성/);
+  bakedBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+
+  // R2: non-default sort shows active pill and tapping active sort flips direction
+  const sortBtn = doc.getElementById('btn-sort');
+  sortBtn.dispatchEvent(new open.window.Event('click'));
+  [...doc.querySelectorAll('.menu.float .menu-row')].find(r => r.textContent.trim() === '별점').dispatchEvent(new open.window.Event('click'));
+  assert.equal(sortBtn.classList.contains('sort-pill'), true);
+  assert.match(sortBtn.textContent, /별점.*↓/);
+  sortBtn.dispatchEvent(new open.window.Event('click'));
+  [...doc.querySelectorAll('.menu.float .menu-row')].find(r => r.textContent.trim() === '별점').dispatchEvent(new open.window.Event('click'));
+  assert.match(sortBtn.textContent, /별점.*↑/);
+});
+
+test('R6-R10: 메모 저장 시 주석 카드가 중복되지 않고 초안 복원·긴 저자 접기가 동작한다', async () => {
+  const manyAuthors = {
+    ...ITEMS[0],
+    data: {
+      ...ITEMS[0].data,
+      creators: [1, 2, 3, 4, 5].map(n => ({creatorType: 'author', lastName: `Author${n}`, firstName: 'A'}))
+    }
+  };
+  const server = fakeServer({
+    items: [manyAuthors],
+    children: [
+      {key: 'N1', data: {itemType: 'note', note: '<p>Saved memo</p>'}},
+      {key: 'A1', data: {itemType: 'annotation', annotationText: 'Key quote', annotationComment: 'My remark', annotationColor: '#ffd400', annotationPageLabel: '2', annotationSortIndex: '00002|00001'}}
+    ]
+  });
+  const open = await boot({server, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.draft.AAA': 'unfinished draft'}});
+  await open.settle();
+  const doc = open.document;
+  doc.querySelector('#list .row.paper').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(12);
+  // R7: >3 authors collapses with 외 N명 toggle
+  const byMore = doc.querySelector('#detail .by-more');
+  assert.ok(byMore && byMore.textContent === '외 2명');
+  byMore.dispatchEvent(new open.window.Event('click'));
+  assert.equal(doc.querySelector('#detail .by-more').textContent, '접기');
+  // R6: annotation comment renders beside quote
+  assert.equal(doc.querySelector('#detail .mark-comment').textContent, 'My remark');
+  // R10: draft restored from localStorage and cleared on save; R6: saving note does not duplicate 주석 card
+  const box = doc.querySelector('#detail textarea');
+  assert.equal(box.value, 'unfinished draft');
+  [...doc.querySelectorAll('#detail button')].find(b => b.textContent === '메모 저장').dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.equal(open.storage.get('np.draft.AAA'), undefined, 'draft cleared after save');
+  const markHeadings = [...doc.querySelectorAll('#detail h3')].filter(h => /주석/.test(h.textContent));
+  assert.equal(markHeadings.length, 1, '주석 card is updated in place, never duplicated');
+});
+
+test('R11-R15: skipTargetBy 클램프, 맥 음성 시 폰 목소리 숨김, 구간 퀵 스트립', async () => {
+  const {open} = await openListening({dropbox: bakedDropbox()});
+  await open.settle();
+  const {skipTargetBy} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const units = [0, 1, 2, 3].map(i => ({text: `Sentence ${i}.`}));
+  const marks = [{at: 0}, {at: 10}, {at: 20}, {at: 30}];
+  assert.equal(skipTargetBy(units, 0, 15, {rate: 1, marks}), 2, 'baked marks jump by exact seconds');
+  assert.equal(skipTargetBy(units, 3, 15, {rate: 1, marks}), 3, '+15s at end clamps cleanly');
+  assert.equal(skipTargetBy(units, 0, -15, {rate: 1, marks}), 0, '-15s at start clamps cleanly');
+  assert.equal(open.document.getElementById('listen-voice').hidden, true, 'phone voice picker hidden while Mac baked voice plays');
+  assert.equal(open.document.getElementById('listen-source').textContent, '맥 음성');
+});
+
+test('R26-R30: 컬렉션 전체 초기화·스코프 점 표시·설정 파괴적 동작 2단계 확인', async () => {
+  const open = await boot();
+  await open.settle();
+  const doc = open.document;
+  const colBtn = doc.getElementById('btn-collections');
+  assert.equal(colBtn.getAttribute('data-scoped'), null);
+  // Pick a tag -> data-scoped="on", then pick 전체 -> resets tag cleanly
+  colBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  [...doc.querySelectorAll('#collections .pick-chip')].find(c => /phage/.test(c.textContent)).dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(colBtn.getAttribute('data-scoped'), 'on');
+  colBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  doc.querySelector('#collections .row.nav').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.equal(colBtn.getAttribute('data-scoped'), null, '전체 resets active tag filter too');
+
+  // R28: destructive PDF 비우기 requires 2-step confirmation
+  doc.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  const clearBtn = [...doc.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === 'PDF 비우기');
+  clearBtn.dispatchEvent(new open.window.Event('click'));
+  const confirmBtn = doc.querySelector('#settings-body .set-confirm-row .set-go.bad');
+  assert.ok(confirmBtn, 'first tap arms inline confirmation instead of immediately wiping');
+  assert.match(confirmBtn.textContent, /확인/);
+  const cancelBtn = doc.querySelector('#settings-body .set-cancel');
+  cancelBtn.dispatchEvent(new open.window.Event('click'));
+  assert.equal(doc.querySelector('#settings-body .set-confirm-row'), null, 'cancel disarms confirmation');
 });

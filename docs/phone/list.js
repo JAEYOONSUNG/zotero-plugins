@@ -51,26 +51,51 @@ export const SORTS = [
   ['modified', '최근 변경'],
   ['year', '연도'],
   ['rating', '별점'],
-  ['title', '제목']
+  ['title', '제목'],
+  ['jif', 'JIF'],
+  ['cited', '인용']
 ];
+
+export const defaultSortDir = how => (how === 'title' ? 'asc' : 'desc');
 
 const yearOf = item => Number((String(item.data?.date || '').match(/\b(1[6-9]\d\d|20\d\d|21\d\d)\b/) || [])[1] || 0);
 const ratingOf = item => Number((String(item.data?.extra || '').match(/^\s*Rating:\s*([0-5])\s*$/im) || [])[1] || 0);
 const titleOf = item => fold(cleanPaperTitle(item.data?.title || ''));
 const when = (item, field) => String(item.data?.[field] || '');
+const numFact = (factsFor, key, field) => {
+  const f = factsFor ? factsFor(key) : null;
+  const n = Number(f && f[field]);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
 
 /* A sort always falls back to the most recently added, so two papers of the same year or the same
-   rating keep a stable and sensible order rather than whatever the array happened to hold. */
-export function sortRows(rows, how = 'added', {seenAt = () => 0} = {}) {
+   rating keep a stable and sensible order rather than whatever the array happened to hold.
+   Items without a value for partial signals (seen, year, rating, JIF, cited) stay at the bottom
+   even when the sort direction is flipped, so missing facts never flood the top of the list. */
+export function sortRows(rows, how = 'added', {seenAt = () => 0, factsFor = () => null, dir = ''} = {}) {
+  const way = dir === 'asc' || dir === 'desc' ? dir : defaultSortDir(how);
+  const flip = way === 'asc' ? -1 : 1;
   const recent = (a, b) => when(b, 'dateAdded').localeCompare(when(a, 'dateAdded'));
+  const cmpNum = get => (a, b) => {
+    const va = get(a), vb = get(b);
+    if (!va && !vb) return recent(a, b);
+    if (!va) return 1;
+    if (!vb) return -1;
+    return (vb - va) * flip || recent(a, b);
+  };
   const by = {
-    added: recent,
+    added: (a, b) => when(b, 'dateAdded').localeCompare(when(a, 'dateAdded')) * flip,
     // Papers never opened fall to the bottom together, in the order they were added.
-    seen: (a, b) => (seenAt(b.key) - seenAt(a.key)) || recent(a, b),
-    modified: (a, b) => when(b, 'dateModified').localeCompare(when(a, 'dateModified')) || recent(a, b),
-    year: (a, b) => yearOf(b) - yearOf(a) || recent(a, b),
-    rating: (a, b) => ratingOf(b) - ratingOf(a) || recent(a, b),
-    title: (a, b) => titleOf(a).localeCompare(titleOf(b), 'ko') || recent(a, b)
+    seen: cmpNum(item => seenAt(item.key) || 0),
+    modified: (a, b) => when(b, 'dateModified').localeCompare(when(a, 'dateModified')) * flip || recent(a, b),
+    year: cmpNum(yearOf),
+    rating: cmpNum(ratingOf),
+    title: (a, b) => {
+      const diff = titleOf(a).localeCompare(titleOf(b), 'ko');
+      return (way === 'desc' ? -diff : diff) || recent(a, b);
+    },
+    jif: cmpNum(item => numFact(factsFor, item.key, 'jif')),
+    cited: cmpNum(item => numFact(factsFor, item.key, 'cited'))
   };
   return rows.slice().sort(by[how] || by.added);
 }
@@ -100,13 +125,15 @@ export function familyOf(collections, key) {
 }
 
 /* The library narrowed to what is being looked at. The original array is never touched. */
-export function filterRows(items, {collection = '', collections = null, status = '', tag = '', q = '', statusOf} = {}) {
+export function filterRows(items, {collection = '', collections = null, status = '', tag = '', q = '', statusOf, minRating = 0, bakedOnly = false, isBaked = null} = {}) {
   const needles = words(q);
   const family = collections || (collection ? new Set([collection]) : null);
   let rows = items;
   if (family && family.size) rows = rows.filter(item => (item.data.collections || []).some(c => family.has(c)));
   if (status) rows = rows.filter(item => statusOf(item) === status);
   if (tag) rows = rows.filter(item => (item.data.tags || []).some(t => t.tag === tag));
+  if (minRating > 0) rows = rows.filter(item => ratingOf(item) >= minRating);
+  if (bakedOnly && typeof isBaked === 'function') rows = rows.filter(item => isBaked(item));
   if (needles.length) rows = rows.filter(item => matches(item, needles));
   return rows === items ? rows.slice() : rows;
 }
@@ -174,11 +201,19 @@ export function railLabel(group) {
   return text.length <= 2 ? text : '';
 }
 
-export function groupOf(item, how = 'added', {now = Date.now(), seenAt = () => 0} = {}) {
+export function groupOf(item, how = 'added', {now = Date.now(), seenAt = () => 0, factsFor = () => null} = {}) {
   if (how === 'year') { const year = yearOf(item); return year ? `${year}년` : '연도 모름'; }
   if (how === 'rating') { const n = ratingOf(item); return n ? '★'.repeat(n) : '별점 없음'; }
   if (how === 'title') return initialOf(item.data?.title);
   if (how === 'seen') return dayName(seenAt(item.key), now) || '아직 안 봄';
+  if (how === 'jif') {
+    const j = numFact(factsFor, item.key, 'jif');
+    return j >= 20 ? 'JIF 20+' : j >= 10 ? 'JIF 10–19' : j >= 5 ? 'JIF 5–9' : j > 0 ? 'JIF <5' : 'JIF 없음';
+  }
+  if (how === 'cited') {
+    const c = numFact(factsFor, item.key, 'cited');
+    return c >= 1000 ? '인용 1,000+' : c >= 100 ? '인용 100+' : c >= 10 ? '인용 10+' : c > 0 ? '인용 1–9' : '인용 없음';
+  }
   const at = Date.parse(when(item, how === 'modified' ? 'dateModified' : 'dateAdded'));
   return dayName(at, now) || '날짜 모름';
 }
