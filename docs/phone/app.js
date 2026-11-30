@@ -23,7 +23,7 @@ import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
         inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY} from './files.js';
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
-import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel,
+import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel, normalizeRun,
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words} from './list.js';
@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v42';
+export const BUILD = 'nonmun-v43';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -4286,7 +4286,7 @@ function paperTrouble(error) {
   offerArticleFallback();
 }
 
-const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 0, marks: [], text: [],
+const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 0, marks: [], localMarks: [], markHints: new Map(), text: [],
                // What the mark bar is showing, if anything: words held ('picked') or a mark tapped ('made').
                picked: null, tapped: null, mode: '',
                // Auto-converted mobile article reader ('read') vs original PDF ('pdf').
@@ -4380,7 +4380,9 @@ function leftPaper() {
   paper.jumpOrigin = null; clearTimeout(paper.jumpTimer); paper.jumpTimer = null; paper.activeJumpId = '';
   paper.jumpSettling = false; paper.jumpLandedTop = 0; paper.jumpLandedPage = 0;
   paper.finds = []; paper.findAt = -1; paper.findNeedle = '';
+  paper.localMarks = []; paper.markHints.clear();
   clearArticleHits();
+  unwrapArticleMarks();
   const finder = $('paper-finder');
   if (finder) { finder.hidden = true; finder.classList.remove('stepping'); }
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
@@ -4409,7 +4411,9 @@ async function openPaper(item, {at = 0} = {}) {
   paper.jumpOrigin = null; clearTimeout(paper.jumpTimer); paper.jumpTimer = null; paper.activeJumpId = '';
   paper.jumpSettling = false; paper.jumpLandedTop = 0; paper.jumpLandedPage = 0;
   paper.finds = []; paper.findAt = -1; paper.findNeedle = '';
+  paper.localMarks = []; paper.markHints.clear();
   clearArticleHits();
+  unwrapArticleMarks();
   const finder = $('paper-finder');
   if (finder) { finder.hidden = true; finder.classList.remove('stepping'); }
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
@@ -4497,7 +4501,7 @@ async function openPaper(item, {at = 0} = {}) {
     await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: paper.viewMode === 'read'});   // pdf.js takes the buffer over; the kept copy must survive
     paper.bytes = bytes;
     // The marks go on after the pages exist to put them on; they may have arrived while it loaded.
-    if (paper.marks.length) paper.viewer.setMarks(paper.marks);
+    if (paper.marks.length || paper.localMarks.length) syncPaperMarks();
     const back = paper.initialPage;
     if (paper.viewMode === 'pdf' && back > 1) paper.viewer.goto(back);
     // Extract figures, tables, references, outline & mobile-readable article asynchronously.
@@ -4747,7 +4751,7 @@ async function loadMarks(item) {
   const marks = rows.filter(row => row.data.itemType === 'annotation');
   if (!marks.length || paper.item !== item) return;
   paper.marks = marks;
-  if (paper.viewer) paper.viewer.setMarks(marks);
+  syncPaperMarks();
 }
 
 
@@ -4769,6 +4773,326 @@ const MARK_NAMES = [['yellow', '노랑'], ['red', '빨강'], ['green', '녹색']
                     ['purple', '보라'], ['magenta', '자홍'], ['orange', '주황'], ['gray', '회색']];
 const markKind = () => (KINDS.includes(localStorage.getItem(KEYS.markKind)) ? localStorage.getItem(KEYS.markKind) : 'highlight');
 const markColour = () => (isColour(localStorage.getItem(KEYS.markColour)) ? localStorage.getItem(KEYS.markColour) : DEFAULT_COLOUR);
+
+/* Merge server-persisted marks with optimistic / offline marks drawn in this session so both
+   PDF view and Mobile Article view always reflect the exact same set of highlights and underlines. */
+function allPaperMarks() {
+  const liveKeys = new Set(paper.marks.map(m => m.key).filter(Boolean));
+  const liveSorts = new Set(paper.marks.map(m => m.data && m.data.annotationSortIndex).filter(Boolean));
+  const locals = (paper.localMarks || []).filter(m => {
+    if (m.key && liveKeys.has(m.key)) return false;
+    const si = m.data && m.data.annotationSortIndex;
+    if (si && liveSorts.has(si)) return false;
+    return true;
+  });
+  return [
+    ...paper.marks.map(row => ({row, localIdx: -1})),
+    ...locals.map((row, idx) => ({row, localIdx: idx}))
+  ];
+}
+
+function syncPaperMarks() {
+  const combined = allPaperMarks().map(x => x.row);
+  if (paper.viewer) paper.viewer.setMarks(combined);
+  paintArticleMarks();
+}
+
+const normArtStr = s => normalizeRun(markText(s)).text
+  .replace(/\u00ad/g, '')
+  .replace(/[\u2018\u2019\u2032]/g, "'")
+  .replace(/[\u201C\u201D\u2033]/g, '"')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .toLowerCase();
+
+function compactArtStr(low) {
+  const chars = [];
+  const map = [];
+  for (let i = 0; i < low.length; i++) {
+    const folded = low[i].normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    for (let j = 0; j < folded.length; j++) {
+      const ch = folded[j];
+      if (/[\p{L}\p{N}]/u.test(ch)) { chars.push(ch); map.push(i); }
+    }
+  }
+  return {text: chars.join(''), map};
+}
+
+function collectBlockTextNodes(root) {
+  const out = [];
+  const walk = (node, inInteractive) => {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 3) {
+        if (child.nodeValue) out.push({node: child, inInteractive});
+      } else if (child.nodeType === 1) {
+        const tag = String(child.tagName || '').toUpperCase();
+        walk(child, inInteractive || tag === 'BUTTON' || tag === 'A');
+      }
+    }
+  };
+  walk(root, false);
+  return out;
+}
+
+function unwrapArticleMarks(host = $('paper-article')) {
+  if (!host) return;
+  let guard = 0;
+  while (guard++ < 400) {
+    const marks = [...host.querySelectorAll('mark.art-mark')];
+    if (!marks.length) break;
+    const leaves = marks.filter(m => !m.querySelector('mark.art-mark'));
+    for (const mark of (leaves.length ? leaves : marks)) {
+      const parent = mark.parentNode;
+      if (!parent) continue;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      try { parent.normalize(); } catch (_) {}
+    }
+  }
+}
+
+function wrapArticleMarkInBlock(block, text, meta, {contextBefore = '', contextAfter = ''} = {}) {
+  const needle = normArtStr(text);
+  if (!needle) return false;
+  const entries = collectBlockTextNodes(block);
+  if (!entries.length) return false;
+
+  const chars = [];
+  const refs = [];
+  for (const entry of entries) {
+    const norm = normalizeRun(entry.node.nodeValue || '');
+    for (let k = 0; k < norm.text.length; k++) {
+      let ch = norm.text[k];
+      if (ch === '\u00ad') continue;
+      if (/[\u2018\u2019\u2032]/.test(ch)) ch = "'";
+      else if (/[\u201C\u201D\u2033]/.test(ch)) ch = '"';
+      else if (/\s/.test(ch)) ch = ' ';
+      if (ch === ' ' && (!chars.length || chars[chars.length - 1] === ' ')) continue;
+      const rawIdx = norm.map[k];
+      chars.push(ch);
+      refs.push({node: entry.node, inInteractive: entry.inInteractive, rawStart: rawIdx, rawEnd: rawIdx + 1});
+    }
+  }
+  while (chars.length && chars[chars.length - 1] === ' ') { chars.pop(); refs.pop(); }
+  const low = chars.join('').toLowerCase();
+  if (!low) return false;
+
+  const allMatches = (hay, want) => {
+    const hits = [];
+    let pos = 0;
+    while (hits.length < 32) {
+      const at = hay.indexOf(want, pos);
+      if (at < 0) break;
+      hits.push({start: at, end: at + want.length});
+      pos = at + 1;
+    }
+    return hits;
+  };
+  const beforeC = contextBefore ? compactArtStr(normArtStr(contextBefore)).text : '';
+  const afterC = contextAfter ? compactArtStr(normArtStr(contextAfter)).text : '';
+  const pickBest = hits => {
+    if (!hits.length) return null;
+    if (hits.length === 1 || (!beforeC && !afterC)) return hits[0];
+    let best = hits[0], bestScore = -1;
+    for (const h of hits) {
+      let score = 0;
+      if (beforeC) {
+        const left = compactArtStr(low.slice(Math.max(0, h.start - 64), h.start)).text;
+        for (let i = 1; i <= Math.min(left.length, beforeC.length); i++) {
+          if (left[left.length - i] === beforeC[beforeC.length - i]) score += 2;
+          else break;
+        }
+      }
+      if (afterC) {
+        const right = compactArtStr(low.slice(h.end, h.end + 64)).text;
+        for (let i = 0; i < Math.min(right.length, afterC.length); i++) {
+          if (right[i] === afterC[i]) score += 2;
+          else break;
+        }
+      }
+      if (score > bestScore) { bestScore = score; best = h; }
+    }
+    return best;
+  };
+
+  let chosen = pickBest(allMatches(low, needle));
+  if (!chosen) {
+    const cNeedle = compactArtStr(needle).text;
+    if (cNeedle.length >= 2) {
+      const cHay = compactArtStr(low);
+      const hits = allMatches(cHay.text, cNeedle).map(h => ({
+        start: cHay.map[h.start],
+        end: cHay.map[h.end - 1] + 1
+      }));
+      chosen = pickBest(hits);
+    }
+  }
+  if (!chosen) return false;
+
+  const byNode = new Map();
+  for (let i = chosen.start; i < chosen.end; i++) {
+    const ref = refs[i];
+    if (!ref || ref.inInteractive) continue;
+    const prev = byNode.get(ref.node);
+    if (prev) {
+      if (ref.rawStart < prev.rawStart) prev.rawStart = ref.rawStart;
+      if (ref.rawEnd > prev.rawEnd) prev.rawEnd = ref.rawEnd;
+    } else {
+      byNode.set(ref.node, {node: ref.node, rawStart: ref.rawStart, rawEnd: ref.rawEnd});
+    }
+  }
+  const slices = [...byNode.values()];
+  if (!slices.length) return false;
+
+  for (let i = slices.length - 1; i >= 0; i--) {
+    const {node, rawStart, rawEnd} = slices[i];
+    const parent = node.parentNode;
+    if (!parent) continue;
+    const raw = String(node.nodeValue || '');
+    const s = Math.max(0, Math.min(raw.length, rawStart));
+    const e = Math.max(s, Math.min(raw.length, rawEnd));
+    if (e <= s) continue;
+    const before = raw.slice(0, s);
+    const mid = raw.slice(s, e);
+    const after = raw.slice(e);
+    const frag = document.createDocumentFragment();
+    if (before) frag.appendChild(document.createTextNode(before));
+    const mark = document.createElement('mark');
+    mark.className = meta.kind === 'underline' ? 'art-mark underline' : 'art-mark';
+    if (meta.hasNote) mark.classList.add('has-note');
+    mark.style.setProperty('--mark', meta.colour);
+    if (meta.key) mark.dataset.markKey = meta.key;
+    else if (meta.localIdx >= 0) mark.dataset.localIdx = String(meta.localIdx);
+    if (meta.title) mark.title = meta.title;
+    mark.textContent = mid;
+    frag.appendChild(mark);
+    if (after) frag.appendChild(document.createTextNode(after));
+    parent.replaceChild(frag, node);
+  }
+  return true;
+}
+
+function paintArticleMarks() {
+  const host = $('paper-article');
+  if (!host || !host.querySelector('.art-inner')) return;
+  unwrapArticleMarks(host);
+  const items = allPaperMarks();
+  if (!items.length) return;
+  const blocks = [...host.querySelectorAll('.art-p, .art-title, .art-h2, .art-h3')];
+  if (!blocks.length) return;
+
+  for (const {row, localIdx} of items) {
+    const place = markPlace(row);
+    if (!place) continue;
+    const text = markText(place.text || (row.data && row.data.annotationText) || '');
+    if (!text || text.length < 2) continue;
+    const kind = place.kind === 'underline' ? 'underline' : 'highlight';
+    const colour = isColour(place.colour) ? place.colour.toLowerCase() : DEFAULT_COLOUR;
+    const comment = clean((row.data && row.data.annotationComment) || '');
+    const sortIdx = String((row.data && row.data.annotationSortIndex) || '');
+    const hint = (place.key && paper.markHints.get(place.key))
+      || (sortIdx && paper.markHints.get(sortIdx)) || null;
+    const meta = {
+      key: place.key || '',
+      localIdx,
+      kind,
+      colour,
+      hasNote: !!comment,
+      title: comment || text.slice(0, 120)
+    };
+    const tried = new Set();
+    const tryList = list => {
+      for (const b of list) {
+        if (!b || tried.has(b)) continue;
+        tried.add(b);
+        if (wrapArticleMarkInBlock(b, text, meta, hint || {})) return true;
+      }
+      return false;
+    };
+    if (hint && hint.blockId) {
+      const exact = blocks.find(b => b.dataset && b.dataset.blockId === hint.blockId);
+      if (exact && tryList([exact])) continue;
+    }
+    const samePage = blocks.filter(b => Number(b.dataset && b.dataset.page) === place.page);
+    if (samePage.length && tryList(samePage)) continue;
+    const nearPage = blocks.filter(b => {
+      const p = Number(b.dataset && b.dataset.page) || 0;
+      return p === place.page - 1 || p === place.page + 1;
+    });
+    if (nearPage.length && tryList(nearPage)) continue;
+    tryList(blocks);
+  }
+}
+
+function findMarkForElement(markEl) {
+  if (!markEl || !markEl.dataset) return null;
+  const key = markEl.dataset.markKey || '';
+  if (key) {
+    const row = paper.marks.find(r => r.key === key);
+    const place = row ? markPlace(row) : null;
+    return place ? {...place, comment: clean((row.data && row.data.annotationComment) || '')} : null;
+  }
+  const lIdx = Number(markEl.dataset.localIdx);
+  if (Number.isInteger(lIdx) && lIdx >= 0) {
+    const found = allPaperMarks().find(x => x.localIdx === lIdx);
+    const row = found && found.row;
+    const place = row ? markPlace(row) : null;
+    return place ? {...place, localRow: row, comment: clean((row.data && row.data.annotationComment) || '')} : null;
+  }
+  return null;
+}
+
+function readArticleSelection() {
+  const host = $('paper-article');
+  if (!host || host.hidden) return null;
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const text = markText(String(sel));
+  if (!text) return null;
+  let range = null;
+  try { range = sel.getRangeAt(0); } catch (_) { return null; }
+  if (!range) return null;
+  const common = range.commonAncestorContainer;
+  const commonEl = common && common.nodeType === 1 ? common : (common && common.parentNode);
+  if (!commonEl || !host.contains(commonEl)) return null;
+  const rect = range.getBoundingClientRect ? range.getBoundingClientRect() : null;
+  if (!rect || (!rect.width && !rect.height)) return null;
+
+  const startEl = range.startContainer && range.startContainer.nodeType === 1
+    ? range.startContainer : (range.startContainer && range.startContainer.parentElement);
+  const pageNode = (startEl && typeof startEl.closest === 'function' && startEl.closest('[data-page]'))
+    || (commonEl && typeof commonEl.closest === 'function' && commonEl.closest('[data-page]'));
+  const blockNode = (startEl && typeof startEl.closest === 'function' && startEl.closest('.art-p, .art-title, .art-h2, .art-h3'))
+    || (commonEl && typeof commonEl.closest === 'function' && commonEl.closest('.art-p, .art-title, .art-h2, .art-h3'));
+  const page = Number(pageNode && pageNode.dataset && pageNode.dataset.page) || paper.articlePage || 1;
+  const blockId = (blockNode && blockNode.dataset && blockNode.dataset.blockId) || '';
+
+  let contextBefore = '', contextAfter = '';
+  if (blockNode && typeof document.createRange === 'function') {
+    try {
+      if (blockNode.contains(range.startContainer)) {
+        const beforeR = document.createRange();
+        beforeR.setStart(blockNode, 0);
+        beforeR.setEnd(range.startContainer, range.startOffset);
+        contextBefore = markText(String(beforeR)).slice(-48);
+      }
+    } catch (_) {}
+    try {
+      if (blockNode.contains(range.endContainer)) {
+        const afterR = document.createRange();
+        afterR.setStart(range.endContainer, range.endOffset);
+        afterR.setEnd(blockNode, blockNode.childNodes.length);
+        contextAfter = markText(String(afterR)).slice(0, 48);
+      }
+    } catch (_) {}
+  }
+
+  const canAnnotate = !!(paper.attachment && paper.viewer && !paper.pdfError);
+  return {
+    text, page, blockId, contextBefore, contextAfter, at: rect, rects: [],
+    fromArticle: true, articleOnly: !canAnnotate
+  };
+}
 
 /* The bar goes, and what it was about is KEPT. Pressing one of its buttons is a tap outside the
    selection, which is also the gesture that collapses one: iOS may report the selection gone
@@ -4814,7 +5138,7 @@ async function saveMarkComment(key, comment) {
   if (!held) return;
   const next = {...held, data: {...held.data, annotationComment: comment}};
   paper.marks = paper.marks.map(row => (row.key === key ? next : row));
-  if (paper.viewer) paper.viewer.setMarks(paper.marks);
+  syncPaperMarks();
   try {
     const response = await api(`/items/${key}`, {
       method: 'PATCH', body: {annotationComment: comment},
@@ -4825,7 +5149,7 @@ async function saveMarkComment(key, comment) {
     toast('메모를 저장했습니다');
   } catch (error) {
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
-    if (paper.viewer) paper.viewer.setMarks(paper.marks);
+    syncPaperMarks();
     toast(error.message);
   }
 }
@@ -4838,8 +5162,19 @@ function drawMarkBar(mode, info) {
   paper.tapped = mode === 'made' ? info : null;
   bar.textContent = '';
   bar.hidden = false;
+  if (mode === 'made') {
+    const held = info.mark.key ? paper.marks.find(row => row.key === info.mark.key) : null;
+    const notePreview = clean((held && held.data && held.data.annotationComment) || info.mark.comment || '');
+    if (notePreview) {
+      const preview = document.createElement('p');
+      preview.className = 'mark-memo';
+      preview.textContent = notePreview;
+      bar.appendChild(preview);
+    }
+  }
   const tools = el('div', {class: 'mark-tools'}, bar);
   const openInlineNote = (initial, onSave) => {
+    for (const extra of [...bar.querySelectorAll('.mark-colours, .mark-memo')]) extra.remove();
     tools.textContent = '';
     const input = el('input', {class: 'mark-note-input', type: 'text', placeholder: '새 메모', value: initial || ''}, tools);
     const ok = el('button', {class: 'pill on', type: 'button', text: '메모 저장'}, tools);
@@ -4849,7 +5184,10 @@ function drawMarkBar(mode, info) {
       await onSave(val);
     };
     ok.addEventListener('click', submit);
-    input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); hideMarkBar({keep: false}); }
+    });
     requestAnimationFrame(() => { try { input.focus(); } catch (_) {} });
   };
   if (mode === 'para') {
@@ -4886,6 +5224,13 @@ function drawMarkBar(mode, info) {
     }
     const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
     copy.addEventListener('click', () => copyPicked());
+    const memo = el('button', {class: 'pill quiet', type: 'button', text: '메모'}, tools);
+    memo.addEventListener('click', () => {
+      const snap = (paper.viewMode === 'pdf' && paper.viewer && paper.viewer.selection()) || {...info};
+      openInlineNote('', async noteText => {
+        await makeMark(markKind(), markColour(), {comment: noteText, picked: snap});
+      });
+    });
   } else {
     const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
     copy.addEventListener('click', () => copyPicked());
@@ -4937,18 +5282,19 @@ async function copyPicked() {
   catch (_) { toast('복사하지 못했습니다'); }
   hideMarkBar();
   if (paper.viewer) paper.viewer.clearSelection();
+  else { try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} }
 }
 
 /* What actually goes to Zotero, kept apart from the bar that presses it: built, sent, and — with
    no signal — kept for when there is some. A fake phone never gets as far as drawing a page, so
    this is the seam the whole of it is checked at. */
-export async function sendMark({attachment, picked, kind = 'highlight', colour = DEFAULT_COLOUR} = {}) {
+export async function sendMark({attachment, picked, kind = 'highlight', colour = DEFAULT_COLOUR, comment = ''} = {}) {
   // Said through t() because the line travels as an error and is shown as it is: the table has to
   // have been asked for it, or an English phone would be told this one thing in Korean.
   if (!attachment) throw new Error(t('이 논문에는 PDF 첨부가 없어 표시할 수 없습니다'));
   if (!picked || !Array.isArray(picked.rects) || !picked.rects.length) throw new Error(t('표시할 글을 먼저 선택하세요'));
   const body = annotationBody({
-    attachment, kind, colour,
+    attachment, kind, colour, comment,
     text: picked.text, pageIndex: picked.pageIndex, pageLabel: picked.pageLabel,
     rects: picked.rects, pageHeight: picked.pageHeight, offset: picked.offset
   });
@@ -4965,24 +5311,81 @@ export async function sendMark({attachment, picked, kind = 'highlight', colour =
 /* A mark made. It is drawn before the server has answered — a highlight that appears a second
    after the finger lifts does not feel like a highlight — and the drawn one is replaced by the
    item the server gives back, so it carries a key and can be taken off again. */
-async function makeMark(kind, colour = markColour()) {
-  const picked = (paper.viewer && paper.viewer.selection()) || paper.picked;
-  if (!picked) { toast('표시할 글을 먼저 선택하세요'); return; }
-  localStorage.setItem(KEYS.markKind, KINDS.includes(kind) ? kind : 'highlight');
-  localStorage.setItem(KEYS.markColour, isColour(colour) ? colour : DEFAULT_COLOUR);
+async function makeMark(kind, colour = markColour(), {comment = '', picked: override = null} = {}) {
+  const rawPicked = override || (paper.viewMode === 'pdf' && paper.viewer && paper.viewer.selection()) || paper.picked;
+  if (!rawPicked) { toast('표시할 글을 먼저 선택하세요'); return; }
+  const cleanKind = KINDS.includes(kind) ? kind : 'highlight';
+  const cleanColour = isColour(colour) ? colour : DEFAULT_COLOUR;
+  localStorage.setItem(KEYS.markKind, cleanKind);
+  localStorage.setItem(KEYS.markColour, cleanColour);
   hideMarkBar({keep: false});
+
+  let picked = rawPicked;
+  if (rawPicked.fromArticle && (!Array.isArray(rawPicked.rects) || !rawPicked.rects.length)) {
+    if (!paper.viewer || !paper.attachment) {
+      toast('이 논문에는 PDF 첨부가 없어 표시할 수 없습니다');
+      return;
+    }
+    const resolved = await paper.viewer.findTextRects(rawPicked.text, {
+      pageHint: rawPicked.page || paper.articlePage || 1,
+      contextBefore: rawPicked.contextBefore || '',
+      contextAfter: rawPicked.contextAfter || ''
+    });
+    if (!resolved || !resolved.rects || !resolved.rects.length) {
+      toast('원본 PDF에서 선택한 위치를 찾지 못했습니다');
+      return;
+    }
+    picked = resolved;
+  }
+
   let drawn = null;
-  try { drawn = annotationBody({attachment: (paper.attachment || {}).key, kind, colour,
-                                text: picked.text, pageIndex: picked.pageIndex, pageLabel: picked.pageLabel,
-                                rects: picked.rects, pageHeight: picked.pageHeight, offset: picked.offset}); }
-  catch (error) { toast(error.message); return; }
-  if (paper.viewer) { paper.viewer.clearSelection(); paper.viewer.addMark(asItem(drawn)); }
+  try {
+    drawn = annotationBody({
+      attachment: (paper.attachment || {}).key,
+      kind: cleanKind,
+      colour: cleanColour,
+      text: picked.text,
+      comment,
+      pageIndex: picked.pageIndex,
+      pageLabel: picked.pageLabel,
+      rects: picked.rects,
+      pageHeight: picked.pageHeight,
+      offset: picked.offset
+    });
+  } catch (error) { toast(error.message); return; }
+
+  if (rawPicked.fromArticle && (rawPicked.blockId || rawPicked.contextBefore || rawPicked.contextAfter)) {
+    paper.markHints.set(drawn.annotationSortIndex, {
+      blockId: rawPicked.blockId || '',
+      contextBefore: rawPicked.contextBefore || '',
+      contextAfter: rawPicked.contextAfter || ''
+    });
+  }
+  const tempItem = asItem(drawn);
+  paper.localMarks = [...paper.localMarks, tempItem];
+  if (paper.viewer) paper.viewer.clearSelection();
+  else { try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} }
+  syncPaperMarks();
   if (picked.spans) toast('이 쪽에 걸친 부분만 표시했습니다');
   try {
-    const {saved, held} = await sendMark({attachment: (paper.attachment || {}).key, picked, kind, colour});
-    if (saved) keepMark(saved);
+    const {saved, held} = await sendMark({
+      attachment: (paper.attachment || {}).key,
+      picked,
+      kind: cleanKind,
+      colour: cleanColour,
+      comment
+    });
+    if (saved) {
+      paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
+      if (saved.key && paper.markHints.has(drawn.annotationSortIndex)) {
+        paper.markHints.set(saved.key, paper.markHints.get(drawn.annotationSortIndex));
+      }
+      keepMark(saved);
+      if (clean(comment)) toast('메모를 저장했습니다');
+    }
     if (held) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
   } catch (error) {
+    paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
     unpaintMark();
     toast(error.message);
   }
@@ -5004,12 +5407,10 @@ async function postMark(body) {
 /* The one the server gave a key to, in the place of the one drawn under the finger. */
 function keepMark(saved) {
   paper.marks = [...paper.marks.filter(row => row.key !== saved.key), saved];
-  if (!paper.viewer) return;
-  paper.viewer.setMarks(paper.marks);
+  syncPaperMarks();
 }
 function unpaintMark() {
-  if (!paper.viewer) return;
-  paper.viewer.setMarks(paper.marks);
+  syncPaperMarks();
 }
 
 /* ---------- 자동 모바일 읽기 모드 & 그림·표, 참고문헌, 목차 ---------- */
@@ -5540,6 +5941,7 @@ function renderPaperArticle() {
   }
   updateArticleProgress(host);
   observeArticleFigures();
+  paintArticleMarks();
   renderPaperStrip();
   syncActiveFigureUI();
 }
@@ -6300,16 +6702,20 @@ async function dropMark() {
   if (!hit) return;
   const key = String(hit.mark.key || '');
   hideMarkBar();
-  if (!key) { unpaintMark(); return; }
+  if (!key) {
+    if (hit.mark.localRow) paper.localMarks = paper.localMarks.filter(row => row !== hit.mark.localRow);
+    unpaintMark();
+    return;
+  }
   const held = paper.marks.find(row => row.key === key);
   paper.marks = paper.marks.filter(row => row.key !== key);
-  if (paper.viewer) paper.viewer.setMarks(paper.marks);
+  syncPaperMarks();
   try {
     const {held: kept} = await clearMark({key, version: held ? held.version : 0});
     if (kept) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
     else toast('표시를 지웠습니다');
   } catch (error) {
-    if (held) { paper.marks = [...paper.marks, held]; if (paper.viewer) paper.viewer.setMarks(paper.marks); }
+    if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
     toast(error.message);
   }
 }
@@ -6331,7 +6737,7 @@ async function recolourMark(hex) {
   if (!held) return;
   const next = {...held, data: {...held.data, annotationColor: hex}};
   paper.marks = paper.marks.map(row => (row.key === key ? next : row));
-  if (paper.viewer) paper.viewer.setMarks(paper.marks);
+  syncPaperMarks();
   try {
     const response = await api(`/items/${key}`, {
       method: 'PATCH', body: {annotationColor: hex},
@@ -6346,7 +6752,7 @@ async function recolourMark(hex) {
       return;
     }
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
-    if (paper.viewer) paper.viewer.setMarks(paper.marks);
+    syncPaperMarks();
     toast(error.message);
   }
 }
@@ -7393,6 +7799,14 @@ function wire() {
   $('paper-font-down').addEventListener('click', () => stepArticleFont(-1));
   $('paper-font-up').addEventListener('click', () => stepArticleFont(1));
   $('paper-article').addEventListener('scroll', updateArticlePageFromScroll, {passive: true});
+  // Keep active text selection intact when tapping highlight/underline/colour buttons in #paper-mark.
+  for (const type of ['pointerdown', 'mousedown']) {
+    $('paper-mark').addEventListener(type, event => {
+      const target = event.target;
+      if (target && target.tagName === 'INPUT') return;
+      event.preventDefault();
+    });
+  }
   let artTouch = null, artHoldTimer = null, artHeld = 0;
   const cancelArtHold = () => { if (artHoldTimer) { clearTimeout(artHoldTimer); artHoldTimer = null; } };
   $('paper-article').addEventListener('touchstart', event => {
@@ -7401,7 +7815,7 @@ function wire() {
     artTouch = t0 ? {x: t0.clientX, y: t0.clientY, moved: false} : null;
     if (!t0 || event.touches.length !== 1) return;
     const pNode = event.target && typeof event.target.closest === 'function' ? event.target.closest('.art-p') : null;
-    if (!pNode || (event.target.closest && event.target.closest('button, a'))) return;
+    if (!pNode || (event.target.closest && event.target.closest('button, a, mark.art-mark'))) return;
     try { if (window.getSelection && String(window.getSelection() || '').trim()) return; } catch (_) {}
     artHoldTimer = setTimeout(() => {
       artHoldTimer = null;
@@ -7410,7 +7824,7 @@ function wire() {
       artHeld = Date.now();
       const rect = pNode.getBoundingClientRect ? pNode.getBoundingClientRect() : {left: 20, right: 300, top: t0.clientY, bottom: t0.clientY + 20};
       drawMarkBar('para', {text: pNode.textContent || '', page: Number(pNode.dataset.page) || paper.articlePage || 1, at: {left: rect.left, right: rect.right, top: t0.clientY - 12, bottom: t0.clientY + 12}});
-    }, 450);
+    }, 620);
   }, {passive: true});
   $('paper-article').addEventListener('touchmove', event => {
     const t0 = event.touches && event.touches[0];
@@ -7421,7 +7835,7 @@ function wire() {
   }, {passive: true});
   $('paper-article').addEventListener('touchend', cancelArtHold, {passive: true});
   $('paper-article').addEventListener('touchcancel', cancelArtHold, {passive: true});
-  // Mobile Article mode text selection reveals the compact copy & memo mark bar.
+  // Mobile Article mode text selection reveals the full highlight, underline, colour & memo bar.
   let selDebounce = null;
   document.addEventListener('selectionchange', () => {
     cancelArtHold();
@@ -7429,25 +7843,37 @@ function wire() {
     clearTimeout(selDebounce);
     selDebounce = setTimeout(() => {
       if ($('paper').hidden || paper.viewMode !== 'read' || $('paper-article').hidden) return;
-      const sel = window.getSelection && window.getSelection();
-      const text = sel ? clean(String(sel)) : '';
-      if (!text || !sel.rangeCount) {
-        if (paper.mode === 'picked' && paper.picked && paper.picked.articleOnly) hideMarkBar({keep: false});
+      const picked = readArticleSelection();
+      if (!picked) {
+        if (paper.mode === 'picked' && paper.picked && paper.picked.fromArticle) hideMarkBar();
         return;
       }
-      const host = $('paper-article');
-      const anchor = sel.anchorNode;
-      if (!anchor || !host.contains(anchor)) return;
-      const rect = sel.getRangeAt(0).getBoundingClientRect ? sel.getRangeAt(0).getBoundingClientRect() : null;
-      if (!rect || (!rect.width && !rect.height)) return;
-      drawMarkBar('picked', {text, at: rect, rects: [], articleOnly: true});
-    }, 250);
+      drawMarkBar('picked', picked);
+    }, 160);
   });
   $('paper-article').addEventListener('click', event => {
     const on = event.target;
     if (on && typeof on.closest === 'function' && on.closest('#paper-mark')) return;
     showMenu(false);
     if (Date.now() - artHeld < 650) { artHeld = 0; return; }
+    const markEl = on && typeof on.closest === 'function' ? on.closest('mark.art-mark') : null;
+    if (markEl) {
+      let hasSel = false;
+      try { hasSel = !!(window.getSelection && String(window.getSelection() || '').trim()); } catch (_) {}
+      if (!hasSel) {
+        const markObj = findMarkForElement(markEl);
+        if (markObj) {
+          const sameOpen = !$('paper-mark').hidden && paper.mode === 'made' && paper.tapped
+            && ((markObj.key && paper.tapped.mark.key === markObj.key)
+                || (!markObj.key && paper.tapped.mark.localRow && paper.tapped.mark.localRow === markObj.localRow));
+          if (sameOpen) { hideMarkBar({keep: false}); return; }
+          markTapped = Date.now();
+          const rect = markEl.getBoundingClientRect ? markEl.getBoundingClientRect() : {left: 20, right: 220, top: 200, bottom: 224};
+          drawMarkBar('made', {mark: markObj, page: markObj.page, at: rect});
+          return;
+        }
+      }
+    }
     if (!$('paper-mark').hidden) { hideMarkBar(); return; }
     if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
     const finder = $('paper-finder');

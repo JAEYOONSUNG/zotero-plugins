@@ -9,7 +9,7 @@
    without a canvas. */
 
 import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf} from './marks.js';
-import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems} from './figures.js';
+import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems, orderPageLines} from './figures.js';
 
 export const MAX_PIXELS = 4e6;   // one page's canvas, about an A4 at 200dpi: iOS gives up well above this
 export const ZOOMS = [1, 1.25, 1.5, 2, 3];
@@ -188,6 +188,249 @@ export function linkAt(boxes, {x = 0, y = 0} = {}) {
   return best;
 }
 
+/* Resolve a prose selection (e.g. from the mobile article reader) back to exact PDF user-space
+   rectangles on a page. Uses the same column-aware reading order, margin-line-number stripping,
+   and ligature normalization that built the article, interpolates sub-item horizontal bounds so
+   highlights start and end at exact word boundaries, and disambiguates repeated short words by
+   their surrounding context. Pure, so all coordinate math is unit-tested in Node. */
+const normMatchStr = s => normalizeRun(markText(s)).text
+  .replace(/\u00ad/g, '')
+  .replace(/[\u2018\u2019\u2032]/g, "'")
+  .replace(/[\u201C\u201D\u2033]/g, '"')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .toLowerCase();
+
+function compactWithMap(low) {
+  const chars = [];
+  const map = [];
+  for (let i = 0; i < low.length; i++) {
+    const folded = low[i].normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    for (let j = 0; j < folded.length; j++) {
+      const ch = folded[j];
+      if (/[\p{L}\p{N}]/u.test(ch)) {
+        chars.push(ch);
+        map.push(i);
+      }
+    }
+  }
+  return {text: chars.join(''), map};
+}
+
+function buildItemStream(lines) {
+  const chars = [];
+  const refs = [];
+  const pushVirtualSpace = () => {
+    if (chars.length && chars[chars.length - 1] !== ' ') {
+      chars.push(' ');
+      refs.push(null);
+    }
+  };
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (!line || !Array.isArray(line.items) || !line.items.length) continue;
+    if (chars.length) {
+      while (chars.length && chars[chars.length - 1] === ' ') { chars.pop(); refs.pop(); }
+      const firstItem = line.items.find(it => it && it.str && it.str.trim());
+      const nextFirst = firstItem ? normalizeRun(firstItem.str).text.trimStart()[0] || '' : '';
+      const lastCh = chars[chars.length - 1] || '';
+      const prevCh = chars[chars.length - 2] || '';
+      if ((lastCh === '-' || lastCh === '\u00ad') && /\p{Ll}/u.test(prevCh) && /\p{Ll}/u.test(nextFirst)) {
+        // Soft line-wrap hyphenation ("protec-\ntion" -> "protection"): drop wrap hyphen, no space.
+        chars.pop();
+        refs.pop();
+      } else if (lastCh === '-' && /\p{L}/u.test(prevCh) && /\p{L}/u.test(nextFirst)) {
+        // Author hyphen across line break ("RNA-\nguided" -> "RNA-guided"): keep hyphen, no space.
+      } else {
+        pushVirtualSpace();
+      }
+    }
+    let prev = null;
+    for (const cur of line.items) {
+      if (!cur || !cur.str) continue;
+      if (prev && !cur.sup && chars.length && chars[chars.length - 1] !== ' '
+          && !/^\s/.test(cur.str) && !/^[.,;:!?)\]\u201D\u2019]/.test(cur.str)) {
+        const gap = cur.x - (prev.x + prev.w);
+        if (gap > Math.max(1.2, prev.h * 0.14)) pushVirtualSpace();
+      }
+      const norm = normalizeRun(cur.str);
+      for (let k = 0; k < norm.text.length; k++) {
+        let ch = norm.text[k];
+        if (ch === '\u00ad') continue;
+        if (/[\u2018\u2019\u2032]/.test(ch)) ch = "'";
+        else if (/[\u201C\u201D\u2033]/.test(ch)) ch = '"';
+        else if (/\s/.test(ch)) ch = ' ';
+        if (ch === ' ' && (!chars.length || chars[chars.length - 1] === ' ')) continue;
+        const rawIdx = norm.map[k];
+        chars.push(ch);
+        refs.push({item: cur, rawStart: rawIdx, rawEnd: rawIdx + 1});
+      }
+      prev = cur;
+    }
+  }
+  while (chars.length && chars[chars.length - 1] === ' ') { chars.pop(); refs.pop(); }
+  const text = chars.join('');
+  return {text, low: text.toLowerCase(), refs};
+}
+
+function findAllSubstrings(haystack, needle, cap = 64) {
+  const hits = [];
+  if (!haystack || !needle) return hits;
+  let pos = 0;
+  while (hits.length < cap) {
+    const at = haystack.indexOf(needle, pos);
+    if (at < 0) break;
+    hits.push({start: at, end: at + needle.length});
+    pos = at + 1;
+  }
+  return hits;
+}
+
+function scoreContextMatch(streamLow, start, end, beforeCompact, afterCompact) {
+  let score = 0;
+  if (beforeCompact) {
+    const leftC = compactWithMap(streamLow.slice(Math.max(0, start - 72), start)).text;
+    let run = 0;
+    const maxLen = Math.min(leftC.length, beforeCompact.length);
+    for (let i = 1; i <= maxLen; i++) {
+      if (leftC[leftC.length - i] === beforeCompact[beforeCompact.length - i]) run++;
+      else break;
+    }
+    score += run * 2;
+    const tail = beforeCompact.slice(-14);
+    if (tail.length >= 4 && leftC.includes(tail)) score += tail.length;
+  }
+  if (afterCompact) {
+    const rightC = compactWithMap(streamLow.slice(end, end + 72)).text;
+    let run = 0;
+    const maxLen = Math.min(rightC.length, afterCompact.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (rightC[i] === afterCompact[i]) run++;
+      else break;
+    }
+    score += run * 2;
+    const head = afterCompact.slice(0, 14);
+    if (head.length >= 4 && rightC.includes(head)) score += head.length;
+  }
+  return score;
+}
+
+function pickBestRange(ranges, streamLow, beforeCompact, afterCompact) {
+  if (!ranges.length) return null;
+  if (ranges.length === 1) {
+    const only = ranges[0];
+    return {...only, score: scoreContextMatch(streamLow, only.start, only.end, beforeCompact, afterCompact)};
+  }
+  let best = null;
+  for (const r of ranges) {
+    const score = scoreContextMatch(streamLow, r.start, r.end, beforeCompact, afterCompact);
+    if (!best || score > best.score) best = {...r, score};
+  }
+  return best;
+}
+
+function itemSliceRect(item, minRaw, maxRaw) {
+  const len = Math.max(1, item.str.length);
+  const f0 = Math.max(0, Math.min(1, minRaw / len));
+  const f1 = Math.max(f0, Math.min(1, maxRaw / len));
+  const tx = item.transform;
+  if (Array.isArray(tx) && tx.length >= 6 && (Math.abs(Number(tx[1]) || 0) > 0.01 || Number(tx[0]) < 0)) {
+    const [a, b, c, d, e, f] = tx.map(Number);
+    const sx = Math.hypot(a, b) || 1, sy = Math.hypot(c, d) || 1;
+    const ux = a / sx, uy = b / sx, vx = c / sy, vy = d / sy;
+    const d0 = item.w * f0, d1 = item.w * f1;
+    const v0 = -item.h * 0.18, v1 = item.h * 0.86;
+    const xs = [e + ux * d0 + vx * v0, e + ux * d1 + vx * v0, e + ux * d0 + vx * v1, e + ux * d1 + vx * v1];
+    const ys = [f + uy * d0 + vy * v0, f + uy * d1 + vy * v0, f + uy * d0 + vy * v1, f + uy * d1 + vy * v1];
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  }
+  return [item.x + item.w * f0, item.y - item.h * 0.18, item.x + item.w * f1, item.y + item.h * 0.86];
+}
+
+export function findRectsInItems(rawItems, query, {pageWidth = 612, view = null, contextBefore = '', contextAfter = ''} = {}) {
+  const needle = normMatchStr(query);
+  if (!needle || !Array.isArray(rawItems) || !rawItems.length) return null;
+  const pw = Number((view && view.width) || pageWidth) || 612;
+  const lines = orderPageLines(rawItems, pw);
+  if (!lines.length) return null;
+  const stream = buildItemStream(lines);
+  if (!stream.low) return null;
+
+  const beforeC = contextBefore ? compactWithMap(normMatchStr(contextBefore)).text : '';
+  const afterC = contextAfter ? compactWithMap(normMatchStr(contextAfter)).text : '';
+
+  // Tier 1: exact normalized match.
+  let chosen = pickBestRange(findAllSubstrings(stream.low, needle), stream.low, beforeC, afterC);
+
+  // Tier 2: whitespace/punctuation/diacritic-insensitive compact match.
+  if (!chosen) {
+    const cNeedle = compactWithMap(needle).text;
+    if (cNeedle.length >= 2) {
+      const cStream = compactWithMap(stream.low);
+      const hits = findAllSubstrings(cStream.text, cNeedle).map(h => ({
+        start: cStream.map[h.start],
+        end: cStream.map[h.end - 1] + 1
+      }));
+      chosen = pickBestRange(hits, stream.low, beforeC, afterC);
+
+      // Tier 3: head+tail anchor match for long selections spanning an inline artifact or caption.
+      if (!chosen && cNeedle.length >= 36) {
+        const anchorLen = Math.min(22, Math.floor(cNeedle.length * 0.35));
+        const heads = findAllSubstrings(cStream.text, cNeedle.slice(0, anchorLen), 24);
+        const tails = findAllSubstrings(cStream.text, cNeedle.slice(-anchorLen), 24);
+        const minSpan = Math.floor(cNeedle.length * 0.68);
+        const maxSpan = Math.ceil(cNeedle.length * 1.48);
+        const pairs = [];
+        for (const h of heads) {
+          for (const t of tails) {
+            const span = t.end - h.start;
+            if (span >= minSpan && span <= maxSpan) {
+              pairs.push({
+                start: cStream.map[h.start],
+                end: cStream.map[t.end - 1] + 1,
+                diff: Math.abs(span - cNeedle.length)
+              });
+            }
+          }
+        }
+        if (pairs.length) {
+          pairs.sort((a, b) => a.diff - b.diff);
+          chosen = pickBestRange(pairs.slice(0, 8), stream.low, beforeC, afterC);
+        }
+      }
+    }
+  }
+  if (!chosen) return null;
+
+  const byItem = new Map();
+  for (let i = chosen.start; i < chosen.end; i++) {
+    const ref = stream.refs[i];
+    if (!ref || !ref.item) continue;
+    const prev = byItem.get(ref.item);
+    if (prev) {
+      if (ref.rawStart < prev.minRaw) prev.minRaw = ref.rawStart;
+      if (ref.rawEnd > prev.maxRaw) prev.maxRaw = ref.rawEnd;
+    } else {
+      byItem.set(ref.item, {minRaw: ref.rawStart, maxRaw: ref.rawEnd});
+    }
+  }
+  const rawBoxes = [];
+  for (const [item, bounds] of byItem) {
+    const box = itemSliceRect(item, bounds.minRaw, bounds.maxRaw);
+    if (box[2] - box[0] > 0.5 && box[3] - box[1] > 0.5) rawBoxes.push(box);
+  }
+  const rects = tidyRects(rawBoxes);
+  if (!rects.length) return null;
+  return {
+    rects,
+    offset: chosen.start,
+    matchEnd: chosen.end,
+    streamLength: stream.low.length,
+    score: chosen.score || 0,
+    text: stream.text.slice(chosen.start, chosen.end)
+  };
+}
+
 export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {}, onZoom = () => {},
                               onSelect = () => {}, onMarkTap = () => {}, onLinkTap = () => {},
                               maxPixels = MAX_PIXELS} = {}) {
@@ -196,6 +439,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   let labels = [];
   let guide = null;
   const drawn = new Map();   // page number -> {canvas, task, scale}
+  const pageItemsCache = new Map();   // bounded LRU: page number -> {view, items}
 
   const measure = () => {
     width = Math.max(120, root.clientWidth || root.offsetWidth || 320);
@@ -832,6 +1076,97 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       } catch (_) {}
       return {pages, pageSizes, bookmarks};
     },
+    /* Locate selected prose (e.g. from Mobile Article Reader mode) in PDF user-space coordinates
+       so highlights and underlines created in Article mode become native Zotero PDF annotations. */
+    async findTextRects(query, {pageHint = 1, contextBefore = '', contextAfter = ''} = {}) {
+      const words = markText(query);
+      if (!words || !doc || dead) return null;
+      const total = doc.numPages || frames.length || 0;
+      if (!total) return null;
+      const clampPage = n => Math.max(1, Math.min(total, Math.round(Number(n) || 1)));
+      const hint = clampPage(pageHint);
+
+      const loadPageItems = async n => {
+        if (pageItemsCache.has(n)) {
+          const hit = pageItemsCache.get(n);
+          pageItemsCache.delete(n);
+          pageItemsCache.set(n, hit);
+          return hit;
+        }
+        try {
+          const p = await doc.getPage(n);
+          if (dead) return null;
+          const view = (frames[n - 1] && frames[n - 1].view)
+            || (typeof p.getViewport === 'function' ? p.getViewport({scale: 1}) : {width: 612, height: 792});
+          const content = await p.getTextContent();
+          const entry = {view, items: (content && content.items) || []};
+          pageItemsCache.set(n, entry);
+          if (pageItemsCache.size > 16) pageItemsCache.delete(pageItemsCache.keys().next().value);
+          return entry;
+        } catch (_) { return null; }
+      };
+
+      const buildResult = (n, entry, hit, {text = words, spans = false} = {}) => ({
+        page: n,
+        pageIndex: n - 1,
+        pageLabel: labelOf(n),
+        text: markText(text),
+        rects: hit.rects,
+        pageHeight: pageHeightOf(entry.view),
+        offset: hit.offset,
+        spans
+      });
+
+      // Check the hinted page and its immediate neighbours first (articles can join cross-page paragraphs).
+      const near = [];
+      for (const candidate of [hint, hint + 1, hint - 1]) {
+        if (candidate >= 1 && candidate <= total && !near.includes(candidate)) near.push(candidate);
+      }
+      const checked = new Set();
+      let fallbackBest = null;
+      for (const n of near) {
+        checked.add(n);
+        const entry = await loadPageItems(n);
+        if (!entry || !entry.items.length) continue;
+        const hit = findRectsInItems(entry.items, words, {view: entry.view, contextBefore, contextAfter});
+        if (!hit) continue;
+        if ((!contextBefore && !contextAfter) || hit.score >= 4) return buildResult(n, entry, hit);
+        if (!fallbackBest || hit.score > fallbackBest.hit.score) fallbackBest = {n, entry, hit};
+      }
+      if (fallbackBest) return buildResult(fallbackBest.n, fallbackBest.entry, fallbackBest.hit);
+
+      // Cross-page paragraph selection: match the prefix at the end of page P and verify the suffix starts page P+1.
+      if (words.length >= 24 && hint < total) {
+        const entryA = await loadPageItems(hint);
+        const entryB = await loadPageItems(hint + 1);
+        if (entryA && entryA.items.length && entryB && entryB.items.length) {
+          const toks = words.split(/\s+/);
+          if (toks.length >= 4) {
+            for (let cut = Math.floor(toks.length * 0.78); cut >= Math.max(2, Math.floor(toks.length * 0.25)); cut--) {
+              const prefix = toks.slice(0, cut).join(' ');
+              const suffix = toks.slice(cut).join(' ');
+              if (prefix.length < 12 || suffix.length < 8) continue;
+              const hitA = findRectsInItems(entryA.items, prefix, {view: entryA.view, contextBefore});
+              if (!hitA || hitA.matchEnd < hitA.streamLength * 0.65) continue;
+              const hitB = findRectsInItems(entryB.items, suffix, {view: entryB.view, contextAfter});
+              if (hitB && hitB.offset <= hitB.streamLength * 0.35) {
+                return buildResult(hint, entryA, hitA, {text: prefix, spans: true});
+              }
+            }
+          }
+        }
+      }
+
+      // Scan remaining pages lazily (covers shifted page numbers from front matter or abstracts).
+      for (let n = 1; n <= total; n++) {
+        if (checked.has(n) || dead) continue;
+        const entry = await loadPageItems(n);
+        if (!entry || !entry.items.length) continue;
+        const hit = findRectsInItems(entry.items, words, {view: entry.view, contextBefore, contextAfter});
+        if (hit) return buildResult(n, entry, hit);
+      }
+      return null;
+    },
     /* Render a single page cleanly into an offscreen/preview canvas (thumbnails, pinned split, lightbox). */
     async renderPageTo(n, canvas, {maxWidth = 900, maxPixels: cap = MAX_PIXELS, trim = false} = {}) {
       if (!doc || !canvas || dead) return false;
@@ -865,6 +1200,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       root.removeEventListener('touchend', onTouchEnd);
       root.removeEventListener('click', onClick);
       for (const n of [...drawn.keys()]) release(n);
+      pageItemsCache.clear();
       try { doc && doc.destroy(); } catch (_) {}
       doc = null; frames = []; root.textContent = '';
     }

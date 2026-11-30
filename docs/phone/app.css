@@ -1031,6 +1031,25 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .art-p { margin:0 0 15px; font-size:calc(16px * var(--read)); line-height:1.76; color:var(--ink);
          overflow-wrap:break-word; }
 .art-abs .art-p:last-child { margin-bottom:0; }
+.art-mark { background:color-mix(in srgb,var(--mark,#ffd400) 34%,transparent); color:inherit;
+            border-radius:3px; padding:1px 0; cursor:pointer;
+            -webkit-box-decoration-break:clone; box-decoration-break:clone;
+            transition:filter 120ms, background 120ms; }
+.art-mark.underline { background:transparent; text-decoration-line:underline;
+                      text-decoration-color:var(--mark,#ffd400);
+                      text-decoration-thickness:2px; text-underline-offset:3px; }
+.art-mark.has-note { border-bottom:1.5px dotted color-mix(in srgb,var(--mark,#ffd400) 85%,var(--ink)); }
+.art-mark.underline.has-note { border-bottom:0; text-decoration-style:double; }
+.art-mark:active { filter:brightness(.9); }
+.article.night .art-mark { background:color-mix(in srgb,var(--mark,#ffd400) 28%,transparent); }
+.article.sepia .art-mark { background:color-mix(in srgb,var(--mark,#ffd400) 36%,transparent); }
+.article.night .art-mark.underline, .article.sepia .art-mark.underline { background:transparent; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .art-mark { background:color-mix(in srgb,var(--mark,#ffd400) 28%,transparent); }
+  :root:not([data-theme="light"]) .art-mark.underline { background:transparent; }
+}
+:root[data-theme="dark"] .art-mark { background:color-mix(in srgb,var(--mark,#ffd400) 28%,transparent); }
+:root[data-theme="dark"] .art-mark.underline { background:transparent; }
 .art-fig-link { display:inline-block; padding:1px 7px; border-radius:7px; font-weight:650; color:var(--link);
                 background:color-mix(in srgb,var(--link) 12%,transparent); line-height:1.42;
                 transition:background 120ms, color 120ms, box-shadow 120ms, transform 100ms; }
@@ -1211,7 +1230,10 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
             -webkit-backdrop-filter:blur(18px); backdrop-filter:blur(18px);
             max-width:calc(100vw - 16px); }
 .mark-bar[hidden] { display:none; }
-.mark-tools { display:flex; align-items:center; gap:6px; }
+.mark-tools { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.mark-memo { margin:0; padding:5px 9px; border-radius:9px; background:var(--track); color:var(--ink);
+             font-size:12.5px; line-height:1.45; max-width:300px; display:-webkit-box;
+             -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
 .mark-note-input { flex:1; min-width:140px; height:34px; padding:0 10px; border-radius:9px;
                    border:1px solid var(--line); background:var(--card); color:var(--ink);
                    font:inherit; font-size:14px; outline:none; }

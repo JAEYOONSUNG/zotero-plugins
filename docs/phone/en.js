@@ -109,6 +109,7 @@ export default {
   '복사할 글이 없습니다': 'There is nothing to copy',
   '표시할 글을 먼저 선택하세요': 'Select the words to mark first',
   '이 논문에는 PDF 첨부가 없어 표시할 수 없습니다': 'This paper has no PDF to mark',
+  '원본 PDF에서 선택한 위치를 찾지 못했습니다': 'Could not find the selected text in the PDF',
   '이 쪽에 걸친 부분만 표시했습니다': 'Only the part on this page was marked',
   '표시를 저장하지 못했습니다 — {0}': 'The mark could not be saved — {0}',
   '표시를 지웠습니다': 'The mark was cleared',

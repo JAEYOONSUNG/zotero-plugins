@@ -3,7 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fitScale, nearestPage, nearby, pinchZoom, fingerGap, isDoubleTap, clampZoom, afterZoom,
-        markRects, markPlace, linkAt, trimCanvasBounds, MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
+        markRects, markPlace, linkAt, trimCanvasBounds, findRectsInItems, createViewer,
+        MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
 
 const A4 = {width: 595, height: 842};
 
@@ -164,4 +165,120 @@ test('trimCanvasBounds trims wasted white PDF margins around figures while spari
   assert.ok(b.width < 150 && b.height < 120);
   assert.equal(trimCanvasBounds(makeBuf(200, 200, {x: 4, y: 4, w: 192, h: 192}), 200, 200, {pad: 8}), null);
   assert.equal(trimCanvasBounds(makeBuf(200, 200, null), 200, 200, {pad: 8}), null);
+});
+
+/* ---- Resolving Mobile Article selections back to PDF user-space coordinates ---- */
+const pdfItem = (str, x, y, w, h = 10) => ({str, width: w, height: h, transform: [h, 0, 0, h, x, y]});
+
+test('findRectsInItems interpolates mid-item horizontal bounds, joins soft-hyphen wraps, and expands ligatures', () => {
+  const items = [
+    pdfItem('The system provided ef\uFB01cient protec-', 72, 700, 200, 10),
+    pdfItem('tion against a broad range of phages (Fig. 2A).', 72, 686, 240, 10)
+  ];
+  const hit = findRectsInItems(items, 'provided efficient protection against a broad range', {pageWidth: 612});
+  assert.ok(hit, 'matched across ligature + soft-hyphen line break');
+  assert.equal(hit.rects.length, 2, 'two clean tidy line rectangles');
+  const [r1, r2] = hit.rects;
+  assert.ok(r1[0] > 72 + 40 && r1[0] < 72 + 100, `line 1 starts mid-item at "provided" (got x1=${r1[0]})`);
+  assert.ok(r1[2] > 240, `line 1 extends to "protec" (got x2=${r1[2]})`);
+  assert.ok(r1[3] > r1[1] && r1[3] > r2[3], 'PDF user space: top line has larger y');
+  assert.ok(r2[0] <= 73 && r2[2] < 72 + 190, `line 2 stops at "range" rather than whole line (got x2=${r2[2]})`);
+});
+
+test('findRectsInItems respects 2-column reading order, strips margin line numbers, and disambiguates repeated words by context', () => {
+  const items = [
+    // Left margin line numbers (5+ ascending integers -> stripped)
+    pdfItem('10', 24, 700, 12, 9), pdfItem('11', 24, 686, 12, 9), pdfItem('12', 24, 672, 12, 9),
+    pdfItem('13', 24, 658, 12, 9), pdfItem('14', 24, 644, 12, 9),
+    // Left column (x=60..270)
+    pdfItem('Early phage defense was weak', 60, 700, 200, 10),
+    pdfItem('across strains tested here.', 60, 686, 180, 10),
+    pdfItem('Later phage defense grew fast', 60, 672, 200, 10),
+    pdfItem('under temperate selection.', 60, 658, 180, 10),
+    pdfItem('Final phage defense reached', 60, 644, 190, 10),
+    // Right column (x=320..540)
+    pdfItem('full potency in vivo and', 320, 700, 200, 10),
+    pdfItem('blocked viral replication.', 320, 686, 200, 10),
+    pdfItem('No phage resistance emerged', 320, 672, 200, 10),
+    pdfItem('during passaging assays.', 320, 658, 190, 10),
+    pdfItem('Controls stayed sensitive.', 320, 644, 190, 10)
+  ];
+  // Disambiguate the 2nd occurrence of "phage defense" via contextBefore/contextAfter
+  const second = findRectsInItems(items, 'phage defense', {
+    pageWidth: 600, contextBefore: 'Later ', contextAfter: ' grew fast'
+  });
+  assert.ok(second && second.rects.length === 1);
+  assert.ok(second.rects[0][1] < 672 && second.rects[0][3] > 672, `landed on y=672 line (got ${JSON.stringify(second.rects[0])})`);
+
+  // Selection spanning bottom of left column into top of right column keeps two column rects separate
+  const acrossCols = findRectsInItems(items, 'Final phage defense reached full potency in vivo', {pageWidth: 600});
+  assert.ok(acrossCols && acrossCols.rects.length === 2, 'kept left-column and right-column rects separate');
+  const colXs = acrossCols.rects.map(r => r[0]).sort((a, b) => a - b);
+  assert.ok(colXs[0] < 100 && colXs[1] > 300, `left (${colXs[0]}) and right (${colXs[1]}) columns stay split`);
+});
+
+test('viewer.findTextRects locates single-page, shifted-page, and cross-page article selections', async () => {
+  const makePage = (w, h, items) => ({
+    getViewport: () => ({width: w, height: h, viewBox: [0, 0, w, h]}),
+    getTextContent: async () => ({items})
+  });
+  const fakePages = [
+    makePage(600, 800, [
+      pdfItem('Introduction to defense islands.', 72, 720, 240, 10),
+      pdfItem('The operon provided effective protection against', 72, 120, 280, 10)
+    ]),
+    makePage(600, 800, [
+      pdfItem('a broad range of virulent phages in E. coli.', 72, 720, 260, 10),
+      pdfItem('Secondary control experiments confirmed specificity.', 72, 680, 280, 10)
+    ])
+  ];
+  const fakeDoc = {
+    numPages: 2,
+    getPageLabels: async () => ['11', '12'],
+    getPage: async n => fakePages[n - 1],
+    destroy() {}
+  };
+  const root = {
+    clientWidth: 390, offsetWidth: 390, scrollTop: 0, scrollLeft: 0, textContent: '',
+    style: {setProperty() {}},
+    appendChild() {},
+    addEventListener() {}, removeEventListener() {},
+    ownerDocument: {
+      createElement: () => ({className: '', dataset: {}, style: {}, classList: {add() {}, remove() {}, contains: () => false}, querySelector: () => null}),
+      addEventListener() {}, removeEventListener() {}
+    }
+  };
+  const viewer = createViewer({
+    root,
+    pdfjs: {getDocument: () => ({promise: Promise.resolve(fakeDoc)})}
+  });
+  // Minimal global document stub for layout()
+  const prevDoc = globalThis.document;
+  globalThis.document = root.ownerDocument;
+  try {
+    await viewer.open(new Uint8Array([1, 2, 3]), {deferDraw: true});
+    // Found on page 2 even if paragraph hint was page 1
+    const onP2 = await viewer.findTextRects('Secondary control experiments', {pageHint: 1});
+    assert.ok(onP2);
+    assert.equal(onP2.page, 2);
+    assert.equal(onP2.pageIndex, 1);
+    assert.equal(onP2.pageLabel, '12');
+    assert.equal(onP2.pageHeight, 800);
+    assert.equal(onP2.spans, false);
+    assert.ok(onP2.rects.length === 1);
+
+    // Cross-page selection straddling end of page 1 -> start of page 2 marks page 1 with spans:true
+    const cross = await viewer.findTextRects('provided effective protection against a broad range of virulent phages', {pageHint: 1});
+    assert.ok(cross, 'cross-page selection resolves the first-page portion');
+    assert.equal(cross.page, 1);
+    assert.equal(cross.spans, true);
+    assert.match(cross.text, /effective protection against$/);
+
+    // Absent text returns null cleanly
+    const missing = await viewer.findTextRects('completely absent unrelated sentence', {pageHint: 1});
+    assert.equal(missing, null);
+  } finally {
+    viewer.destroy();
+    globalThis.document = prevDoc;
+  }
 });

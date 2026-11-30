@@ -4804,3 +4804,84 @@ test('R26-R30: 컬렉션 전체 초기화·스코프 점 표시·설정 파괴�
   cancelBtn.dispatchEvent(new open.window.Event('click'));
   assert.equal(doc.querySelector('#settings-body .set-confirm-row'), null, 'cancel disarms confirmation');
 });
+
+test('읽기 모드에서 기존 Zotero 하이라이트·밑줄이 본문에 표시되고, 누르면 색 변경·메모·지우기가 동작한다', async () => {
+  const fulltext = [
+    'Introduction\n\n',
+    'The defense system provided effective protection against a broad range of phages (Fig. 1A) in bacterial hosts.\n\n',
+    'Figure 1. Defense activity across diverse phages.\n\n',
+    'Results\n\n',
+    'Expression of the operon abolished plaque formation across all tested isolates.\n'
+  ].join('');
+  const children = [
+    ...PDF_CHILD,
+    {
+      key: 'M_HL', version: 4,
+      data: {
+        itemType: 'annotation', parentItem: 'PDF1', annotationType: 'highlight',
+        annotationColor: '#ffd400',
+        annotationText: 'provided effective protection against a broad range',
+        annotationComment: '핵심 결과',
+        annotationPageLabel: '1', annotationSortIndex: '00000|000020|00100',
+        annotationPosition: JSON.stringify({pageIndex: 0, rects: [[80, 680, 280, 692]]})
+      }
+    },
+    {
+      key: 'M_UL', version: 5,
+      data: {
+        itemType: 'annotation', parentItem: 'PDF1', annotationType: 'underline',
+        annotationColor: '#2ea8e5',
+        annotationText: 'abolished plaque formation',
+        annotationComment: '',
+        annotationPageLabel: '1', annotationSortIndex: '00000|000180|00200',
+        annotationPosition: JSON.stringify({pageIndex: 0, rects: [[80, 580, 240, 592]]})
+      }
+    }
+  ];
+  const server = fakeServer({children, fulltext});
+  const open = await boot({server});
+  await open.settle();
+  const doc = open.document;
+  // Open paper detail -> PDF 보기 -> 읽기 모드로 보기 (fallback without Dropbox PDF)
+  doc.querySelector('#list .row.paper').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(20);
+  doc.querySelector('#detail .paper-start').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  const fallback = doc.querySelector('#paper-msg [data-open-article]');
+  assert.ok(fallback, 'article fallback opens');
+  fallback.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+
+  const artMarks = [...doc.querySelectorAll('#paper-article mark.art-mark')];
+  assert.equal(artMarks.length, 2, 'both Zotero highlight and underline render directly inside Mobile Article mode');
+  const hl = artMarks.find(m => m.dataset.markKey === 'M_HL');
+  const ul = artMarks.find(m => m.dataset.markKey === 'M_UL');
+  assert.ok(hl && !hl.classList.contains('underline') && hl.classList.contains('has-note'), 'highlight with comment wears .has-note');
+  assert.ok(ul && ul.classList.contains('underline'), 'underline wears .underline');
+  assert.ok(doc.querySelector('#paper-article .art-fig-link'), 'inline Fig. 1A button stays intact beside highlights');
+
+  // Tap the highlight mark -> opens #paper-mark in 'made' mode with memo preview, 8 colour dots, 복사/메모/지우기
+  hl.dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(10);
+  const bar = doc.getElementById('paper-mark');
+  assert.equal(bar.hidden, false, 'tapping an article mark opens the mark bar');
+  assert.equal(bar.querySelector('.mark-memo')?.textContent, '핵심 결과', 'existing memo preview shown on tap');
+  assert.equal(bar.querySelectorAll('.mark-colours .dot').length, 8, 'all 8 Zotero colours offered for recolouring');
+  assert.deepEqual([...bar.querySelectorAll('.mark-tools button')].map(b => b.textContent), ['복사', '메모', '지우기']);
+
+  // Recolour to green (#5fb236) -> PATCHes Zotero and updates the rendered <mark>
+  const greenDot = [...bar.querySelectorAll('.mark-colours .dot')].find(d => d.getAttribute('aria-label') === '녹색');
+  greenDot.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  const patch = server.sent.find(r => r.method === 'PATCH' && r.path === '/users/16265664/items/M_HL');
+  assert.ok(patch && patch.body.annotationColor === '#5fb236', 'recolouring in article mode PATCHes Zotero');
+
+  // Tap underline mark -> 지우기 removes it from DOM and DELETEs on Zotero
+  doc.querySelector('#paper-article mark.art-mark[data-mark-key="M_UL"]').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(10);
+  const delBtn = [...doc.querySelectorAll('#paper-mark .mark-tools button')].find(b => b.textContent === '지우기');
+  delBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.ok(server.sent.some(r => r.method === 'DELETE' && r.path === '/users/16265664/items/M_UL'), 'deleting in article mode DELETEs on Zotero');
+  assert.equal(doc.querySelector('#paper-article mark.art-mark[data-mark-key="M_UL"]'), null, 'deleted mark unwrapped cleanly');
+});

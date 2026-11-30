@@ -837,9 +837,9 @@ function formatColumnLines(lines, medianH) {
   return out;
 }
 
-export function orderPageItems(rawItems, pageWidth = 612) {
+function layoutPageLines(rawItems, pageWidth = 612) {
   const list = Array.isArray(rawItems) ? rawItems : [];
-  if (!list.length) return '';
+  if (!list.length) return {hasCoords: false, groups: [], medianH: 10};
   const width = Number(pageWidth) > 100 ? Number(pageWidth) : 612;
 
   const positioned = [];
@@ -851,33 +851,19 @@ export function orderPageItems(rawItems, pageWidth = 612) {
       hasCoords = true;
       const x = Number(item.transform[4]) || 0;
       const y = Number(item.transform[5]) || 0;
-      const h = Math.max(4, Math.abs(Number(item.height) || Number(item.transform[3]) || Number(item.transform[0]) || 10));
+      const txH = Math.hypot(Number(item.transform[2]) || 0, Number(item.transform[3]) || 0);
+      const h = Math.max(4, Math.abs(Number(item.height) || txH || Number(item.transform[0]) || 10));
       const w = Math.max(0, Number(item.width) || (str.length * h * 0.48));
-      positioned.push({str, x, y, w, h, sup: false});
+      positioned.push({str, x, y, w, h, sup: false, transform: item.transform});
     }
   }
-
-  // Fallback for minimal/synthetic items without PDF coordinates
-  if (!hasCoords) {
-    const lines = [];
-    let cur = '';
-    for (const item of list) {
-      const str = String(item && item.str || '');
-      cur += (cur && str && !/\s$/.test(cur) && !/^\s/.test(str) ? ' ' : '') + str;
-      if (item && item.hasEOL) {
-        if (cur.trim()) lines.push(cur.trim());
-        cur = '';
-      }
-    }
-    if (cur.trim()) lines.push(cur.trim());
-    return lines.join('\n');
-  }
+  if (!hasCoords) return {hasCoords: false, groups: [], medianH: 10};
 
   const cleaned = dropMarginLineNumbers(positioned, width);
-  if (!cleaned.length) return '';
+  if (!cleaned.length) return {hasCoords: true, groups: [], medianH: 10};
   const medianH = medianOf(cleaned.map(it => it.h), 10);
   const visualLines = clusterVisualLines(cleaned, medianH);
-  if (!visualLines.length) return '';
+  if (!visualLines.length) return {hasCoords: true, groups: [], medianH};
 
   // Detect 2-column layout via center gutter gaps or vertically overlapping left/right columns
   const mid = width * 0.5;
@@ -921,7 +907,7 @@ export function orderPageItems(rawItems, pageWidth = 612) {
   const isTwoCol = gutterMids.length >= 4
     || (leftOnly >= 5 && rightOnly >= 5 && (crossing / visualLines.length) < 0.25 && (overlapY / totalSpanY) > 0.22);
 
-  if (!isTwoCol) return formatColumnLines(visualLines, medianH).join('\n');
+  if (!isTwoCol) return {hasCoords: true, groups: [{lines: visualLines, format: true}], medianH};
 
   const gutterX = gutterMids.length >= 4 ? medianOf(gutterMids, mid) : mid;
   const wide = [], leftCol = [], rightCol = [];
@@ -952,13 +938,7 @@ export function orderPageItems(rawItems, pageWidth = 612) {
   }
 
   wide.sort((a, b) => b.y - a.y);
-  const out = [];
-  const pushBlock = lines => {
-    if (!lines.length) return;
-    if (out.length && out[out.length - 1] !== '') out.push('');
-    out.push(...lines);
-  };
-
+  const groups = [];
   // Partition into horizontal bands separated by full-width spanning lines (Title, Abstract, full-width figures)
   const bounds = [Infinity, ...wide.map(w => w.y), -Infinity];
   for (let b = 0; b < bounds.length - 1; b++) {
@@ -966,9 +946,58 @@ export function orderPageItems(rawItems, pageWidth = 612) {
     const botY = bounds[b + 1];
     const bandLeft = leftCol.filter(l => l.y < topY && l.y > botY);
     const bandRight = rightCol.filter(l => l.y < topY && l.y > botY);
-    pushBlock(formatColumnLines(bandLeft, medianH));
-    pushBlock(formatColumnLines(bandRight, medianH));
-    if (b < wide.length) pushBlock([wide[b].text]);
+    if (bandLeft.length) groups.push({lines: bandLeft, format: true});
+    if (bandRight.length) groups.push({lines: bandRight, format: true});
+    if (b < wide.length) groups.push({lines: [wide[b]], format: false});
+  }
+  return {hasCoords: true, groups, medianH};
+}
+
+export function orderPageLines(rawItems, pageWidth = 612) {
+  const {hasCoords, groups} = layoutPageLines(rawItems, pageWidth);
+  if (!hasCoords || !groups.length) return [];
+  const out = [];
+  for (const g of groups) {
+    const ordered = g.format ? [...g.lines].sort((a, b) => b.y - a.y) : g.lines;
+    for (const line of ordered) out.push(line);
+  }
+  return out;
+}
+
+export function orderPageItems(rawItems, pageWidth = 612) {
+  const list = Array.isArray(rawItems) ? rawItems : [];
+  if (!list.length) return '';
+  const {hasCoords, groups, medianH} = layoutPageLines(list, pageWidth);
+
+  // Fallback for minimal/synthetic items without PDF coordinates
+  if (!hasCoords) {
+    const lines = [];
+    let cur = '';
+    for (const item of list) {
+      const str = String(item && item.str || '');
+      cur += (cur && str && !/\s$/.test(cur) && !/^\s/.test(str) ? ' ' : '') + str;
+      if (item && item.hasEOL) {
+        if (cur.trim()) lines.push(cur.trim());
+        cur = '';
+      }
+    }
+    if (cur.trim()) lines.push(cur.trim());
+    return lines.join('\n');
+  }
+
+  if (!groups.length) return '';
+  if (groups.length === 1 && groups[0].format) {
+    return formatColumnLines(groups[0].lines, medianH).join('\n');
+  }
+
+  const out = [];
+  const pushBlock = lines => {
+    if (!lines.length) return;
+    if (out.length && out[out.length - 1] !== '') out.push('');
+    out.push(...lines);
+  };
+  for (const g of groups) {
+    pushBlock(g.format ? formatColumnLines(g.lines, medianH) : g.lines.map(l => l.text));
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
