@@ -795,3 +795,48 @@ test('iOS dropping a mid-file seek stays muted while settling and recovers on ca
   assert.equal(a2.muted, false, 'short-mark forward seek unmuted cleanly');
   assert.deepEqual(s2, ['start1', 'end1'], 'short-mark forward seek advances instead of hanging');
 });
+
+test('gapless playback: no extra audio.play() across boundaries, no pre-seek double-play, and lock-screen catch-up never yanks backwards', () => {
+  const audio = fakeAudio();
+  const seeks = [];
+  let held = 0;
+  Object.defineProperty(audio, 'currentTime', {
+    get() { return held; },
+    set(s) { seeks.push(s); held = s; },
+    configurable: true
+  });
+  audio.to = s => { held = s; audio.fire('timeupdate'); };
+
+  const marks = [
+    {at: 0, seconds: 5},
+    {at: 5.2, seconds: 0.7},   // short heading ("Abstract")
+    {at: 6.1, seconds: 0.8},   // short sentence
+    {at: 7.1, seconds: 6},
+    {at: 13.3, seconds: 5}
+  ];
+  const voice = bakedVoice({audio, marks});
+  const player = makePlayer({engine: voice, rate: 1.5});
+  player.load(units('Title.', 'Abstract.', 'Short.', 'Body one.', 'Body two.'));
+  player.play(0);
+  assert.equal(audio.played, 1, 'initial play() called once (no pre-seek resume() double-play)');
+  assert.deepEqual(seeks, [], 'no seek needed at 0');
+
+  // Lock screen / 1.5x speed: timeupdate arrives late at 9.5s (already past marks 1 and 2, inside mark 3!)
+  audio.to(9.5);
+  assert.equal(player.state().index, 3, 'caught up straight to mark 3 where the audio actually is');
+  assert.equal(audio.currentTime, 9.5, 'never yanked currentTime backwards to replay Abstract/Short');
+  assert.deepEqual(seeks, [], 'zero seeks triggered during continuous playback');
+  assert.equal(audio.played, 1, 'zero extra audio.play() calls across sentence boundaries');
+
+  // Normal boundary transition into mark 4: also zero seeks and zero extra play() calls
+  audio.to(13.4);
+  assert.equal(player.state().index, 4);
+  assert.equal(audio.played, 1, 'still 1 play() call across the entire continuous listen');
+  assert.deepEqual(seeks, []);
+
+  // Manual prev() still seeks cleanly with a single play() (no double-play at old position!)
+  player.prev();
+  assert.equal(player.state().index, 3);
+  assert.deepEqual(seeks, [7.1]);
+  assert.equal(audio.played, 2, 'exactly one play() after seeking to mark 3, never pre-seek resume()');
+});

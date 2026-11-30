@@ -327,7 +327,9 @@ export function createPlayer({
     generation++;
     const mine = generation;
     try { engine.cancel(); } catch (_) {}
-    if (engine.supportsPause !== false) try { engine.resume(); } catch (_) {}
+    // Only speechSynthesis stays paused across cancel(); calling resume() on a baked <audio>
+    // element before enqueue() seeks would briefly play audio at the old timestamp.
+    if (engine.supportsPause !== false && !engine.baked) try { engine.resume(); } catch (_) {}
     index = Math.max(0, Math.min(list.length - 1, at));
     entered = -1; queuedTo = index - 1; status = 'playing'; error = '';
     alive();
@@ -449,12 +451,19 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
      says it when the one before it is done, and the player above queues the next sentence the
      moment the current one starts. Without a queue here, each of those would move the element and
      the file would jump to the end. */
-  let queue = [], playing = null, epoch = 0, watching = false, mutedForSeek = false;
+  let queue = [], playing = null, epoch = 0, watching = false, mutedForSeek = false, pumping = false;
 
   const muteSeek = on => {
     try {
       if (on && !mutedForSeek && !audio.muted) { audio.muted = true; mutedForSeek = true; }
-      else if (!on && mutedForSeek) { audio.muted = false; mutedForSeek = false; }
+      else if (!on && mutedForSeek) {
+        audio.muted = false; mutedForSeek = false;
+        // Defensive: if iOS paused the element on unmute while a mark is actively playing, resume it.
+        if (playing && audio.paused && !audio.ended) {
+          const p = audio.play();
+          if (p && p.catch) p.catch(() => {});
+        }
+      }
     } catch (_) {}
   };
   const endOf = i => {
@@ -479,45 +488,71 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
     pump();
   }
   function pump() {
-    if (playing || !queue.length) return;
-    const item = queue.shift();
-    const mark = list[item.at];
-    if (!mark) { item.onerror && item.onerror('no-such-sentence'); pump(); return; }
-    const begin = Number(mark.at) || 0, until = endOf(item.at);
-    let settling = false, seekFrom = 0;
+    if (pumping || playing || !queue.length) return;
+    pumping = true;
     try {
-      audio.playbackRate = item.rate || 1;
-      audio.volume = Math.min(1, Math.max(0, Number(item.volume) || 0));
-      const now = Number(audio.currentTime) || 0;
-      /* Carried on from the sentence before, and the file is already inside this one: leave it alone.
-         A boundary is noticed late whenever the file stalls or the link is slow, and moving it back to
-         the mark then says the words it has just said a second time. A sentence asked for by hand --
-         a tap on the list, 이전, 다음 -- always goes to its mark. */
-      const inside = item.continues && now >= begin - 0.08 && now < until - 0.05;
-      // A seek of less than a frame is no seek: it would restart the sentence being played.
-      if (!inside && Math.abs(now - begin) > 0.08) {
-        seekFrom = now;
-        audio.currentTime = begin;
-        settling = true;
-        // On iOS Safari, a streamed element often ignores currentTime before play() or metadata,
-        // and would audibly read the opening seconds of the paper while settling. Keep it muted
-        // until the clock actually lands inside the target sentence.
-        if (begin > 0.5 && Math.abs((Number(audio.currentTime) || 0) - begin) > 0.5) muteSeek(true);
-      }
-    } catch (_) {}
-    playing = {...item, begin, until, settling, seekFrom, waited: 0, tries: 0};
-    const mine = epoch;
-    const started = audio.play();
-    if (started && typeof started.then === 'function') {
-      started.then(() => {
-        if (mine !== epoch || !playing || !playing.settling) return;
-        const cur = Number(audio.currentTime) || 0;
-        if (!audio.seeking && !landed(cur)) {
-          try { audio.currentTime = playing.begin; } catch (_) {}
+      while (!playing && queue.length) {
+        const item = queue.shift();
+        const mark = list[item.at];
+        if (!mark) { item.onerror && item.onerror('no-such-sentence'); continue; }
+        const begin = Number(mark.at) || 0, until = endOf(item.at);
+        const now = Number(audio.currentTime) || 0;
+        /* Continuous playback when iOS throttled timeupdate (screen locked, or 1.5x-2x over a short
+           sentence/heading): the recording has ALREADY played past this mark. Never yank currentTime
+           backwards and replay already-heard words — fast-forward the state machine cleanly to the
+           mark the audio is actually inside. Manual taps / 이전 / 다음 have continues=false and still seek. */
+        if (item.continues && !audio.paused && now >= begin - 0.08 && now >= until - 0.05) {
+          const mine = epoch;
+          item.onstart && item.onstart();
+          if (mine !== epoch) return;
+          item.onend && item.onend();
+          continue;
         }
-      }).catch(error => { if (mine === epoch) finish('error', String(error && error.name || 'audio-failed')); });
+        let settling = false, seekFrom = 0, needPlay = !!audio.paused;
+        try {
+          audio.playbackRate = item.rate || 1;
+          audio.volume = Math.min(1, Math.max(0, Number(item.volume) || 0));
+          /* Carried on from the sentence before, and the file is already inside this one: leave it alone.
+             A boundary is noticed late whenever the file stalls or the link is slow, and moving it back to
+             the mark then says the words it has just said a second time. A sentence asked for by hand --
+             a tap on the list, 이전, 다음 -- always goes to its mark. */
+          const inside = item.continues && now >= begin - 0.08 && now < until - 0.05;
+          // A seek of less than a frame is no seek: it would restart the sentence being played.
+          if (!inside && Math.abs(now - begin) > 0.08) {
+            seekFrom = now;
+            audio.currentTime = begin;
+            settling = true;
+            needPlay = true;
+            // On iOS Safari, a streamed element often ignores currentTime before play() or metadata,
+            // and would audibly read the opening seconds of the paper while settling. Keep it muted
+            // until the clock actually lands inside the target sentence.
+            if (begin > 0.5 && Math.abs((Number(audio.currentTime) || 0) - begin) > 0.5) muteSeek(true);
+          } else if (!inside) {
+            needPlay = true;
+          }
+        } catch (_) {}
+        playing = {...item, begin, until, settling, seekFrom, waited: 0, tries: 0};
+        const mine = epoch;
+        // When already playing seamlessly across a sentence boundary (continues && inside && !paused),
+        // do NOT call audio.play() again — calling play() on a locked screen can stutter or reject.
+        if (needPlay) {
+          const started = audio.play();
+          if (started && typeof started.then === 'function') {
+            started.then(() => {
+              if (mine !== epoch || !playing || !playing.settling) return;
+              const cur = Number(audio.currentTime) || 0;
+              if (!audio.seeking && !landed(cur)) {
+                try { audio.currentTime = playing.begin; } catch (_) {}
+              }
+            }).catch(error => { if (mine === epoch) finish('error', String(error && error.name || 'audio-failed')); });
+          }
+        }
+        item.onstart && item.onstart();
+        return;
+      }
+    } finally {
+      pumping = false;
     }
-    item.onstart && item.onstart();
   }
   /* How many times the clock may say the file is somewhere else before the seek is asked for again:
      about five seconds of an element that reports four times a second. */
