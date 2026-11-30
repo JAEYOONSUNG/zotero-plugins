@@ -4885,3 +4885,62 @@ test('읽기 모드에서 기존 Zotero 하이라이트·밑줄이 본문에 표
   assert.ok(server.sent.some(r => r.method === 'DELETE' && r.path === '/users/16265664/items/M_UL'), 'deleting in article mode DELETEs on Zotero');
   assert.equal(doc.querySelector('#paper-article mark.art-mark[data-mark-key="M_UL"]'), null, 'deleted mark unwrapped cleanly');
 });
+
+test('설정에서 Zotero 키의 쓰기 권한을 확인하고 새 키로 교체할 수 있으며, 쓰기 403은 원인을 분명히 알린다', async () => {
+  const base = fakeServer({children: PDF_CHILD});
+  const keys = {
+    ['k'.repeat(24)]: {userID: 16265664, access: {user: {library: true, notes: true, write: false}}},
+    ['w'.repeat(24)]: {userID: 16265664, access: {user: {library: true, notes: true, write: true}}}
+  };
+  const server = {
+    sent: base.sent,
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      const apiKey = (init.headers && init.headers['Zotero-API-Key']) || '';
+      if (url.pathname === '/keys/current') {
+        const info = keys[apiKey];
+        if (!info) return new Response('Invalid key', {status: 403});
+        return new Response(JSON.stringify(info), {status: 200, headers: {'Content-Type': 'application/json'}});
+      }
+      if ((init.method || 'GET') !== 'GET' && !(keys[apiKey] && keys[apiKey].access.user.write)) {
+        return new Response('Write access denied', {status: 403});
+      }
+      return base.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({server});
+  await open.settle();
+  const doc = open.document;
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  // Read-only key gets a clear write-permission 403 error on POST /items
+  await assert.rejects(
+    () => sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#ffd400'}),
+    /쓰기 권한이 없는 키/
+  );
+
+  // Open Settings -> shows '읽기 전용 (쓰기 꺼짐)' for the read-only key
+  doc.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.match(doc.getElementById('settings-body').textContent, /읽기 전용 \(쓰기 꺼짐\)/);
+
+  // Invalid key is refused without overwriting the stored key
+  const keyField = doc.querySelector('#settings-body input[type="password"]');
+  const saveBtn = [...doc.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === 'API 키 저장');
+  keyField.value = 'bad'.repeat(8);
+  saveBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(open.storage.get('np.key'), 'k'.repeat(24), 'invalid key never overwrites stored key');
+
+  // Valid read+write key saves cleanly and updates status to '읽기·쓰기'
+  keyField.value = 'w'.repeat(24);
+  saveBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(open.storage.get('np.key'), 'w'.repeat(24));
+  assert.match(doc.getElementById('settings-body').textContent, /읽기·쓰기/);
+
+  // Highlight POST now succeeds with the read+write key!
+  const ok = await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#ffd400'});
+  assert.equal(ok.held, false);
+  assert.equal(ok.saved.key, 'NNN');
+});

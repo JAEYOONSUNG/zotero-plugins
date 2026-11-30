@@ -32,7 +32,7 @@ import {withRetry, isOffline, mergeQueue} from './net.js';
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v43';
+export const BUILD = 'nonmun-v44';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -180,7 +180,13 @@ async function api(path, {method = 'GET', body = null, headers = {}, tries = nul
     if (isOffline(error)) throw Object.assign(new Error('신호가 없습니다.'), {offline: true});
     throw error;
   });
-  if (response.status === 403) throw Object.assign(new Error('키가 거부되었습니다. 읽기·쓰기 권한을 확인하세요.'), {status: 403});
+  if (response.status === 403) {
+    const write = method !== 'GET';
+    const msg = write
+      ? t('쓰기 권한이 없는 키입니다. 설정에서 키 권한을 확인하세요.')
+      : t('키가 거부되었습니다. 읽기·쓰기 권한을 확인하세요.');
+    throw Object.assign(new Error(msg), {status: 403, write});
+  }
   if (response.status === 412) throw Object.assign(new Error('다른 곳에서 먼저 바뀌었습니다. 새로 고침하고 다시 시도하세요.'), {status: 412});
   if (response.status === 429 || response.status === 503) {
     throw Object.assign(new Error('Zotero 서버가 계속 바쁩니다. 조금 뒤에 다시 시도하세요.'), {status: response.status, busy: true});
@@ -5387,6 +5393,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
   } catch (error) {
     paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
     unpaintMark();
+    if (error.status === 403) showKeyTrouble();
     toast(error.message);
   }
 }
@@ -6946,6 +6953,26 @@ function setConfirmGo(card, label, confirmLabel, run, {bad = false} = {}) {
 }
 const setNote = (group, text) => el('p', {class: 'set-note', text}, group);
 
+async function checkKeyAccess(key = account.key) {
+  if (!key) return null;
+  try {
+    const res = await fetch(`${API}/keys/current`, {
+      headers: {'Zotero-API-Version': '3', 'Zotero-API-Key': key}
+    });
+    if (res.status === 403) return {valid: false, library: false, write: false, notes: false};
+    if (!res.ok) return null;
+    const info = await res.json();
+    const u = (info && info.access && info.access.user) || {};
+    return {
+      valid: true,
+      userID: info && info.userID ? String(info.userID) : '',
+      library: !!u.library,
+      write: !!u.write,
+      notes: !!u.notes
+    };
+  } catch (_) { return null; }
+}
+
 function paintSettings() {
   resetSettingsConfirms();
   const body = $('settings-body');
@@ -6953,9 +6980,52 @@ function paintSettings() {
 
   /* Who this phone is, first: it is the one thing a reader might be asked for. */
   const who = setGroup(body, 'Zotero');
-  setRow(who.card, '사용자 번호', String(account.user || ''));
-  setRow(who.card, 'API 키', account.key ? '이 폰에 저장됨' : '없음');
-  setNote(who.group, '키는 이 폰의 저장 공간에만 있습니다. api.zotero.org와 Dropbox 외에는 어디로도 가지 않습니다.');
+  const userRow = setRow(who.card, '사용자 번호', String(account.user || ''));
+  const keyStatus = setRow(who.card, t('권한'), account.key ? t('확인 중…') : t('없음'));
+  const keyDot = el('span', {class: `dot ${account.key ? 'on' : 'off'}`, 'aria-hidden': 'true'});
+  keyStatus.row.insertBefore(keyDot, keyStatus.said);
+  if (account.key) {
+    checkKeyAccess(account.key).then(perm => {
+      if ($('settings').hidden || !keyStatus.row.isConnected) return;
+      if (!perm) { keyStatus.said.textContent = t('이 폰에 저장됨'); return; }
+      if (!perm.valid) {
+        keyDot.className = 'dot off';
+        keyStatus.said.textContent = t('키가 거부됨');
+      } else if (!perm.write) {
+        keyDot.className = 'dot off';
+        keyStatus.said.textContent = t('읽기 전용 (쓰기 꺼짐)');
+      } else {
+        keyDot.className = 'dot on';
+        keyStatus.said.textContent = t('읽기·쓰기');
+      }
+    });
+  }
+  const keyInput = setField(who.card, 'API 키', '', t('새 키 또는 번호:키'));
+  keyInput.type = 'password';
+  const saveKeyBtn = setGo(who.card, t('API 키 저장'), async () => {
+    const raw = clean(keyInput.value);
+    if (!raw) { toast('새 API 키를 넣어 주세요'); return; }
+    let nextUser = account.user, nextKey = raw;
+    const both = /^(\d{3,})\s*[:|,\s]\s*(\S{12,})$/.exec(raw);
+    if (both) { nextUser = both[1]; nextKey = both[2]; }
+    if (nextKey.length < 12) { toast('API 키가 너무 짧습니다'); return; }
+    saveKeyBtn.disabled = true;
+    try {
+      const perm = await checkKeyAccess(nextKey);
+      if (perm && !perm.valid) { toast('유효하지 않은 키입니다'); return; }
+      if (perm && perm.userID) nextUser = perm.userID;
+      account.save(nextUser, nextKey);
+      keyInput.value = '';
+      userRow.said.textContent = nextUser;
+      if (perm && !perm.write) toast('저장했지만 쓰기 권한이 꺼져 있습니다');
+      else toast('API 키를 저장했습니다');
+      paintSettings();
+    } finally {
+      saveKeyBtn.disabled = false;
+    }
+  });
+  const keyNote = el('p', {class: 'set-note'}, who.group);
+  keyNote.innerHTML = t('줄 긋기·메모에는 쓰기 권한이 필요합니다. <a href="https://www.zotero.org/settings/keys" target="_blank" rel="noopener">zotero.org/settings/keys</a>에서 기존 키의 <b>Allow write access</b>를 켜고 저장하거나 새 키를 붙여넣으세요.');
 
   /* Which build this is, and the way to ask for a newer one — because the usual answer to "is it
      the new version?" should not be "close the app completely and open it again". */
