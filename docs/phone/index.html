@@ -197,6 +197,7 @@
     </div>
     <div class="paper-sub">
       <nav id="paper-mode" class="seg small-seg mode-seg" role="group" aria-label="보기 방식"></nav>
+      <button id="paper-tr" class="pill tr-btn" type="button" aria-pressed="false">번역</button>
       <span class="grow"></span>
       <div id="paper-size" class="art-size" role="group" aria-label="글자 크기" hidden>
         <button id="paper-font-down" class="pill" type="button" aria-label="글자 작게">가-</button>
@@ -244,6 +245,17 @@
       <div class="pin-media"><canvas id="paper-pin-canvas" class="pin-canvas"></canvas></div>
       <p id="paper-pin-cap" class="pin-cap" hidden></p>
       <div id="paper-pin-grab" class="pin-grab" aria-hidden="true"><i></i></div>
+    </aside>
+    <!-- Translation split pane: top/bottom on phone, side-by-side on wide screens or when toggled -->
+    <aside id="paper-tr-pane" class="paper-tr" aria-label="번역" hidden>
+      <div id="paper-tr-grab" class="tr-grab" aria-hidden="true"><i></i></div>
+      <div class="tr-head">
+        <span id="paper-tr-status" class="tr-status grow">번역</span>
+        <button id="paper-tr-layout" class="pill" type="button">위·아래</button>
+        <button id="paper-tr-all" class="pill" type="button">전체 번역</button>
+        <button id="paper-tr-close" class="icon-btn" type="button" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div id="paper-tr-body" class="tr-body"></div>
     </aside>
   </div>
   <!-- Floating inline citation popover -->

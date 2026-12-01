@@ -28,11 +28,13 @@ import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabe
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words} from './list.js';
 import {withRetry, isOffline, mergeQueue} from './net.js';
+import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText,
+        providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v44';
+export const BUILD = 'nonmun-v45';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -42,6 +44,7 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.', meta: 'np.meta.',
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold', pinRatio: 'np.pin.ratio', colOpen: 'np.col.open',
+              trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip'};
 const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽음'], ['done', '완료']];
@@ -91,7 +94,7 @@ function toast(text, {undo = null} = {}) {
 const DB = (() => {
   let open = null;
   const ready = () => open || (open = new Promise((resolve, reject) => {
-    const req = indexedDB.open('nonmun', 4);
+    const req = indexedDB.open('nonmun', 5);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', {keyPath: 'key'});
@@ -102,6 +105,8 @@ const DB = (() => {
       if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', {keyPath: 'key'});
       // Changes made with no signal, waiting for some.
       if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', {keyPath: 'id'});
+      // Paragraph translations cached per paper so reopening works offline with zero extra calls.
+      if (!db.objectStoreNames.contains('translations')) db.createObjectStore('translations', {keyPath: 'key'});
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -4304,7 +4309,12 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                pins: [], activePin: null, lbFig: null, lbZoom: 1, lbCapExpanded: false, lbRenderToken: 0, thumbRendered: new Set(),
                lbOpenedAt: 0, pinOpenedAt: 0, activeCiteKey: '', activeSection: '', artLastTop: 0,
                jumpOrigin: null, jumpTimer: null, activeJumpId: '', scrollSaveTimer: null, explicitAt: false,
-               restoredScroll: false};
+               restoredScroll: false,
+               // Split-view & interleaved translation state.
+               trOpen: false, trLayout: 'stack', trTarget: 'ko', trBlocks: [], trMap: new Map(),
+               trPending: new Set(), trFailed: new Set(), trSource: '', trActiveId: '',
+               trAllBusy: false, trAllAbort: null, trObserver: null, trSyncLock: 0, trSaveTimer: null,
+               trLoadedKey: ''};
 
 export function paperViewMode(held) {
   return held === 'pdf' ? 'pdf' : 'read';
@@ -4389,6 +4399,7 @@ function leftPaper() {
   paper.localMarks = []; paper.markHints.clear();
   clearArticleHits();
   unwrapArticleMarks();
+  resetPaperTranslation();
   const finder = $('paper-finder');
   if (finder) { finder.hidden = true; finder.classList.remove('stepping'); }
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
@@ -4420,6 +4431,7 @@ async function openPaper(item, {at = 0} = {}) {
   paper.localMarks = []; paper.markHints.clear();
   clearArticleHits();
   unwrapArticleMarks();
+  resetPaperTranslation();
   const finder = $('paper-finder');
   if (finder) { finder.hidden = true; finder.classList.remove('stepping'); }
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
@@ -4443,6 +4455,8 @@ async function openPaper(item, {at = 0} = {}) {
   $('paper-view').classList.toggle('night', night);
   $('paper-article').classList.toggle('night', night);
   $('paper-article').classList.toggle('sepia', sepia);
+  const trPane = $('paper-tr-pane');
+  if (trPane) { trPane.classList.toggle('night', night); trPane.classList.toggle('sepia', sepia); }
   $('paper-night').setAttribute('aria-pressed', String(night));
   $('paper-sepia').setAttribute('aria-pressed', String(sepia));
   const foldedBar = localStorage.getItem(KEYS.barFold) === 'on';
@@ -4543,6 +4557,7 @@ function reportPaperPage(n, total) {
   highlightNearStripFigures();
   if (paper.viewMode === 'pdf') {
     syncActiveJumpUI();
+    if (paper.trOpen && Date.now() > paper.trSyncLock) syncTrToPage(page);
     if (paper.jumpOrigin && !paper.jumpSettling && paper.jumpLandedPage && Math.abs(page - paper.jumpLandedPage) > 1) {
       paper.jumpOrigin = null;
       $('paper-back-jump').hidden = true;
@@ -5204,6 +5219,11 @@ function drawMarkBar(mode, info) {
         listenFromParagraph(info.page, info.text);
       });
     }
+    const trBtn = el('button', {class: 'pill quiet', type: 'button', text: '이 문단 번역'}, tools);
+    trBtn.addEventListener('click', () => {
+      hideMarkBar({keep: false});
+      openPaperTranslation({focusId: info.trId || ''});
+    });
     const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
     copy.addEventListener('click', () => copyPicked());
   } else if (mode === 'picked' && info.articleOnly) {
@@ -5499,6 +5519,11 @@ function applyPaperViewMode(nextMode, {save = true, syncPage = true} = {}) {
       toast('글자를 길게 누르면 줄을 그을 수 있습니다');
     }
   }
+  if (paper.trOpen) {
+    paper.trLayout = normalizeSplitLayout(paper.trLayout, {wide: (window.innerWidth || 0) >= 720, allowInline: target === 'read'});
+    applyTrLayout();
+    renderPaperTranslation();
+  }
 }
 
 function scrollArticleToPage(n) {
@@ -5753,12 +5778,24 @@ function updateArticlePageFromScroll() {
       paper.activeJumpId = curJump;
       syncActiveJumpUI();
     }
+    if (paper.trOpen && Date.now() > paper.trSyncLock) {
+      let curTr = '';
+      for (const pNode of host.querySelectorAll('.art-p[data-tr-id]')) {
+        const r = pNode.getBoundingClientRect ? pNode.getBoundingClientRect() : null;
+        if (r && r.bottom >= topEdge + 12) { curTr = pNode.dataset.trId || ''; break; }
+      }
+      if (curTr) {
+        if (paper.trLayout === 'inline') translateAround(curTr, 3);
+        else syncTrToBlock(curTr, {scrollPane: true});
+      }
+    }
   });
 }
 
-function appendRichParagraph(text, parent, page, blockId = '') {
+function appendRichParagraph(text, parent, page, blockId = '', trId = '') {
   const attrs = {class: 'art-p', 'data-page': String(page || 1)};
   if (blockId) attrs['data-block-id'] = blockId;
+  if (trId) attrs['data-tr-id'] = trId;
   const p = el('p', attrs, parent);
   const tokens = tokenizeParagraph(text, paper.guide);
   for (const tok of tokens) {
@@ -5891,9 +5928,14 @@ function renderPaperArticle() {
       'data-jump-anchor': majorByTarget.get('art-abs') || 'jump-abstract'
     }, inner);
     el('p', {class: 'art-abs-label', text: '초록'}, abs);
-    for (const para of art.abstract.split(/\n\s*\n/)) appendRichParagraph(para, abs, 1);
+    let absIdx = 0;
+    for (const para of art.abstract.split(/\n\s*\n/)) {
+      if (!clean(para)) continue;
+      appendRichParagraph(para, abs, 1, '', `tr-abs-${absIdx++}`);
+    }
   }
 
+  let bodyIdx = 0;
   for (const sec of art.sections || []) {
     const secAttrs = {
       class: 'art-sec', 'data-page': String(sec.page || 1),
@@ -5921,7 +5963,8 @@ function renderPaperArticle() {
       }
     }
     for (const block of sec.blocks || []) {
-      appendRichParagraph(block.text, bodyWrap, block.page, block.id);
+      const trId = block.id || `tr-b-${bodyIdx++}`;
+      appendRichParagraph(block.text, bodyWrap, block.page, block.id, trId);
       for (const fig of block.figuresAfter || []) renderInlineFigureCard(fig, bodyWrap);
     }
   }
@@ -5951,6 +5994,7 @@ function renderPaperArticle() {
   paintArticleMarks();
   renderPaperStrip();
   syncActiveFigureUI();
+  if (paper.trOpen) refreshPaperTranslation();
 }
 
 function renderPaperStrip() {
@@ -6094,7 +6138,455 @@ async function buildPaperGuide(item) {
     }
   } else {
     renderPaperStrip();
+    if (paper.trOpen) refreshPaperTranslation();
   }
+}
+
+/* ---------- Mobile Split-View & Bilingual Paper Translation ---------- */
+const trLayoutLabel = layout => (layout === 'side' ? t('나란히') : layout === 'inline' ? t('문단별') : t('위·아래'));
+const TR_DETENTS = [0.32, 0.48, 0.66];
+const TR_CACHE_KEEP = 150;
+
+function disconnectTrObserver() {
+  if (paper.trObserver) { try { paper.trObserver.disconnect(); } catch (_) {} paper.trObserver = null; }
+}
+
+function clearInlineTranslations() {
+  const host = $('paper-article');
+  if (!host) return;
+  for (const node of [...host.querySelectorAll('.art-tr')]) node.remove();
+}
+
+function resetPaperTranslation() {
+  if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} paper.trAllAbort = null; }
+  paper.trAllBusy = false;
+  paper.trOpen = false;
+  paper.trBlocks = [];
+  paper.trMap = new Map();
+  paper.trPending = new Set();
+  paper.trFailed = new Set();
+  paper.trSource = '';
+  paper.trActiveId = '';
+  paper.trLoadedKey = '';
+  clearTimeout(paper.trSaveTimer); paper.trSaveTimer = null;
+  disconnectTrObserver();
+  clearInlineTranslations();
+  const pane = $('paper-tr-pane'), stage = $('paper-stage'), btn = $('paper-tr');
+  if (pane) { pane.hidden = true; pane.classList.remove('inline-bar'); pane.style.height = ''; }
+  if (stage) stage.classList.remove('tr-stack', 'tr-side');
+  if (btn) { btn.classList.remove('on'); btn.setAttribute('aria-pressed', 'false'); }
+  const body = $('paper-tr-body');
+  if (body) body.textContent = '';
+}
+
+function collectTrBlocks() {
+  const blocks = [];
+  const art = paper.article;
+  if (art) {
+    if (art.abstract) {
+      let absIdx = 0;
+      for (const para of art.abstract.split(/\n\s*\n/)) {
+        const text = clean(para);
+        if (!text) continue;
+        blocks.push({
+          id: `tr-abs-${absIdx}`, blockId: 'art-abs', page: 1,
+          heading: absIdx === 0 ? t('초록') : '', text, hash: hashBlockText(text)
+        });
+        absIdx++;
+      }
+    }
+    let bodyIdx = 0;
+    for (const sec of art.sections || []) {
+      let firstInSec = true;
+      for (const b of sec.blocks || []) {
+        const text = clean(b.text);
+        if (!text) continue;
+        const id = b.id || `tr-b-${bodyIdx++}`;
+        blocks.push({
+          id, blockId: b.id || '', page: b.page || sec.page || 1,
+          heading: firstInSec ? (sec.heading || '') : '', text, hash: hashBlockText(text)
+        });
+        firstInSec = false;
+      }
+    }
+  } else if (paper.articlePages && paper.articlePages.size) {
+    let idx = 0;
+    for (const [pageNum, pageText] of [...paper.articlePages.entries()].sort((a, b) => a[0] - b[0])) {
+      for (const para of String(pageText || '').split(/\n\s*\n/)) {
+        const text = clean(para);
+        if (text.length < 24) continue;
+        blocks.push({id: `tr-pg-${idx++}`, blockId: '', page: pageNum, heading: '', text, hash: hashBlockText(text)});
+      }
+    }
+  }
+  return blocks;
+}
+
+function applyTrRatio() {
+  const pane = $('paper-tr-pane'), stage = $('paper-stage');
+  if (!pane) return;
+  if (paper.trLayout !== 'stack') { pane.style.height = ''; return; }
+  const saved = Number(localStorage.getItem(KEYS.trRatio));
+  const ratio = Number.isFinite(saved) && saved >= 0.24 && saved <= 0.76 ? saved : 0.48;
+  const stageH = stage ? stage.clientHeight : 0;
+  if (stageH > 260) pane.style.height = `${Math.max(148, Math.round(stageH * ratio))}px`;
+  else pane.style.height = `${Math.round(ratio * 100)}%`;
+}
+
+function applyTrLayout() {
+  const stage = $('paper-stage'), pane = $('paper-tr-pane'), layoutBtn = $('paper-tr-layout'), btn = $('paper-tr');
+  const open = paper.trOpen;
+  if (btn) { btn.classList.toggle('on', open); btn.setAttribute('aria-pressed', String(open)); }
+  if (!pane || !stage) return;
+  if (!open) {
+    pane.hidden = true;
+    pane.classList.remove('inline-bar');
+    pane.style.height = '';
+    stage.classList.remove('tr-stack', 'tr-side');
+    clearInlineTranslations();
+    resizeViewerSoon();
+    return;
+  }
+  const allowInline = paper.viewMode === 'read';
+  paper.trLayout = normalizeSplitLayout(paper.trLayout, {wide: (window.innerWidth || 0) >= 720, allowInline});
+  pane.hidden = false;
+  stage.classList.toggle('tr-stack', paper.trLayout === 'stack' || paper.trLayout === 'inline');
+  stage.classList.toggle('tr-side', paper.trLayout === 'side');
+  pane.classList.toggle('inline-bar', paper.trLayout === 'inline');
+  if (layoutBtn) layoutBtn.textContent = trLayoutLabel(paper.trLayout);
+  applyTrRatio();
+  resizeViewerSoon();
+}
+
+function updateTrStatus() {
+  const statusEl = $('paper-tr-status'), allBtn = $('paper-tr-all');
+  const total = paper.trBlocks.length;
+  const done = paper.trBlocks.reduce((n, b) => n + (paper.trMap.has(b.hash) ? 1 : 0), 0);
+  if (statusEl) {
+    if (!total) statusEl.textContent = t('번역');
+    else if (paper.trAllBusy) statusEl.textContent = T('번역 중 {0}/{1}', done, total);
+    else if (done >= total) statusEl.textContent = paper.trSource === 'zotero' ? t('Zotero 번역본') : t('번역 완료');
+    else if (done > 0) statusEl.textContent = T('번역 · {0}/{1}', done, total);
+    else statusEl.textContent = t('번역');
+  }
+  if (allBtn) {
+    allBtn.hidden = total === 0 || (done >= total && !paper.trAllBusy);
+    allBtn.textContent = paper.trAllBusy ? t('중지') : t('전체 번역');
+  }
+}
+
+function scheduleSaveTrCache() {
+  if (!paper.item || !paper.trMap.size) return;
+  const cacheKey = `${paper.item.key}:${paper.trTarget}`;
+  const snapshot = Object.fromEntries(paper.trMap.entries());
+  clearTimeout(paper.trSaveTimer);
+  paper.trSaveTimer = setTimeout(async () => {
+    try {
+      await DB.put('translations', [{key: cacheKey, target: paper.trTarget, map: snapshot, at: Date.now()}]);
+      const rows = await DB.all('translations');
+      if (rows.length > TR_CACHE_KEEP) {
+        const old = rows.sort((a, b) => (a.at || 0) - (b.at || 0)).slice(0, rows.length - TR_CACHE_KEEP);
+        await DB.remove('translations', old.map(r => r.key));
+      }
+    } catch (_) {}
+  }, 450);
+}
+
+function paintTrNodeState(node, block) {
+  if (!node || !block) return;
+  const translated = paper.trMap.get(block.hash);
+  node.classList.remove('pending', 'failed');
+  if (translated) {
+    node.textContent = translated;
+  } else if (paper.trPending.has(block.hash)) {
+    node.classList.add('pending');
+    node.textContent = t('번역 중…');
+  } else if (paper.trFailed.has(block.hash)) {
+    node.classList.add('failed');
+    node.textContent = t('번역 실패 · 다시 시도');
+  } else {
+    node.classList.add('pending');
+    node.textContent = t('눌러서 번역');
+  }
+}
+
+function updateTrBlockUI(block) {
+  if (!block) return;
+  const body = $('paper-tr-body');
+  if (body) {
+    const card = body.querySelector(`.tr-block[data-tr-id="${block.id}"]`);
+    if (card) paintTrNodeState(card, block);
+  }
+  const art = $('paper-article');
+  if (art) {
+    const inlineNode = art.querySelector(`.art-tr[data-tr-for="${block.id}"]`);
+    if (inlineNode) paintTrNodeState(inlineNode, block);
+  }
+  updateTrStatus();
+}
+
+async function translateBlockById(id, {force = false, signal = undefined} = {}) {
+  const block = paper.trBlocks.find(b => b.id === id);
+  if (!block) return false;
+  if (!force && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return true; }
+  if (paper.trPending.has(block.hash)) return false;
+  const ownerKey = paper.item && paper.item.key;
+  paper.trPending.add(block.hash);
+  paper.trFailed.delete(block.hash);
+  updateTrBlockUI(block);
+  try {
+    const res = await translateText(block.text, {
+      target: paper.trTarget,
+      apiKey: localStorage.getItem(KEYS.trKey) || '',
+      signal
+    });
+    if (!paper.item || paper.item.key !== ownerKey) return false;
+    paper.trPending.delete(block.hash);
+    if (res && res.text) {
+      paper.trMap.set(block.hash, res.text);
+      if (paper.trSource !== 'zotero') paper.trSource = res.provider || '';
+      updateTrBlockUI(block);
+      scheduleSaveTrCache();
+      return true;
+    }
+    paper.trFailed.add(block.hash);
+    updateTrBlockUI(block);
+    return false;
+  } catch (err) {
+    paper.trPending.delete(block.hash);
+    if (err && err.name === 'AbortError') { updateTrBlockUI(block); return false; }
+    if (!paper.item || paper.item.key !== ownerKey) return false;
+    paper.trFailed.add(block.hash);
+    updateTrBlockUI(block);
+    return false;
+  }
+}
+
+function translateAround(id, ahead = 3) {
+  if (!paper.trOpen || !paper.trBlocks.length) return;
+  const idx = id ? paper.trBlocks.findIndex(b => b.id === id) : 0;
+  const start = idx >= 0 ? idx : 0;
+  const slice = paper.trBlocks.slice(start, start + ahead + 1);
+  for (const b of slice) {
+    if (!paper.trMap.has(b.hash) && !paper.trPending.has(b.hash) && !paper.trFailed.has(b.hash)) {
+      translateBlockById(b.id).catch(() => {});
+    }
+  }
+}
+
+async function translateAllBlocks() {
+  if (paper.trAllBusy) {
+    if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} }
+    paper.trAllAbort = null;
+    paper.trAllBusy = false;
+    updateTrStatus();
+    return;
+  }
+  const todo = paper.trBlocks.filter(b => !paper.trMap.has(b.hash));
+  if (!todo.length) { updateTrStatus(); return; }
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  paper.trAllAbort = ctrl;
+  paper.trAllBusy = true;
+  updateTrStatus();
+  let cursor = 0;
+  const worker = async () => {
+    while (paper.trAllBusy && (!ctrl || !ctrl.signal.aborted)) {
+      const idx = cursor++;
+      if (idx >= todo.length) break;
+      await translateBlockById(todo[idx].id, {force: true, signal: ctrl ? ctrl.signal : undefined});
+    }
+  };
+  try {
+    await Promise.all([worker(), worker()]);
+  } finally {
+    if (paper.trAllAbort === ctrl) {
+      paper.trAllAbort = null;
+      paper.trAllBusy = false;
+      updateTrStatus();
+    }
+  }
+}
+
+function syncTrToBlock(id, {scrollPane = true} = {}) {
+  if (!id || !paper.trOpen || paper.trLayout === 'inline') return;
+  const body = $('paper-tr-body');
+  if (!body) return;
+  if (paper.trActiveId !== id) {
+    paper.trActiveId = id;
+    for (const elNode of body.querySelectorAll('.tr-block.active')) elNode.classList.remove('active');
+    const target = body.querySelector(`.tr-block[data-tr-id="${id}"]`);
+    if (target) {
+      target.classList.add('active');
+      if (scrollPane) {
+        const want = Math.max(0, (target.offsetTop || 0) - 12);
+        if (typeof body.scrollTo === 'function') {
+          try { body.scrollTo({top: want, behavior: 'smooth'}); } catch (_) { body.scrollTop = want; }
+        } else {
+          body.scrollTop = want;
+        }
+      }
+    }
+  }
+  translateAround(id, 3);
+}
+
+function syncTrToPage(page) {
+  if (!paper.trOpen || !paper.trBlocks.length) return;
+  const hit = paper.trBlocks.find(b => b.page >= page) || paper.trBlocks[paper.trBlocks.length - 1];
+  if (hit) syncTrToBlock(hit.id, {scrollPane: true});
+}
+
+function observeTrBlocks(container, selector) {
+  disconnectTrObserver();
+  if (!container || !paper.trOpen) return;
+  const nodes = [...container.querySelectorAll(selector)];
+  if (!nodes.length) return;
+  if (typeof IntersectionObserver === 'function') {
+    paper.trObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const id = entry.target.dataset.trId || entry.target.dataset.trFor;
+        if (id) translateAround(id, 2);
+      }
+    }, {root: container, rootMargin: '220px 0px'});
+    for (const n of nodes) paper.trObserver.observe(n);
+  } else {
+    translateAround(nodes[0].dataset.trId || nodes[0].dataset.trFor, 3);
+  }
+}
+
+function paintInlineTranslations() {
+  clearInlineTranslations();
+  if (!paper.trOpen || paper.trLayout !== 'inline') return;
+  const host = $('paper-article');
+  if (!host) return;
+  for (const block of paper.trBlocks) {
+    const pNode = host.querySelector(`.art-p[data-tr-id="${block.id}"]`);
+    if (!pNode || !pNode.parentNode) continue;
+    const box = document.createElement('div');
+    box.className = 'art-tr';
+    box.dataset.trFor = block.id;
+    paintTrNodeState(box, block);
+    box.addEventListener('click', event => {
+      event.stopPropagation();
+      if (!paper.trMap.has(block.hash)) translateBlockById(block.id, {force: true});
+    });
+    pNode.parentNode.insertBefore(box, pNode.nextSibling);
+  }
+  observeTrBlocks(host, '.art-tr');
+  updateTrStatus();
+}
+
+function renderPaperTranslation({focusId = ''} = {}) {
+  const body = $('paper-tr-body');
+  if (!body || !paper.trOpen) return;
+  disconnectTrObserver();
+  if (paper.trLayout === 'inline') {
+    body.textContent = '';
+    paintInlineTranslations();
+    if (focusId) translateAround(focusId, 2);
+    else if (paper.trBlocks.length) translateAround(paper.trBlocks[0].id, 3);
+    return;
+  }
+  clearInlineTranslations();
+  body.textContent = '';
+  if (!paper.trBlocks.length) {
+    el('p', {class: 'muted small', text: '번역할 본문이 없습니다'}, body);
+    updateTrStatus();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const block of paper.trBlocks) {
+    if (block.heading) el('h4', {class: 'tr-sec-h', text: block.heading}, frag);
+    const card = document.createElement('p');
+    card.className = 'tr-block';
+    card.dataset.trId = block.id;
+    card.dataset.page = String(block.page || 1);
+    if (paper.trActiveId === block.id) card.classList.add('active');
+    paintTrNodeState(card, block);
+    card.addEventListener('click', () => {
+      paper.trSyncLock = Date.now() + 550;
+      if (!paper.trMap.has(block.hash)) translateBlockById(block.id, {force: true});
+      syncTrToBlock(block.id, {scrollPane: false});
+      if (paper.viewMode === 'read' && !$('paper-article').hidden) {
+        const orig = $('paper-article').querySelector(`.art-p[data-tr-id="${block.id}"]`);
+        if (orig) scrollArticleToElement(orig);
+      } else {
+        gotoPaperPage(block.page);
+      }
+    });
+    frag.appendChild(card);
+  }
+  body.appendChild(frag);
+  observeTrBlocks(body, '.tr-block');
+  updateTrStatus();
+  const initialId = focusId || paper.trActiveId
+    || (paper.viewMode === 'pdf' && paper.viewer
+        ? (paper.trBlocks.find(b => b.page >= paper.viewer.page())?.id || paper.trBlocks[0].id)
+        : (paper.trBlocks.find(b => b.page >= paper.articlePage)?.id || paper.trBlocks[0].id));
+  if (initialId) syncTrToBlock(initialId, {scrollPane: true});
+}
+
+async function loadSavedTranslationsForPaper() {
+  if (!paper.item || !paper.trBlocks.length) return;
+  const sample = paper.trBlocks.slice(0, 4).map(b => b.text).join(' ');
+  paper.trTarget = detectTargetLang(sample);
+  const cacheKey = `${paper.item.key}:${paper.trTarget}`;
+  if (paper.trLoadedKey === cacheKey) return;
+  paper.trLoadedKey = cacheKey;
+  const item = paper.item;
+  try {
+    const cached = await DB.get('translations', cacheKey);
+    if (paper.item !== item) return;
+    if (cached && cached.map && typeof cached.map === 'object') {
+      for (const [h, txt] of Object.entries(cached.map)) {
+        if (txt && !paper.trMap.has(h)) paper.trMap.set(h, txt);
+      }
+    }
+  } catch (_) {}
+  try {
+    const note = await translationFor(item);
+    if (paper.item !== item) return;
+    if (note && note.html) {
+      const {pairs} = parseNotePairs(note.html);
+      const matched = matchSavedTranslation(paper.trBlocks, pairs);
+      if (matched.size) {
+        paper.trSource = 'zotero';
+        for (const [blockId, txt] of matched) {
+          const blk = paper.trBlocks.find(b => b.id === blockId);
+          if (blk && txt) paper.trMap.set(blk.hash, txt);
+        }
+      }
+    }
+  } catch (_) {}
+}
+
+async function refreshPaperTranslation({focusId = ''} = {}) {
+  paper.trBlocks = collectTrBlocks();
+  await loadSavedTranslationsForPaper();
+  if (!paper.trOpen) return;
+  renderPaperTranslation({focusId});
+}
+
+async function openPaperTranslation({focusId = ''} = {}) {
+  if (!paper.item) return;
+  if (!paper.trOpen && (window.innerWidth || 0) < 860 && !$('paper-pin').hidden) closePinnedFigures();
+  paper.trOpen = true;
+  const savedLayout = localStorage.getItem(KEYS.trLayout) || '';
+  paper.trLayout = normalizeSplitLayout(savedLayout, {
+    wide: (window.innerWidth || 0) >= 720,
+    allowInline: paper.viewMode === 'read'
+  });
+  applyTrLayout();
+  await refreshPaperTranslation({focusId});
+}
+
+function closePaperTranslation() {
+  if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} paper.trAllAbort = null; }
+  paper.trAllBusy = false;
+  paper.trOpen = false;
+  disconnectTrObserver();
+  applyTrLayout();
 }
 
 function togglePaperNav(force) {
@@ -6492,6 +6984,7 @@ function closePinnedFigures() {
 
 function pinFigure(fig, {toggle = false} = {}) {
   if (!fig) return;
+  if ((window.innerWidth || 0) < 860 && paper.trOpen) closePaperTranslation();
   const pane = $('paper-pin');
   if (toggle && !pane.hidden && paper.activePin && paper.activePin.id === fig.id) {
     closePinnedFigures();
@@ -7026,6 +7519,34 @@ function paintSettings() {
   });
   const keyNote = el('p', {class: 'set-note'}, who.group);
   keyNote.innerHTML = t('줄 긋기·메모에는 쓰기 권한이 필요합니다. <a href="https://www.zotero.org/settings/keys" target="_blank" rel="noopener">zotero.org/settings/keys</a>에서 기존 키의 <b>Allow write access</b>를 켜고 저장하거나 새 키를 붙여넣으세요.');
+
+  /* Optional AI translation key: free auto-translation & saved Zotero translations work with zero setup. */
+  const trGroup = setGroup(body, t('번역'));
+  const savedTrKey = localStorage.getItem(KEYS.trKey) || '';
+  const trProv = providerOfKey(savedTrKey);
+  const trModeLabel = trProv === 'gemini' ? 'Gemini' : trProv === 'openai' ? 'OpenAI' : t('무료 자동 번역');
+  const trRow = setRow(trGroup.card, t('번역기'), trModeLabel);
+  const trDot = el('span', {class: `dot ${trProv ? 'on' : 'off'}`, 'aria-hidden': 'true'});
+  trRow.row.insertBefore(trDot, trRow.said);
+  const trInput = setField(trGroup.card, t('AI 키 (선택)'), savedTrKey, t('Gemini 또는 OpenAI 키'));
+  trInput.type = 'password';
+  setGo(trGroup.card, t('번역 키 저장'), () => {
+    const val = clean(trInput.value);
+    if (!val) {
+      localStorage.removeItem(KEYS.trKey);
+      toast('번역 키를 비웠습니다');
+      paintSettings();
+      return;
+    }
+    if (!providerOfKey(val)) {
+      toast('Gemini(AIza…) 또는 OpenAI(sk-…) 키를 넣어 주세요');
+      return;
+    }
+    localStorage.setItem(KEYS.trKey, val);
+    toast('번역 키를 저장했습니다');
+    paintSettings();
+  });
+  setNote(trGroup.group, t('키를 넣지 않아도 무료 자동 번역과 Zotero 번역본을 바로 쓸 수 있습니다. Gemini(AIza…) 또는 OpenAI(sk-…) 키를 넣으면 논문 전문 용어를 더 자연스럽게 번역합니다.'));
 
   /* Which build this is, and the way to ask for a newer one — because the usual answer to "is it
      the new version?" should not be "close the app completely and open it again". */
@@ -7661,6 +8182,7 @@ function wire() {
       if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
       if (!$('paper-menu').hidden) { showMenu(false); return; }
       if (!$('paper-pin').hidden) { closePinnedFigures(); return; }
+      if (paper.trOpen) { closePaperTranslation(); return; }
       if (!$('paper-nav').hidden) { togglePaperNav(false); return; }
       if (!$('paper-finder').hidden || !$('paper-jump').hidden) {
         closeFinder(); $('paper-jump').hidden = true; return;
@@ -7842,12 +8364,15 @@ function wire() {
     localStorage.setItem(NIGHT, on ? 'on' : 'off');
     $('paper-view').classList.toggle('night', on);
     $('paper-article').classList.toggle('night', on);
+    $('paper-tr-pane').classList.toggle('night', on);
     if (on) {
       $('paper-article').classList.remove('sepia');
+      $('paper-tr-pane').classList.remove('sepia');
       $('paper-sepia').setAttribute('aria-pressed', 'false');
     } else {
       const sep = sepiaOn();
       $('paper-article').classList.toggle('sepia', sep);
+      $('paper-tr-pane').classList.toggle('sepia', sep);
       $('paper-sepia').setAttribute('aria-pressed', String(sep));
     }
     $('paper-night').setAttribute('aria-pressed', String(on));
@@ -7860,12 +8385,72 @@ function wire() {
       localStorage.setItem(NIGHT, 'off');
       $('paper-view').classList.remove('night');
       $('paper-article').classList.remove('night');
+      $('paper-tr-pane').classList.remove('night');
       $('paper-night').setAttribute('aria-pressed', 'false');
     }
     $('paper-article').classList.toggle('sepia', on);
+    $('paper-tr-pane').classList.toggle('sepia', on);
     $('paper-sepia').setAttribute('aria-pressed', String(on));
     showMenu(false);
   });
+  $('paper-tr').addEventListener('click', () => {
+    if (paper.trOpen) closePaperTranslation();
+    else openPaperTranslation();
+  });
+  $('paper-tr-close').addEventListener('click', closePaperTranslation);
+  $('paper-tr-all').addEventListener('click', () => translateAllBlocks());
+  $('paper-tr-layout').addEventListener('click', () => {
+    const next = nextSplitLayout(paper.trLayout, {allowInline: paper.viewMode === 'read'});
+    paper.trLayout = next;
+    localStorage.setItem(KEYS.trLayout, next);
+    applyTrLayout();
+    renderPaperTranslation();
+  });
+  let trResize = null, trResizedAt = 0;
+  $('paper-tr-grab').addEventListener('click', () => {
+    if (Date.now() - trResizedAt < 400) return;
+    const saved = Number(localStorage.getItem(KEYS.trRatio)) || 0.48;
+    const next = TR_DETENTS[(TR_DETENTS.findIndex(d => Math.abs(d - saved) < 0.08) + 1) % TR_DETENTS.length];
+    localStorage.setItem(KEYS.trRatio, String(next));
+    applyTrRatio();
+    resizeViewerSoon();
+  });
+  $('paper-tr-grab').addEventListener('touchstart', event => {
+    if (paper.trLayout !== 'stack') return;
+    const t0 = event.touches && event.touches[0];
+    if (!t0) return;
+    const pane = $('paper-tr-pane'), stage = $('paper-stage');
+    const stageH = stage ? stage.clientHeight : (window.innerHeight || 700);
+    const startH = pane ? (pane.getBoundingClientRect().height || stageH * 0.48) : stageH * 0.48;
+    trResize = {startY: t0.clientY, startH, stageH, lastH: startH, moved: false};
+  }, {passive: true});
+  $('paper-tr-grab').addEventListener('touchmove', event => {
+    if (!trResize || paper.trLayout !== 'stack') return;
+    const t0 = event.touches && event.touches[0];
+    if (!t0) return;
+    if (Math.abs(t0.clientY - trResize.startY) >= 6) trResize.moved = true;
+    event.preventDefault();
+    const maxH = Math.round(trResize.stageH * 0.76);
+    const nextH = Math.max(96, Math.min(maxH, Math.round(trResize.startH - (t0.clientY - trResize.startY))));
+    trResize.lastH = nextH;
+    const pane = $('paper-tr-pane');
+    if (pane) pane.style.height = `${nextH}px`;
+  }, {passive: false});
+  const endTrResize = () => {
+    if (!trResize) return;
+    const {lastH, stageH, moved} = trResize;
+    trResize = null;
+    if (!moved) return;
+    trResizedAt = Date.now();
+    if (lastH < 120) { closePaperTranslation(); return; }
+    const ratio = lastH / Math.max(200, stageH);
+    const best = TR_DETENTS.reduce((a, b) => (Math.abs(b - ratio) < Math.abs(a - ratio) ? b : a), TR_DETENTS[1]);
+    localStorage.setItem(KEYS.trRatio, String(best));
+    applyTrRatio();
+    resizeViewerSoon();
+  };
+  $('paper-tr-grab').addEventListener('touchend', endTrResize, {passive: true});
+  $('paper-tr-grab').addEventListener('touchcancel', endTrResize, {passive: true});
   $('paper-font-down').addEventListener('click', () => stepArticleFont(-1));
   $('paper-font-up').addEventListener('click', () => stepArticleFont(1));
   $('paper-article').addEventListener('scroll', updateArticlePageFromScroll, {passive: true});
@@ -7893,7 +8478,7 @@ function wire() {
       try { if (window.getSelection && String(window.getSelection() || '').trim()) return; } catch (_) {}
       artHeld = Date.now();
       const rect = pNode.getBoundingClientRect ? pNode.getBoundingClientRect() : {left: 20, right: 300, top: t0.clientY, bottom: t0.clientY + 20};
-      drawMarkBar('para', {text: pNode.textContent || '', page: Number(pNode.dataset.page) || paper.articlePage || 1, at: {left: rect.left, right: rect.right, top: t0.clientY - 12, bottom: t0.clientY + 12}});
+      drawMarkBar('para', {text: pNode.textContent || '', page: Number(pNode.dataset.page) || paper.articlePage || 1, trId: pNode.dataset.trId || '', at: {left: rect.left, right: rect.right, top: t0.clientY - 12, bottom: t0.clientY + 12}});
     }, 620);
   }, {passive: true});
   $('paper-article').addEventListener('touchmove', event => {
@@ -7959,7 +8544,7 @@ function wire() {
       const sel = window.getSelection && String(window.getSelection() || '').trim();
       if (sel) return;
     } catch (_) {}
-    if (on && typeof on.closest === 'function' && on.closest('button, a, canvas, figcaption')) return;
+    if (on && typeof on.closest === 'function' && on.closest('button, a, canvas, figcaption, .art-tr')) return;
     const bare = !$('paper').classList.contains('bare');
     $('paper').classList.toggle('bare', bare);
     showPageNow(bare);

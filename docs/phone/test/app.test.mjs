@@ -1909,8 +1909,8 @@ test('the settings screen is groups of rows, not a form', async () => {
   await open.settle();
   const body = open.document.getElementById('settings-body');
   const heads = [...body.querySelectorAll('.set-head')].map(h => h.textContent);
-  assert.deepEqual(heads, ['Zotero', '앱', '라이브러리', 'Dropbox — PDF 원본', '홈 화면 앱'],
-    'who this phone is first, then what it holds');
+  assert.deepEqual(heads, ['Zotero', '번역', '앱', '라이브러리', 'Dropbox — PDF 원본', '홈 화면 앱'],
+    'who this phone is first, then translation and what it holds');
   // Every group is a card of rows with a quiet label above it and the explaining below.
   for (const group of body.querySelectorAll('.set-group')) {
     assert.ok(group.querySelector('.card.rows'), 'a card of rows');
@@ -1926,13 +1926,14 @@ test('the settings screen is groups of rows, not a form', async () => {
   // The light beside 연결 comes before the word, and says which way it is.
   const linked = find('연결');
   assert.ok(linked.querySelector('.dot.off'), 'not connected, and the light says so');
-  // The two text boxes are rows themselves, right-aligned, not boxed-off fields.
+  // The text boxes are rows themselves, right-aligned, not boxed-off fields.
   assert.equal(body.querySelectorAll('.field').length, 0, 'nothing is a form field any more');
-  assert.equal(body.querySelectorAll('.set-field input').length, 2, 'the app key and the folder are rows');
+  assert.equal(body.querySelectorAll('.set-field input').length, 4,
+    'Zotero API key, optional translation AI key, Dropbox app key and folder are rows');
   // What can be pressed stands in the tint that says so, and what cannot be undone is red.
   const go = [...body.querySelectorAll('.set-go')].map(b => b.textContent);
-  assert.deepEqual(go, ['업데이트 확인', '앱 새로 받기', 'PDF 비우기', '라이브러리 다시 받기', '연결', '폴더만 저장',
-    '키까지 함께 담기', '키 복사']);
+  assert.deepEqual(go, ['API 키 저장', '번역 키 저장', '업데이트 확인', '앱 새로 받기', 'PDF 비우기',
+    '라이브러리 다시 받기', '연결', '폴더만 저장', '키까지 함께 담기', '키 복사']);
 });
 
 test('a paper comes out as BibTeX a reference manager will take', async () => {
@@ -4943,4 +4944,108 @@ test('설정에서 Zotero 키의 쓰기 권한을 확인하고 새 키로 교체
   const ok = await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#ffd400'});
   assert.equal(ok.held, false);
   assert.equal(ok.saved.key, 'NNN');
+});
+
+test('번역 스플릿 뷰: 위·아래 / 나란히 / 문단별 전환, Zotero 저장 번역 재사용, 무료 자동 번역 및 설정 AI 키 저장', async () => {
+  const fulltext = [
+    'Introduction\n\n',
+    'Bacteria have evolved diverse immune pathways to counter viral predation across natural environments.\n\n',
+    'Results\n\n',
+    'Expression of the operon abolished viral plaque formation across all tested clinical strains.\n'
+  ].join('');
+  const savedTrNote = {
+    key: 'TR1',
+    data: {
+      itemType: 'note',
+      note: '<h1>Defense Islands (KO)</h1><h2>Introduction (p. 1)</h2>'
+        + '<p>Bacteria have evolved diverse immune pathways to counter viral predation across natural environments.</p>'
+        + '<blockquote><p>박테리아는 자연 환경에서 바이러스 포식에 맞서 다양한 면역 경로를 진화시켰다.</p></blockquote>'
+    }
+  };
+  const base = fakeServer({children: [...PDF_CHILD, savedTrNote], fulltext});
+  let liveTrCalls = 0;
+  const server = {
+    sent: base.sent,
+    fetchImpl: async (input, init = {}) => {
+      const url = String(typeof input === 'string' ? input : input.url);
+      if (url.includes('translate.googleapis.com')) {
+        liveTrCalls++;
+        return new Response(JSON.stringify([[['오페론 발현은 모든 시험 균주에서 바이러스 플라크 형성을 차단했다.', 'src']]]), {
+          status: 200, headers: {'Content-Type': 'application/json'}
+        });
+      }
+      if (url.includes('api.mymemory.translated.net')) {
+        liveTrCalls++;
+        return new Response(JSON.stringify({
+          responseStatus: 200, quotaFinished: false,
+          responseData: {translatedText: '오페론 발현은 모든 시험 균주에서 바이러스 플라크 형성을 차단했다.'}
+        }), {status: 200, headers: {'Content-Type': 'application/json'}});
+      }
+      return base.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({server});
+  await open.settle();
+  const doc = open.document;
+  open.window.innerWidth = 390;
+
+  // Open paper -> fallback article mode
+  doc.querySelector('#list .row.paper').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(20);
+  doc.querySelector('#detail .paper-start').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  doc.querySelector('#paper-msg [data-open-article]').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+
+  // Tap 번역 button -> opens Top/Bottom (위·아래) split view on phone
+  const trBtn = doc.getElementById('paper-tr');
+  trBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(30);
+  const stage = doc.getElementById('paper-stage');
+  const pane = doc.getElementById('paper-tr-pane');
+  assert.equal(pane.hidden, false, 'translation split pane opens');
+  assert.equal(stage.classList.contains('tr-stack'), true, 'phone defaults to Top/Bottom (위·아래) split');
+  assert.equal(doc.getElementById('paper-tr-layout').textContent, '위·아래');
+  const cards = [...doc.querySelectorAll('#paper-tr-body .tr-block')];
+  assert.equal(cards.length, 2, 'both article paragraphs rendered in split translation pane');
+  assert.match(cards[0].textContent, /박테리아는 자연 환경에서/, 'saved Zotero translation note reused immediately');
+  assert.match(cards[1].textContent, /오페론 발현은/, 'untranslated second paragraph translated live');
+  assert.ok(liveTrCalls >= 1, 'live translation ran only for paragraphs missing from saved Zotero note');
+
+  // Cycle layout: 위·아래 -> 나란히 -> 문단별 -> 위·아래
+  const layoutBtn = doc.getElementById('paper-tr-layout');
+  layoutBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(stage.classList.contains('tr-side'), true, 'switched to Side-by-Side (나란히) split');
+  assert.equal(layoutBtn.textContent, '나란히');
+
+  layoutBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(pane.classList.contains('inline-bar'), true, 'switched to Interleaved (문단별) bilingual mode');
+  assert.equal(layoutBtn.textContent, '문단별');
+  const inlineCards = [...doc.querySelectorAll('#paper-article .art-tr')];
+  assert.equal(inlineCards.length, 2, 'interleaved Korean cards sit directly below each English paragraph');
+  assert.match(inlineCards[0].textContent, /박테리아는 자연 환경에서/);
+
+  // Close translation split cleanly
+  doc.getElementById('paper-tr-close').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  assert.equal(pane.hidden, true);
+  assert.equal(doc.querySelectorAll('#paper-article .art-tr').length, 0, 'inline translations cleared on close');
+
+  // Settings optional AI translation key
+  doc.getElementById('paper-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  doc.getElementById('back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  doc.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.match(doc.getElementById('settings-body').textContent, /무료 자동 번역/);
+  const trKeyField = [...doc.querySelectorAll('#settings-body input[type="password"]')].pop();
+  const trSaveBtn = [...doc.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '번역 키 저장');
+  trKeyField.value = 'AIza' + 'g'.repeat(30);
+  trSaveBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(open.storage.get('np.tr.key'), 'AIza' + 'g'.repeat(30));
+  assert.match(doc.getElementById('settings-body').textContent, /Gemini/);
 });

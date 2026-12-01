@@ -950,7 +950,9 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .paper-row { display:flex; align-items:center; gap:2px; min-height:36px; }
 .paper-row .icon-btn + .icon-btn { margin-inline-start:-2px; }
 .paper-sub { display:flex; align-items:center; gap:8px; }
-.mode-seg { width:132px; flex:none; }
+.mode-seg { width:116px; flex:none; }
+.tr-btn { height:28px; padding:0 11px; font-size:12px; font-weight:650; flex:none; }
+.tr-btn.on { background:var(--sel); color:var(--link); box-shadow:var(--sel-shadow); }
 .art-size { display:flex; align-items:center; gap:6px; flex:none; }
 .art-size[hidden] { display:none; }
 .art-size .pill { height:28px; min-width:38px; padding:0 10px; font-size:12px; font-weight:650; }
@@ -1148,6 +1150,58 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .pin-grab { flex:none; display:flex; justify-content:center; padding:5px 0 6px; cursor:pointer;
             touch-action:none; overscroll-behavior:contain; }
 .pin-grab i { display:block; width:36px; height:4px; border-radius:999px; background:var(--line); }
+
+/* Translation split view: top/bottom (위·아래) by default on phone, side-by-side (나란히) on wide screens or on demand,
+   plus compact bottom control bar when switched to paragraph-interleaved (문단별) mode. */
+@keyframes tr-in { from { opacity:0; transform:translateY(14px); } to { opacity:1; transform:none; } }
+.paper-stage.tr-stack { flex-direction:column; }
+.paper-stage.tr-side { flex-direction:row; }
+.paper-stage.tr-side .article, .paper-stage.tr-side .pdf { flex:1 1 50%; min-width:0; }
+.paper-stage.tr-side .art-inner { padding:14px 12px calc(var(--bottom) + 40px); }
+.paper-tr { flex:none; height:48%; min-height:148px; max-height:76%; display:flex; flex-direction:column;
+            background:var(--canvas); color:var(--ink); border-top:1px solid var(--line); z-index:4;
+            animation:tr-in 190ms cubic-bezier(.2,.8,.2,1); }
+.paper-tr[hidden] { display:none; }
+.paper-stage.tr-side .paper-tr { order:3; flex:1 1 50%; width:50%; min-width:0; height:auto; min-height:0;
+                                 max-height:none; border-top:0; border-inline-start:1px solid var(--line); animation:none; }
+.paper-stage.tr-side .tr-grab { display:none; }
+.paper-tr.inline-bar { height:auto !important; min-height:0; max-height:none; background:var(--card); }
+.paper-tr.inline-bar .tr-grab, .paper-tr.inline-bar .tr-body { display:none; }
+.paper-tr.night { background:#0c0c0e; color:#f3f3f6; --card:#1c1c1e; --canvas:#0c0c0e; --ink:#f3f3f6;
+                  --muted:#9d9da6; --faint:#8a8a92; --line:rgba(255,255,255,.12);
+                  --track:rgba(118,118,128,.26); --sel:#2c2c2e; --link:#5fa0ff; }
+.paper-tr.sepia { background:#efe6d3; color:#2b2319; --card:#fbf6eb; --canvas:#efe6d3; --ink:#2b2319;
+                  --muted:#655847; --faint:#756756; --line:rgba(92,74,48,.2);
+                  --track:rgba(120,96,62,.14); --sel:#fffaf0; --link:#1459b3; }
+.tr-grab { flex:none; display:flex; justify-content:center; padding:6px 0 4px; cursor:row-resize;
+           background:var(--card); touch-action:none; overscroll-behavior:contain; }
+.tr-grab i { display:block; width:38px; height:4px; border-radius:999px; background:var(--line); }
+.tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px 8px 6px 12px;
+           background:var(--card); border-bottom:1px solid var(--line); }
+.tr-head .pill { height:28px; padding:0 10px; font-size:12px; font-weight:650; flex:none; }
+.tr-status { font-size:12px; font-weight:650; color:var(--muted); min-width:0;
+             overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.tr-body { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
+           padding:12px 14px calc(var(--bottom) + 28px); display:flex; flex-direction:column; gap:10px; }
+.paper-stage.tr-side .tr-body { padding:12px 12px calc(var(--bottom) + 28px); }
+.tr-sec-h { margin:6px 0 0; font-size:calc(14px * var(--read)); font-weight:750; color:var(--muted);
+            letter-spacing:-.01em; padding:0 2px; }
+.tr-block { margin:0; padding:9px 11px; border-radius:12px; background:var(--card);
+            font-size:calc(15px * var(--read)); line-height:1.72; color:var(--ink);
+            overflow-wrap:break-word; cursor:pointer; box-shadow:var(--card-shadow);
+            border:1.5px solid transparent; transition:border-color 140ms, background 140ms; }
+.tr-block.active { border-color:color-mix(in srgb,var(--link) 55%,transparent);
+                   background:color-mix(in srgb,var(--link) 6%,var(--card)); }
+.tr-block.pending { color:var(--muted); font-size:13px; }
+.tr-block.failed { color:var(--bad); font-size:13px; }
+.art-tr { margin:-8px 0 16px; padding:9px 12px; border-radius:10px;
+          background:color-mix(in srgb,var(--link) 6%,var(--canvas));
+          border-inline-start:2.5px solid color-mix(in srgb,var(--link) 45%,transparent);
+          font-size:calc(15px * var(--read)); line-height:1.72; color:var(--ink);
+          overflow-wrap:break-word; cursor:pointer; }
+.art-tr.pending { color:var(--muted); font-size:13px; }
+.art-tr.failed { color:var(--bad); font-size:13px; }
+@media (prefers-reduced-motion:reduce) { .paper-tr, .tr-block { animation:none; transition:none; } }
 
 /* Floating inline citation popover */
 @keyframes pop-rise { from { opacity:0; transform:translateY(10px) scale(.98); } to { opacity:1; transform:none; } }
@@ -1379,6 +1433,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
    the PDF column responsively narrows and re-centres inside the remaining room. */
 @media (min-width:860px) {
   .paper-stage { flex-direction:row; }
+  .paper-stage.tr-stack { flex-direction:column; }
   .paper-nav { position:static; width:360px; flex:none; border-top:0; border-inline-end:1px solid var(--line); animation:none; }
   .paper-pin { order:2; width:440px; height:auto; max-height:none; border-bottom:0; border-inline-start:1px solid var(--line); animation:none; }
   .pin-grab { display:none; }
