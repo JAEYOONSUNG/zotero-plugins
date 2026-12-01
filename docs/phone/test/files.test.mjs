@@ -428,3 +428,187 @@ test('한참 들은 논문은 신호 없는 길을 위해 폰에 넣어 둔다',
   const broken = {linked: true, async download() { throw new Error('no signal'); }};
   assert.equal(await F.keepBaked({path: '/x.m4b', dropbox: broken, cache}), false);
 });
+
+/* ---- Google Drive ---- */
+
+test('Google Drive 경로 정규화: 상대 경로, macOS CloudStorage(영/한), Windows, Shared drives를 모두 처리한다', () => {
+  assert.equal(F.gdrivePath('attachments:Lab/paper.pdf', '/Zotero'), '/Zotero/Lab/paper.pdf');
+  assert.equal(F.gdrivePath('attachments:paper.pdf', '/My Drive/Zotero'), '/Zotero/paper.pdf');
+  assert.equal(F.gdrivePath('attachments:paper.pdf', '/내 드라이브/Zotero'), '/Zotero/paper.pdf');
+  assert.equal(F.gdrivePath('attachments:paper.pdf', '/'), '/paper.pdf');
+  assert.equal(
+    F.gdrivePath('/Users/alice/Library/CloudStorage/GoogleDrive-alice@gmail.com/My Drive/Zotero/s41564.pdf'),
+    '/Zotero/s41564.pdf'
+  );
+  assert.equal(
+    F.gdrivePath('/Users/alice/Library/CloudStorage/GoogleDrive-alice@gmail.com/내 드라이브/논문/a.pdf'),
+    '/논문/a.pdf'
+  );
+  assert.equal(F.gdrivePath('G:\\My Drive\\Papers\\x.pdf'), '/Papers/x.pdf');
+  assert.equal(F.gdrivePath('/Users/alice/Google Drive/My Drive/Papers/y.pdf'), '/Papers/y.pdf');
+  assert.equal(F.gdrivePath('/Users/alice/Google Drive/Papers/z.pdf'), '/Papers/z.pdf');
+  assert.equal(
+    F.gdrivePath('/Users/alice/Library/CloudStorage/GoogleDrive-alice@gmail.com/Shared drives/BioLab/p.pdf'),
+    '/Shared drives/BioLab/p.pdf'
+  );
+  assert.equal(F.gdrivePath('/Users/alice/Dropbox/Zotero/x.pdf'), '', 'Dropbox paths do not match Google Drive');
+  assert.equal(F.gdrivePath('/Users/alice/Documents/x.pdf'), '', 'local paths outside Drive return empty');
+
+  // fileSource routes explicit Google Drive paths to gdrive, and relative paths according to prefer
+  const gdFull = linked('/Users/alice/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/Zotero/a.pdf');
+  assert.deepEqual(fileSource(gdFull, BASE, {gdriveBase: '/Zotero'}), {kind: 'gdrive', path: '/Zotero/a.pdf', name: ''});
+  const rel = linked('attachments:Sub/b.pdf');
+  assert.equal(fileSource(rel, BASE, {gdriveBase: '/Zotero', prefer: 'gdrive'}).kind, 'gdrive');
+  assert.equal(fileSource(rel, BASE, {gdriveBase: '/Zotero', prefer: 'gdrive'}).path, '/Zotero/Sub/b.pdf');
+});
+
+test('returningGoogle은 #access_token·?code&state=gdrive:를 읽고 Dropbox ?code=는 가로채지 않는다', () => {
+  const tok = F.returningGoogle('', '#state=gdrive%3Aabc&access_token=AT123&token_type=Bearer&expires_in=3600');
+  assert.equal(tok.provider, 'gdrive');
+  assert.equal(tok.accessToken, 'AT123');
+  assert.equal(tok.expiresIn, 3600);
+  assert.equal(tok.state, 'gdrive:abc');
+
+  const code = F.returningGoogle('?state=gdrive%3Axyz&code=CODE456', '');
+  assert.equal(code.provider, 'gdrive');
+  assert.equal(code.code, 'CODE456');
+  assert.equal(code.state, 'gdrive:xyz');
+
+  const denied = F.returningGoogle('?state=gdrive%3Axyz&error=access_denied', '');
+  assert.equal(denied.error, 'access_denied');
+
+  // Must NEVER steal Dropbox's OAuth return (?code=... without gdrive: state)
+  assert.deepEqual(F.returningGoogle('?code=DROPBOX_CODE', ''), {});
+  assert.deepEqual(F.returningGoogle('', '#k=123456789012&u=12345'), {});
+});
+
+test('Google Drive OAuth: Client ID 단독(토큰)과 Client Secret 포함(PKCE 리프레시) 모두 동작한다', async () => {
+  // 1) Zero-secret token flow
+  const store1 = fakeStore({'np.gd.client': 'CID.apps.googleusercontent.com'});
+  const gd1 = F.createGoogleDrive({
+    store: store1,
+    randomBytes: n => new Uint8Array(n).fill(5),
+    now: () => 10000,
+    fetchImpl: async url => {
+      if (String(url).startsWith(F.GDRIVE.about)) {
+        return new Response(JSON.stringify({user: {emailAddress: 'alice@gmail.com'}}), {status: 200});
+      }
+      return new Response('{}', {status: 404});
+    }
+  });
+  const authUrl1 = new URL(await gd1.begin('https://x.test/phone/'));
+  assert.equal(authUrl1.origin + authUrl1.pathname, F.GDRIVE.authorize);
+  assert.equal(authUrl1.searchParams.get('response_type'), 'token');
+  assert.equal(authUrl1.searchParams.get('scope'), F.GDRIVE.scope);
+  assert.ok(authUrl1.searchParams.get('state').startsWith('gdrive:'));
+
+  await gd1.finish({accessToken: 'TOK1', expiresIn: 3600, state: authUrl1.searchParams.get('state')}, 'https://x.test/phone/');
+  assert.equal(gd1.linked, true);
+  assert.equal(gd1.hasRefresh, false);
+  assert.equal(gd1.hint, 'alice@gmail.com');
+  assert.equal(await gd1.access(), 'TOK1');
+
+  // 2) Optional Client Secret -> PKCE offline refresh token flow
+  let clock = 10000;
+  const store2 = fakeStore({'np.gd.client': 'CID2', 'np.gd.secret': 'GOCSPX-SECRET'});
+  const sent = [];
+  const gd2 = F.createGoogleDrive({
+    store: store2,
+    randomBytes: n => new Uint8Array(n).fill(4),
+    digest: async () => new Uint8Array(32).fill(8),
+    now: () => clock,
+    fetchImpl: async (url, init) => {
+      sent.push({url: String(url), body: String(init?.body || '')});
+      if (String(url) === F.GDRIVE.token && /authorization_code/.test(String(init.body))) {
+        return new Response(JSON.stringify({access_token: 'AT_INIT', refresh_token: 'RT_PERM', expires_in: 3600}), {status: 200});
+      }
+      if (String(url) === F.GDRIVE.token && /refresh_token/.test(String(init.body))) {
+        return new Response(JSON.stringify({access_token: 'AT_FRESH', expires_in: 3600}), {status: 200});
+      }
+      return new Response(JSON.stringify({user: {emailAddress: 'bob@gmail.com'}}), {status: 200});
+    }
+  });
+  const authUrl2 = new URL(await gd2.begin('https://x.test/phone/'));
+  assert.equal(authUrl2.searchParams.get('response_type'), 'code');
+  assert.equal(authUrl2.searchParams.get('access_type'), 'offline');
+  assert.equal(authUrl2.searchParams.get('code_challenge_method'), 'S256');
+  await gd2.finish({code: 'GCODE', state: authUrl2.searchParams.get('state')}, 'https://x.test/phone/');
+  assert.equal(gd2.linked, true);
+  assert.equal(gd2.hasRefresh, true);
+  assert.equal(store2.map.get('np.gd.refresh'), 'RT_PERM');
+
+  // Advance past expiry -> auto-refreshes transparently
+  clock += 3600 * 1000;
+  assert.equal(await gd2.access(), 'AT_FRESH');
+  assert.ok(sent.some(s => s.url === F.GDRIVE.token && /grant_type=refresh_token/.test(s.body)));
+});
+
+test('Google Drive 파일 다운로드(폴더 탐색·이름 폴백), 폴더 목록, paperFile 및 bakedAudio가 동작한다', async () => {
+  const store = fakeStore({
+    'np.gd.client': 'CID',
+    'np.gd.access': 'AT',
+    'np.gd.until': String(Date.now() + 1e7),
+    'np.gd.base': '/My Drive/Zotero'
+  });
+  const calls = [];
+  const gd = F.createGoogleDrive({
+    store,
+    fetchImpl: async url => {
+      const u = new URL(String(url));
+      calls.push(u.pathname + u.search);
+      if (u.pathname.endsWith('/files/F_PDF') && u.searchParams.get('alt') === 'media') {
+        return new Response(bytes(1500), {status: 200});
+      }
+      if (u.pathname.endsWith('/files/F_MOVED') && u.searchParams.get('alt') === 'media') {
+        return new Response(bytes(1700), {status: 200});
+      }
+      if (u.pathname.endsWith('/files/F_M4B') && u.searchParams.get('alt') === 'media') {
+        return new Response(bytes(2400), {status: 200});
+      }
+      const q = u.searchParams.get('q') || '';
+      if (/mimeType = 'application\/vnd\.google-apps\.folder'/.test(q)) {
+        if (/name = 'Zotero'/.test(q) && /'root' in parents/.test(q)) {
+          return new Response(JSON.stringify({files: [{id: 'DIR_ZOT', name: 'Zotero'}]}), {status: 200});
+        }
+        if (/논문 음성/.test(q) && /'root' in parents/.test(q)) {
+          return new Response(JSON.stringify({files: [{id: 'DIR_AUD', name: '논문 음성'}]}), {status: 200});
+        }
+        return new Response(JSON.stringify({files: []}), {status: 200});
+      }
+      if (/'DIR_ZOT' in parents/.test(q) && /parkinson\\'s\.pdf/i.test(q)) {
+        return new Response(JSON.stringify({files: [{id: 'F_PDF', name: "parkinson's.pdf", size: '1500'}]}), {status: 200});
+      }
+      if (/moved\.pdf/.test(q) && !/'DIR_ZOT' in parents/.test(q)) {
+        return new Response(JSON.stringify({files: [{id: 'F_MOVED', name: 'moved.pdf', size: '1700'}]}), {status: 200});
+      }
+      if (/'DIR_AUD' in parents/.test(q) && /A paper\.m4b/.test(q)) {
+        return new Response(JSON.stringify({files: [{id: 'F_M4B', name: 'A paper.m4b', size: '2400'}]}), {status: 200});
+      }
+      if (/'DIR_AUD' in parents/.test(q)) {
+        return new Response(JSON.stringify({files: [{id: 'F_M4B', name: 'A paper.m4b', size: '2400'}]}), {status: 200});
+      }
+      return new Response(JSON.stringify({files: []}), {status: 200});
+    }
+  });
+  assert.equal(gd.base, '/Zotero', 'strips optional /My Drive prefix');
+
+  // 1) paperFile routes linked attachment to Google Drive when Dropbox is not linked
+  const got1 = await paperFile({
+    attachment: linked("attachments:parkinson's.pdf"),
+    base: BASE,
+    gdriveBase: gd.base,
+    dropbox: {linked: false},
+    gdrive: gd
+  });
+  assert.equal(got1.byteLength, 1500, 'downloads file with single quote in filename via folder resolution');
+
+  // 2) Moved file falls back to filename search across Drive
+  const got2 = await gd.download('/Zotero/Sub/moved.pdf');
+  assert.equal(got2.byteLength, 1700, 'finds moved file by name');
+
+  // 3) Folder listing + bakedAudio work through Google Drive too (link() returns '' -> download fallback)
+  const index = F.bakedIndex({dropbox: gd});
+  const baked = await F.bakedAudio({title: 'A paper', dropbox: gd, index});
+  assert.equal(baked.path, '/논문 음성/A paper.m4b');
+  assert.equal(baked.bytes.byteLength, 2400);
+});

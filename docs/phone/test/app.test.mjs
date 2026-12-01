@@ -275,7 +275,7 @@ test('a stored key goes straight to the library, and no key shows the setup scre
   const fresh = await boot({stored: {}});
   await fresh.settle();
   assert.equal(fresh.document.getElementById('setup').hasAttribute('hidden'), false, 'with no key the setup screen is shown');
-  assert.equal(fresh.document.getElementById('setup-user').value, '16265664', 'the user number is filled in');
+  assert.equal(fresh.document.getElementById('setup-user').value, '', 'no personal user number is pre-filled for new users');
 });
 
 test('a key carried in the link is taken in on the first launch and wiped from the address', async () => {
@@ -1909,8 +1909,8 @@ test('the settings screen is groups of rows, not a form', async () => {
   await open.settle();
   const body = open.document.getElementById('settings-body');
   const heads = [...body.querySelectorAll('.set-head')].map(h => h.textContent);
-  assert.deepEqual(heads, ['Zotero', '번역', '앱', '라이브러리', 'Dropbox — PDF 원본', '홈 화면 앱'],
-    'who this phone is first, then translation and what it holds');
+  assert.deepEqual(heads, ['Zotero', '번역', '앱', '라이브러리', 'Dropbox — PDF 원본', 'Google Drive — PDF 원본', '홈 화면 앱'],
+    'who this phone is first, then translation, clouds, and what it holds');
   // Every group is a card of rows with a quiet label above it and the explaining below.
   for (const group of body.querySelectorAll('.set-group')) {
     assert.ok(group.querySelector('.card.rows'), 'a card of rows');
@@ -1928,12 +1928,13 @@ test('the settings screen is groups of rows, not a form', async () => {
   assert.ok(linked.querySelector('.dot.off'), 'not connected, and the light says so');
   // The text boxes are rows themselves, right-aligned, not boxed-off fields.
   assert.equal(body.querySelectorAll('.field').length, 0, 'nothing is a form field any more');
-  assert.equal(body.querySelectorAll('.set-field input').length, 4,
-    'Zotero API key, optional translation AI key, Dropbox app key and folder are rows');
+  assert.equal(body.querySelectorAll('.set-field input').length, 7,
+    'Zotero API key, translation AI key, Dropbox app key/folder, and Google Drive client ID/secret/folder are rows');
   // What can be pressed stands in the tint that says so, and what cannot be undone is red.
   const go = [...body.querySelectorAll('.set-go')].map(b => b.textContent);
   assert.deepEqual(go, ['API 키 저장', '번역 키 저장', '업데이트 확인', '앱 새로 받기', 'PDF 비우기',
-    '라이브러리 다시 받기', '연결', '폴더만 저장', '키까지 함께 담기', '키 복사']);
+    '라이브러리 다시 받기', '연결', '폴더만 저장', 'Google Drive 연결', 'Google Drive 폴더 저장',
+    '키까지 함께 담기', '키 복사']);
 });
 
 test('a paper comes out as BibTeX a reference manager will take', async () => {
@@ -5041,11 +5042,113 @@ test('번역 스플릿 뷰: 위·아래 / 나란히 / 문단별 전환, Zotero �
   doc.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
   await open.settle(15);
   assert.match(doc.getElementById('settings-body').textContent, /무료 자동 번역/);
-  const trKeyField = [...doc.querySelectorAll('#settings-body input[type="password"]')].pop();
+  const trKeyRow = [...doc.querySelectorAll('#settings-body .set-field')]
+    .find(r => r.querySelector('.what')?.textContent === 'AI 키 (선택)');
+  const trKeyField = trKeyRow.querySelector('input');
   const trSaveBtn = [...doc.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '번역 키 저장');
   trKeyField.value = 'AIza' + 'g'.repeat(30);
   trSaveBtn.dispatchEvent(new open.window.Event('click'));
   await open.settle(15);
   assert.equal(open.storage.get('np.tr.key'), 'AIza' + 'g'.repeat(30));
   assert.match(doc.getElementById('settings-body').textContent, /Gemini/);
+});
+
+test('다중 사용자 Zotero 키 단독 자동 연결 및 Google Drive OAuth·PDF 열람·홈 화면 전달이 동작한다', async () => {
+  // 1) New user leaves user ID blank and pastes only Zotero API key -> auto-resolves userID via /keys/current
+  const zotero = fakeServer({children: LINKED_CHILD, fulltext: FULLTEXT});
+  const baseServer = {
+    sent: zotero.sent,
+    async fetchImpl(input, init = {}) {
+      const u = typeof input === 'string' ? input : input.url;
+      if (u.endsWith('/keys/current')) {
+        const key = (init.headers || {})['Zotero-API-Key'] || '';
+        if (key === 'z'.repeat(24)) {
+          return new Response(JSON.stringify({userID: 16265664, access: {user: {library: true, notes: true, write: true}}}), {status: 200});
+        }
+        return new Response('Forbidden', {status: 403});
+      }
+      return zotero.fetchImpl(input, init);
+    }
+  };
+  const fresh = await boot({server: baseServer, stored: {}});
+  await fresh.settle();
+  fresh.document.getElementById('setup-user').value = '';
+  fresh.document.getElementById('setup-key').value = 'z'.repeat(24);
+  fresh.document.getElementById('setup-go').dispatchEvent(new fresh.window.Event('click'));
+  await fresh.settle(15);
+  assert.equal(fresh.storage.get('np.user'), '16265664', 'resolved user ID automatically from Zotero API key');
+  assert.equal(fresh.document.getElementById('main').hidden, false, 'opened library without manually typing user ID');
+
+  // 2) Google Drive OAuth token return (#access_token=...&state=gdrive:...) + opening linked PDF from Google Drive
+  const gdriveHits = [];
+  const gdServer = {
+    sent: zotero.sent,
+    async fetchImpl(input, init = {}) {
+      const u = typeof input === 'string' ? input : input.url;
+      if (u.startsWith('https://www.googleapis.com/drive/v3/about')) {
+        return new Response(JSON.stringify({user: {emailAddress: 'researcher@lab.org'}}), {status: 200});
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files/GD_PDF_1')) {
+        gdriveHits.push('download:GD_PDF_1');
+        return new Response(new Uint8Array(4096).fill(1), {status: 200});
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files')) {
+        const q = new URL(u).searchParams.get('q') || '';
+        gdriveHits.push(q);
+        if (/mimeType = 'application\/vnd\.google-apps\.folder'/.test(q) && /name = 'Zotero'/.test(q)) {
+          return new Response(JSON.stringify({files: [{id: 'GD_DIR_ZOT', name: 'Zotero'}]}), {status: 200});
+        }
+        if (/mimeType = 'application\/vnd\.google-apps\.folder'/.test(q) && /Defense system/.test(q)) {
+          return new Response(JSON.stringify({files: [{id: 'GD_DIR_SUB', name: 'Defense system'}]}), {status: 200});
+        }
+        if (/'GD_DIR_SUB' in parents/.test(q) && /seo\.pdf/.test(q)) {
+          return new Response(JSON.stringify({files: [{id: 'GD_PDF_1', name: 'seo.pdf', size: '4096'}]}), {status: 200});
+        }
+        return new Response(JSON.stringify({files: []}), {status: 200});
+      }
+      return baseServer.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({
+    server: gdServer,
+    stored: {
+      'np.user': '16265664', 'np.key': 'k'.repeat(24),
+      'np.gd.client': 'CID.apps.googleusercontent.com',
+      'np.gd.state': 'gdrive:teststate',
+      'np.gd.base': '/Zotero'
+    },
+    hash: '#state=gdrive%3Ateststate&access_token=GD_ACCESS_TOK&token_type=Bearer&expires_in=3600'
+  });
+  await open.settle(20);
+  assert.equal(open.storage.get('np.gd.access'), 'GD_ACCESS_TOK', 'saved Google Drive access token from OAuth hash');
+  assert.equal(open.storage.get('np.gd.hint'), 'researcher@lab.org', 'remembered Google account email for re-auth');
+  assert.ok(!String(open.location.hash || '').includes('access_token'), 'wiped Google Drive token from URL hash');
+
+  // Settings reflects Google Drive linked status with email
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  assert.match(open.document.getElementById('settings-body').textContent, /연결됨 · researcher@lab\.org/);
+  // Home Screen key carrying includes Google Drive parameters
+  const carryBtn = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '키까지 함께 담기');
+  carryBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(5);
+  assert.match(open.location.hash, /gc=CID\.apps\.googleusercontent\.com/, 'carryKeys includes Google Drive Client ID');
+  assert.match(open.location.hash, /ga=GD_ACCESS_TOK/, 'carryKeys includes Google Drive token');
+  const carriedHash = open.location.hash;
+
+  // Close settings and open paper PDF -> fetched from Google Drive API v3!
+  open.document.getElementById('settings-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  open.document.querySelector('#list .row').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(15);
+  open.document.querySelector('#detail .paper-start').dispatchEvent(new open.window.Event('click'));
+  await open.settle(25);
+  assert.ok(gdriveHits.includes('download:GD_PDF_1'), 'linked PDF was downloaded from Google Drive');
+
+  // Home Screen app restores Google Drive connection from carried hash
+  const home = await boot({server: gdServer, stored: {}, hash: carriedHash});
+  await home.settle(10);
+  assert.equal(home.storage.get('np.gd.client'), 'CID.apps.googleusercontent.com');
+  assert.equal(home.storage.get('np.gd.access'), 'GD_ACCESS_TOK');
+  assert.equal(home.storage.get('np.gd.base'), '/Zotero');
 });

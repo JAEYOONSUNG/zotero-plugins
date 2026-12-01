@@ -450,5 +450,36 @@ export default {
   'Permissions 탭에서 <b>files.metadata.read</b>와 <b>files.content.read</b>를 켜고 Submit.':
     'On the Permissions tab turn on <b>files.metadata.read</b> and <b>files.content.read</b>, then Submit.',
   '같은 탭의 <b>App key</b>를 위에 붙여넣고 연결을 누릅니다.':
-    'Paste the <b>App key</b> from that same tab above, and press Connect.'
+    'Paste the <b>App key</b> from that same tab above, and press Connect.',
+
+  /* ---- Google Drive & multi-user onboarding ---- */
+  '비워두면 자동 확인': 'Leave blank to auto-detect',
+  '유효하지 않은 키입니다.': 'This key is not valid.',
+  '안 됨': 'Not connected',
+  '만료됨': 'Expired',
+  '연결됨 (자동 갱신)': 'Connected (auto-refresh)',
+  '클라우드 설정': 'Cloud settings',
+  'Dropbox · Google Drive 연결': 'Connect Dropbox or Google Drive',
+  'Google Drive — PDF 원본': 'Google Drive — original PDFs',
+  'Client Secret (선택)': 'Client Secret (optional)',
+  '자동 갱신용 · 비워도 됨': 'Optional · for auto-refresh',
+  'Client ID를 넣어 주세요': 'Enter your Client ID',
+  'Google Drive 연결': 'Connect Google Drive',
+  'Google Drive 다시 연결': 'Reconnect Google Drive',
+  'Google Drive 폴더 저장': 'Save Google Drive folder',
+  'Google Drive 연결 끊기': 'Disconnect Google Drive',
+  'Google Drive 연결을 끊을까요? · 확인': 'Disconnect Google Drive? · Confirm',
+  'Google Drive 연결을 끊었습니다': 'Google Drive is disconnected',
+  'Google Drive 연결이 취소되었습니다': 'Google Drive sign-in was cancelled',
+  'Google Drive에 연결되었습니다': 'Connected to Google Drive',
+  ' (Google Drive 연결까지)': ' (including Google Drive)',
+  ' (Dropbox·Google Drive 연결까지)': ' (including Dropbox & Google Drive)',
+  'Google Drive(내 드라이브)에 Zotero PDF를 연동해 둔 경우 연결합니다. Client ID만 넣어도 바로 쓸 수 있으며(1시간마다 원탭 재연결), Client Secret까지 넣으면 자동으로 계속 유지됩니다.':
+    'Connect this if your Zotero linked PDFs live in Google Drive (My Drive). Works with just a Client ID (1-tap reconnect hourly), or add Client Secret for automatic background refresh.',
+  '<a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>에서 프로젝트 생성 후 <b>Google Drive API</b> 사용 설정.':
+    'In <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>, create a project and enable <b>Google Drive API</b>.',
+  '<b>OAuth 동의 화면</b>(외부)에서 본인 Google 계정을 테스트 사용자로 추가.':
+    'In <b>OAuth consent screen</b> (External), add your Google account under Test users.',
+  '생성된 <b>Client ID</b>(선택: Client Secret)를 위에 붙여넣고 연결을 누릅니다.':
+    'Paste the <b>Client ID</b> (and optional Client Secret) above, then press Connect.'
 };

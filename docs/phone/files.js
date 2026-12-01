@@ -28,6 +28,14 @@ export const DROPBOX = {
   link: 'https://api.dropboxapi.com/2/files/get_temporary_link'
 };
 
+export const GDRIVE = {
+  authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
+  token: 'https://oauth2.googleapis.com/token',
+  files: 'https://www.googleapis.com/drive/v3/files',
+  about: 'https://www.googleapis.com/drive/v3/about',
+  scope: 'https://www.googleapis.com/auth/drive.readonly'
+};
+
 /* ---------- where a file is ---------- */
 
 /* The Dropbox path for a Zotero linked-file path.
@@ -55,22 +63,62 @@ export function dropboxPath(zoteroPath, base = '') {
   const folder = String(base || '').trim().replace(/\/+$/, '');
   return tidy(`${folder ? (folder.startsWith('/') ? folder : '/' + folder) : ''}/${relative}`);
 }
+
+const stripDriveRoot = path => String(path || '').trim()
+  .replace(/^\/?(?:My Drive|내 드라이브)(?=\/|$)/i, '')
+  .replace(/\/+$/, '');
+
+/* The Google Drive path (below My Drive) for a Zotero linked-file path.
+   Handles relative "attachments:...", macOS CloudStorage ("GoogleDrive-x@y/My Drive/..."),
+   Korean locale ("내 드라이브/..."), Windows drive ("G:\My Drive\..."), and legacy Google Drive folders. */
+export function gdrivePath(zoteroPath, base = '') {
+  const raw = String(zoteroPath || '').trim();
+  if (!raw) return '';
+  let relative = '';
+  if (raw.startsWith('attachments:')) relative = raw.slice('attachments:'.length);
+  else if (raw.startsWith('storage:')) return '';
+  else if (/^[\\/]|^[A-Za-z]:/.test(raw)) {
+    const norm = raw.replace(/\\/g, '/');
+    const myDrive = norm.match(/\/(?:My Drive|내 드라이브)\/(.+)$/i);
+    if (myDrive) return tidy('/' + myDrive[1]);
+    const shared = norm.match(/\/(?:Shared drives|공유 드라이브)\/(.+)$/i);
+    if (shared) return tidy('/Shared drives/' + shared[1]);
+    const gdir = norm.match(/\/Google\s*Drive[^/]*\/(.+)$/i);
+    if (gdir) {
+      const sub = gdir[1].replace(/^(?:My Drive|내 드라이브)\//i, '');
+      return sub ? tidy('/' + sub) : '';
+    }
+    return '';
+  } else relative = raw;
+  if (!relative) return '';
+  const folder = stripDriveRoot(base);
+  return tidy(`${folder ? (folder.startsWith('/') ? folder : '/' + folder) : ''}/${relative}`);
+}
+
 const tidy = path => path.replace(/\/{2,}/g, '/').normalize('NFC');
 
 /* What to do about one attachment, before anything is fetched. */
-export function fileSource(attachment, base = '') {
+export function fileSource(attachment, base = '', {gdriveBase = '', prefer = ''} = {}) {
   const data = (attachment && attachment.data) || attachment || {};
   const mode = String(data.linkMode || '');
+  const name = String(data.filename || data.title || '');
   if (mode === 'imported_file' || mode === 'imported_url') return {kind: 'zotero', key: data.key || ''};
-  if (mode === 'linked_file') {
-    const path = dropboxPath(data.path, base);
-    return path ? {kind: 'dropbox', path, name: String(data.filename || data.title || '')}
-                : {kind: 'none', why: 'base'};
-  }
   if (mode === 'linked_url') return {kind: 'none', why: 'link'};
-  // An older or odd attachment: if it names a path, treat it as a linked file anyway.
-  const path = dropboxPath(data.path, base);
-  return path ? {kind: 'dropbox', path, name: String(data.filename || '')} : {kind: 'none', why: 'unknown'};
+  const raw = String(data.path || '').trim();
+  const isFull = /^[\\/]|^[A-Za-z]:/.test(raw);
+  if (isFull) {
+    const db = dropboxPath(raw, base);
+    if (db) return {kind: 'dropbox', path: db, name};
+    const gd = gdrivePath(raw, gdriveBase);
+    if (gd) return {kind: 'gdrive', path: gd, name};
+    return {kind: 'none', why: mode === 'linked_file' ? 'base' : 'unknown'};
+  }
+  const db = dropboxPath(raw, base);
+  const gd = gdrivePath(raw, gdriveBase);
+  if (prefer === 'gdrive' && gd) return {kind: 'gdrive', path: gd, ...(db ? {dropboxPath: db} : {}), name};
+  if (db) return {kind: 'dropbox', path: db, ...(gd ? {gdrivePath: gd} : {}), name};
+  if (gd) return {kind: 'gdrive', path: gd, name};
+  return {kind: 'none', why: mode === 'linked_file' ? 'base' : 'unknown'};
 }
 
 /* ---------- Dropbox, through the user's own app ---------- */
@@ -272,16 +320,377 @@ export function returningCode(search) {
   return code ? {code} : {};
 }
 
+/* ---------- Google Drive, through the user's own OAuth client ---------- */
+
+export const GDRIVE_KEYS = {
+  client: 'np.gd.client',
+  secret: 'np.gd.secret',
+  base: 'np.gd.base',
+  refresh: 'np.gd.refresh',
+  access: 'np.gd.access',
+  until: 'np.gd.until',
+  pkce: 'np.gd.pkce',
+  state: 'np.gd.state',
+  hint: 'np.gd.hint'
+};
+
+export const DEFAULT_GDRIVE_BASE = '/Zotero';
+
+const escDriveQ = value => String(value || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+function driveNameClause(name) {
+  const nfc = String(name || '').normalize('NFC');
+  const nfd = nfc.normalize('NFD');
+  if (nfc === nfd) return `name = '${escDriveQ(nfc)}'`;
+  return `(name = '${escDriveQ(nfc)}' or name = '${escDriveQ(nfd)}')`;
+}
+
+function gdriveWhy(answer, status) {
+  const code = String(answer && (answer.error_description || answer.error?.message || answer.error) || '');
+  if (/invalid_grant|expired/.test(code)) return 'Google Drive 승인이 만료되었습니다. 다시 연결해 주세요.';
+  if (/invalid_client|unauthorized_client/.test(code)) return 'Google Drive Client ID 또는 Secret이 올바르지 않습니다.';
+  return `Google Drive 오류 (${status})${code ? ` — ${code}` : ''}`;
+}
+
+/* Google Drive OAuth return (either #access_token=... from zero-secret token flow
+   or ?code=...&state=gdrive:... from optional client_secret offline flow). */
+export function returningGoogle(search = '', hash = '') {
+  const h = new URLSearchParams(String(hash || '').replace(/^#/, ''));
+  const hState = h.get('state') || '';
+  if (hState.startsWith('gdrive:') || h.has('access_token')) {
+    if (h.get('error')) return {provider: 'gdrive', state: hState, error: h.get('error_description') || h.get('error')};
+    const accessToken = h.get('access_token') || '';
+    if (accessToken) {
+      return {
+        provider: 'gdrive',
+        accessToken,
+        expiresIn: Number(h.get('expires_in') || 3600),
+        state: hState
+      };
+    }
+  }
+  const q = new URLSearchParams(String(search || '').replace(/^\?/, ''));
+  const qState = q.get('state') || '';
+  if (qState.startsWith('gdrive:')) {
+    if (q.get('error')) return {provider: 'gdrive', state: qState, error: q.get('error_description') || q.get('error')};
+    const code = q.get('code') || '';
+    if (code) return {provider: 'gdrive', code, state: qState};
+  }
+  return {};
+}
+
+export function createGoogleDrive({
+  store = localStorage,
+  fetchImpl = (...args) => fetch(...args),
+  randomBytes = n => { const out = new Uint8Array(n); crypto.getRandomValues(out); return out; },
+  digest = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))),
+  now = () => Date.now()
+} = {}) {
+  const get = key => store.getItem(key) || '';
+  const set = (key, value) => (value ? store.setItem(key, value) : store.removeItem(key));
+  const folderIds = new Map();
+
+  async function apiGet(url, params, {retry = true, binary = false} = {}) {
+    const token = await self.access();
+    const qs = params ? `?${new URLSearchParams(params)}` : '';
+    const response = await fetchImpl(`${url}${qs}`, {
+      method: 'GET',
+      headers: {Authorization: `Bearer ${token}`}
+    });
+    if (response.status === 401) {
+      if (retry && self.hasRefresh) {
+        set(GDRIVE_KEYS.access, '');
+        set(GDRIVE_KEYS.until, '');
+        return apiGet(url, params, {retry: false, binary});
+      }
+      set(GDRIVE_KEYS.access, '');
+      set(GDRIVE_KEYS.until, '');
+      if (self.hasRefresh) set(GDRIVE_KEYS.refresh, '');
+      throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
+    }
+    if (!response.ok) {
+      const answer = await response.json().catch(() => ({}));
+      throw new Error(gdriveWhy(answer, response.status));
+    }
+    return binary ? response.arrayBuffer() : response.json().catch(() => ({}));
+  }
+
+  async function resolveFolder(folderPath) {
+    const clean = stripDriveRoot(folderPath).replace(/^\/+/, '');
+    if (!clean) return 'root';
+    const key = '/' + clean.normalize('NFC');
+    if (folderIds.has(key)) return folderIds.get(key);
+    let parentId = 'root';
+    let built = '';
+    for (const seg of clean.split('/').filter(Boolean)) {
+      built += '/' + seg.normalize('NFC');
+      if (folderIds.has(built)) { parentId = folderIds.get(built); continue; }
+      const q = `mimeType = 'application/vnd.google-apps.folder' and '${escDriveQ(parentId)}' in parents and trashed = false and ${driveNameClause(seg)}`;
+      const answer = await apiGet(GDRIVE.files, {
+        q, fields: 'files(id,name)', pageSize: '5',
+        supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+      });
+      const hit = (answer.files || [])[0];
+      if (!hit || !hit.id) return '';
+      parentId = hit.id;
+      folderIds.set(built, parentId);
+    }
+    return parentId;
+  }
+
+  async function resolveFile(path) {
+    const clean = stripDriveRoot(path).replace(/^\/+/, '');
+    if (!clean) return null;
+    const parts = clean.split('/').filter(Boolean);
+    const name = parts.pop();
+    if (!name) return null;
+    const folderId = await resolveFolder(parts.join('/'));
+    if (!folderId) return null;
+    const q = `'${escDriveQ(folderId)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder' and ${driveNameClause(name)}`;
+    const answer = await apiGet(GDRIVE.files, {
+      q, fields: 'files(id,name,size,mimeType)', pageSize: '5',
+      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+    });
+    return (answer.files || [])[0] || null;
+  }
+
+  async function searchByName(name) {
+    if (!name) return null;
+    const q = `trashed = false and mimeType != 'application/vnd.google-apps.folder' and ${driveNameClause(name)}`;
+    const answer = await apiGet(GDRIVE.files, {
+      q, fields: 'files(id,name,size,parents,modifiedTime)',
+      orderBy: 'modifiedTime desc', pageSize: '10',
+      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+    });
+    const hits = answer.files || [];
+    if (!hits.length) return null;
+    if (hits.length > 1 && self.base) {
+      const baseId = await resolveFolder(self.base).catch(() => '');
+      const under = baseId && hits.find(f => Array.isArray(f.parents) && f.parents.includes(baseId));
+      if (under) return under;
+    }
+    return hits[0];
+  }
+
+  async function fetchEmail(token) {
+    try {
+      const response = await fetchImpl(`${GDRIVE.about}?fields=user(emailAddress)`, {
+        method: 'GET', headers: {Authorization: `Bearer ${token}`}
+      });
+      if (!response.ok) return;
+      const answer = await response.json().catch(() => ({}));
+      const email = String(answer.user?.emailAddress || '').trim();
+      if (email) set(GDRIVE_KEYS.hint, email);
+    } catch (_) {}
+  }
+
+  const self = {
+    get clientId() { return get(GDRIVE_KEYS.client); },
+    set clientId(value) { set(GDRIVE_KEYS.client, String(value || '').trim()); },
+    get clientSecret() { return get(GDRIVE_KEYS.secret); },
+    set clientSecret(value) { set(GDRIVE_KEYS.secret, String(value || '').trim()); },
+    get base() {
+      const raw = get(GDRIVE_KEYS.base);
+      if (!raw) return DEFAULT_GDRIVE_BASE;
+      if (raw === '/') return '/';
+      const stored = stripDriveRoot(raw);
+      return stored ? (stored.startsWith('/') ? stored : '/' + stored) : '/';
+    },
+    set base(value) {
+      const raw = String(value || '').trim();
+      if (!raw) { set(GDRIVE_KEYS.base, ''); folderIds.clear(); return; }
+      const folder = stripDriveRoot(raw);
+      set(GDRIVE_KEYS.base, folder ? (folder.startsWith('/') ? folder : '/' + folder) : '/');
+      folderIds.clear();
+    },
+    get hint() { return get(GDRIVE_KEYS.hint); },
+    set hint(value) { set(GDRIVE_KEYS.hint, String(value || '').trim()); },
+    get hasRefresh() { return !!get(GDRIVE_KEYS.refresh); },
+    get linked() {
+      if (!self.clientId) return false;
+      if (get(GDRIVE_KEYS.refresh)) return true;
+      return !!(get(GDRIVE_KEYS.access) && Number(get(GDRIVE_KEYS.until) || 0) > now() + 30000);
+    },
+    get expired() {
+      return !!(self.clientId && !get(GDRIVE_KEYS.refresh) && get(GDRIVE_KEYS.access)
+        && Number(get(GDRIVE_KEYS.until) || 0) <= now() + 30000);
+    },
+
+    async begin(redirectUri, {silent = false} = {}) {
+      if (!self.clientId) throw new Error('Google Drive Client ID가 없습니다.');
+      const state = 'gdrive:' + b64url(randomBytes(16));
+      set(GDRIVE_KEYS.state, state);
+      const params = {
+        client_id: self.clientId,
+        redirect_uri: redirectUri,
+        scope: GDRIVE.scope,
+        include_granted_scopes: 'true',
+        state
+      };
+      if (self.hint) params.login_hint = self.hint;
+      if (self.clientSecret) {
+        const verifier = b64url(randomBytes(48));
+        set(GDRIVE_KEYS.pkce, verifier);
+        params.response_type = 'code';
+        params.access_type = 'offline';
+        params.prompt = 'consent';
+        params.code_challenge = b64url(await digest(verifier));
+        params.code_challenge_method = 'S256';
+      } else {
+        set(GDRIVE_KEYS.pkce, '');
+        params.response_type = 'token';
+        params.prompt = silent ? 'none' : 'select_account';
+      }
+      return `${GDRIVE.authorize}?${new URLSearchParams(params)}`;
+    },
+
+    async finish(returned, redirectUri) {
+      const savedState = get(GDRIVE_KEYS.state);
+      if (savedState && returned.state !== savedState) {
+        throw new Error('이 폰에서 시작한 Google Drive 연결이 아닙니다. 다시 눌러 주세요.');
+      }
+      set(GDRIVE_KEYS.state, '');
+      if (returned.accessToken) {
+        set(GDRIVE_KEYS.pkce, '');
+        set(GDRIVE_KEYS.access, returned.accessToken);
+        set(GDRIVE_KEYS.until, String(now() + Number(returned.expiresIn || 3600) * 1000));
+        await fetchEmail(returned.accessToken);
+        return true;
+      }
+      if (returned.code) {
+        const verifier = get(GDRIVE_KEYS.pkce);
+        if (!verifier) throw new Error('이 폰에서 시작한 Google Drive 연결이 아닙니다. 다시 눌러 주세요.');
+        const body = new URLSearchParams({
+          code: returned.code,
+          grant_type: 'authorization_code',
+          client_id: self.clientId,
+          client_secret: self.clientSecret,
+          code_verifier: verifier,
+          redirect_uri: redirectUri
+        });
+        const response = await fetchImpl(GDRIVE.token, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: String(body)
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok || (!answer.access_token && !answer.refresh_token)) {
+          throw new Error(gdriveWhy(answer, response.status));
+        }
+        set(GDRIVE_KEYS.pkce, '');
+        if (answer.refresh_token) set(GDRIVE_KEYS.refresh, answer.refresh_token);
+        if (answer.access_token) {
+          set(GDRIVE_KEYS.access, answer.access_token);
+          set(GDRIVE_KEYS.until, String(now() + Number(answer.expires_in || 3600) * 1000));
+          await fetchEmail(answer.access_token);
+        }
+        return true;
+      }
+      throw new Error('Google Drive 응답을 읽지 못했습니다.');
+    },
+
+    async access() {
+      const until = Number(get(GDRIVE_KEYS.until) || 0);
+      const held = get(GDRIVE_KEYS.access);
+      if (held && until - now() > 60000) return held;
+      const refresh = get(GDRIVE_KEYS.refresh);
+      if (!refresh) {
+        throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
+      }
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refresh,
+        client_id: self.clientId,
+        ...(self.clientSecret ? {client_secret: self.clientSecret} : {})
+      });
+      const response = await fetchImpl(GDRIVE.token, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: String(body)
+      });
+      const answer = await response.json().catch(() => ({}));
+      if (!response.ok || !answer.access_token) {
+        if (response.status === 400 || response.status === 401) self.forget();
+        throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive'});
+      }
+      set(GDRIVE_KEYS.access, answer.access_token);
+      set(GDRIVE_KEYS.until, String(now() + Number(answer.expires_in || 3600) * 1000));
+      return answer.access_token;
+    },
+
+    async download(path) {
+      let hit = await resolveFile(path);
+      if (!hit) {
+        const name = String(path || '').split('/').pop();
+        hit = await searchByName(name);
+      }
+      if (!hit || !hit.id) {
+        throw Object.assign(new Error('Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.'), {missing: true, need: 'gdrive'});
+      }
+      return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true});
+    },
+
+    async list(folder) {
+      const folderId = await resolveFolder(folder);
+      if (!folderId) return [];
+      const cleanFolder = '/' + stripDriveRoot(folder).replace(/^\/+/, '');
+      const out = [];
+      let pageToken = '';
+      for (let page = 0; page < 40; page++) {
+        const q = `'${escDriveQ(folderId)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+        const params = {
+          q, fields: 'nextPageToken,files(id,name,size,modifiedTime)',
+          pageSize: '500', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+        };
+        if (pageToken) params.pageToken = pageToken;
+        const answer = await apiGet(GDRIVE.files, params);
+        for (const f of answer.files || []) {
+          if (!f || !f.name) continue;
+          out.push({
+            name: f.name,
+            path: `${cleanFolder === '/' ? '' : cleanFolder}/${f.name}`,
+            size: Number(f.size) || 0,
+            at: f.modifiedTime || ''
+          });
+        }
+        if (!answer.nextPageToken) break;
+        pageToken = answer.nextPageToken;
+      }
+      return out;
+    },
+
+    /* Drive media downloads require an Authorization header, so audio elements use cached download bytes. */
+    async link() { return ''; },
+
+    async find(path) {
+      const name = String(path || '').split('/').pop();
+      const hit = await searchByName(name);
+      return hit ? `/${hit.name}` : '';
+    },
+
+    forget() {
+      folderIds.clear();
+      for (const key of [GDRIVE_KEYS.refresh, GDRIVE_KEYS.access, GDRIVE_KEYS.until, GDRIVE_KEYS.pkce, GDRIVE_KEYS.state]) {
+        set(key, '');
+      }
+    }
+  };
+  return self;
+}
+
 /* ---------- one paper's file ---------- */
 /* From this phone first, then from wherever it lives. Kept apart from the app so the order, the
    errors and what is asked of each service are checked without a phone. */
-export async function paperFile({attachment, base = '', cache = null, zoteroFile = null, dropbox = null, onStep = () => {}} = {}) {
+export async function paperFile({
+  attachment, base = '', gdriveBase = '', cache = null, zoteroFile = null,
+  dropbox = null, gdrive = null, onStep = () => {}
+} = {}) {
   const key = (attachment && (attachment.key || attachment.data?.key)) || '';
   if (cache) {
     const held = await cache.get(key).catch(() => null);
     if (held && held.byteLength) { cache.touch?.(key); return held; }
   }
-  const source = fileSource(attachment, base);
+  const prefer = gdrive?.linked && !dropbox?.linked ? 'gdrive' : 'dropbox';
+  const source = fileSource(attachment, base, {gdriveBase: gdriveBase || gdrive?.base || '', prefer});
   if (source.kind === 'none') {
     throw Object.assign(new Error(source.why === 'link'
       ? '이 첨부는 파일이 아니라 링크입니다.'
@@ -292,11 +701,35 @@ export async function paperFile({attachment, base = '', cache = null, zoteroFile
   if (source.kind === 'zotero') {
     if (!zoteroFile) throw new Error('Zotero에서 파일을 가져올 수 없습니다.');
     bytes = await zoteroFile(key);
-  } else {
-    if (!dropbox || !dropbox.linked) {
-      throw Object.assign(new Error('이 PDF는 Dropbox 폴더에 있습니다. Dropbox를 연결해 주세요.'), {need: 'dropbox', source});
+  } else if (source.kind === 'gdrive') {
+    if (!gdrive || !gdrive.linked) {
+      throw Object.assign(new Error(gdrive?.expired
+        ? 'Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'
+        : '이 PDF는 Google Drive 폴더에 있습니다. Google Drive를 연결해 주세요.'), {need: 'gdrive', expired: !!gdrive?.expired, source});
     }
-    bytes = await dropbox.download(source.path);
+    try {
+      bytes = await gdrive.download(source.path);
+    } catch (error) {
+      if (error && error.missing && source.dropboxPath && dropbox && dropbox.linked) {
+        bytes = await dropbox.download(source.dropboxPath);
+      } else throw error;
+    }
+  } else {
+    if (dropbox && dropbox.linked) {
+      try {
+        bytes = await dropbox.download(source.path);
+      } catch (error) {
+        if (error && error.missing && source.gdrivePath && gdrive && gdrive.linked) {
+          bytes = await gdrive.download(source.gdrivePath);
+        } else throw error;
+      }
+    } else if (gdrive && gdrive.linked && source.gdrivePath) {
+      bytes = await gdrive.download(source.gdrivePath);
+    } else if (gdrive && gdrive.expired && (!dropbox || !dropbox.appKey)) {
+      throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true, source});
+    } else {
+      throw Object.assign(new Error('이 PDF는 클라우드 폴더에 있습니다. Dropbox 또는 Google Drive를 연결해 주세요.'), {need: 'dropbox', source});
+    }
   }
   if (!bytes || bytes.byteLength < 5) throw new Error('받은 파일이 비어 있습니다.');
   if (cache) await cache.put(key, bytes).catch(() => {});

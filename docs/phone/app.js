@@ -18,7 +18,8 @@ import {t, T, set as setStrings, use as useLanguage, using} from './i18n.js';
 import EN from './en.js';
 import {createPlayer, speechEngine, bakedVoice, pickVoice, paperLanguage, sectionsOf, RATES,
         voiceMenu, voiceTier, TIERS, langName, sampleFor} from './play.js';
-import {fileSource, createDropbox, returningCode, paperFile, DEFAULT_BASE,
+import {fileSource, createDropbox, createGoogleDrive, returningCode, returningGoogle, paperFile,
+        DEFAULT_BASE, DEFAULT_GDRIVE_BASE,
         bakedAudio, bakedMarks, bakedIndex, bakedPaths, keepBaked, libraryFacts, flagOf, bandOf,
         inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY} from './files.js';
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
@@ -34,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v45';
+export const BUILD = 'nonmun-v46';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -139,14 +140,18 @@ const standalone = () => {
 };
 function takeKeyFromLink() {
   const hash = String(location.hash || '');
-  if (!hash.includes('k=')) return false;
+  if (!/(?:^|[#&])k=/.test(hash) || hash.includes('access_token=')) return false;
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const user = clean(params.get('u')), key = clean(params.get('k'));
   if (!/^\d+$/.test(user) || key.length < 12) return false;
   localStorage.setItem(KEYS.user, user);
   localStorage.setItem(KEYS.key, key);
-  // The Dropbox connection travels the same way: the home-screen app has its own storage too.
-  for (const [from, to] of [['a', 'np.db.app'], ['d', 'np.db.refresh'], ['b', 'np.db.base']]) {
+  // The cloud connections (Dropbox / Google Drive) travel the same way: the home-screen app has its own storage too.
+  for (const [from, to] of [
+    ['a', 'np.db.app'], ['d', 'np.db.refresh'], ['b', 'np.db.base'],
+    ['gc', 'np.gd.client'], ['gs', 'np.gd.secret'], ['gr', 'np.gd.refresh'],
+    ['ga', 'np.gd.access'], ['gu', 'np.gd.until'], ['gb', 'np.gd.base'], ['gh', 'np.gd.hint']
+  ]) {
     const value = clean(params.get(from));
     if (value) localStorage.setItem(to, value);
   }
@@ -843,10 +848,10 @@ const visible = () => sortRows(filterRows(state.items, {
 function paintBakedBtn() {
   const btn = $('btn-baked');
   if (!btn) return;
-  const show = dropbox.linked || state.bakedOnly;
+  const show = cloudLinked() || state.bakedOnly;
   btn.hidden = !show;
   btn.setAttribute('aria-pressed', String(state.bakedOnly));
-  const loading = dropbox.linked && bakedState === 'loading';
+  const loading = cloudLinked() && bakedState === 'loading';
   btn.disabled = loading;
   btn.classList.toggle('loading', loading);
 }
@@ -1513,7 +1518,7 @@ function drawResume(list) {
     if (slot.kind === 'read') openPaper(live); else openListen(live);
   };
   const subtitleFor = slot => {
-    if (slot.kind === 'listen' && dropbox.linked && bakedState === 'ready' && !paperHasBaked(slot.item)) {
+    if (slot.kind === 'listen' && cloudLinked() && bakedState === 'ready' && !paperHasBaked(slot.item)) {
       return `${slot.said} · ${t('폰 음성')}`;
     }
     return slot.said;
@@ -1593,7 +1598,7 @@ function drawRecent() {
   panel.textContent = '';
 
   const chips = el('div', {class: 'recent-chips'}, panel);
-  if (dropbox.linked) {
+  if (cloudLinked()) {
     const bakedChip = el('button', {
       class: 'recent-chip', type: 'button', 'aria-pressed': String(state.bakedOnly)
     }, chips);
@@ -1666,7 +1671,7 @@ function showing() {
 }
 
 function toggleBakedOnly() {
-  if (dropbox.linked && bakedState === 'loading') return;
+  if (cloudLinked() && bakedState === 'loading') return;
   state.bakedOnly = !state.bakedOnly;
   localStorage.setItem(KEYS.bakedOnly, state.bakedOnly ? 'on' : 'off');
   paintBakedBtn();
@@ -1838,7 +1843,7 @@ function render({keep = false} = {}) {
   render.terms = words(state.q);        // so every row can show what matched
   list.textContent = '';
   more = null;
-  const waitingBaked = state.bakedOnly && dropbox.linked && bakedState === 'loading';
+  const waitingBaked = state.bakedOnly && cloudLinked() && bakedState === 'loading';
   if (!state.picking) {
     if (waitingBaked) $('count').textContent = t('맥 음성 확인 중…');
     else if (!rows.length) $('count').textContent = '';
@@ -2397,7 +2402,7 @@ async function openDetail(key) {
   const hadListen = Number(localStorage.getItem(KEYS.at + key)) > 0 || !!(readBakedPlace(key)?.i > 0);
   const listenText = el('span', {class: 'cta-text'}, listenButton);
   el('span', {text: hadListen ? '본문 이어 듣기' : '본문 듣기'}, listenText);
-  const voiceHint = (!dropbox.linked || bakedState === 'ready')
+  const voiceHint = (!cloudLinked() || bakedState === 'ready')
     ? (paperHasBaked(item) ? t('맥 음성') : t('폰 음성')) : '';
   const listenBits = [voiceHint, wasHeard > 1 && wasHeard < 99 ? T('{0}% 들음', wasHeard) : ''].filter(Boolean);
   el('span', {class: 'cta-sub', text: listenBits.join(' · ')}, listenText);
@@ -2623,8 +2628,9 @@ async function attachmentOf(itemKey) {
   const rows = await response.json();
   const files = rows.filter(r => r.data.itemType === 'attachment' && (PDF_TYPES.test(r.data.contentType || '') || PDF_TYPES.test(r.data.filename || '') || PDF_TYPES.test(r.data.path || '')));
   // A PDF before anything else, and among PDFs the one whose bytes this phone can actually reach.
+  const prefer = gdrive.linked && !dropbox.linked ? 'gdrive' : 'dropbox';
   const rank = row => (/pdf/i.test(row.data.contentType || row.data.filename || '') ? 0 : 1)
-    + (fileSource(row, dropbox.base).kind === 'none' ? 2 : 0);
+    + (fileSource(row, dropbox.base, {gdriveBase: gdrive.base, prefer}).kind === 'none' ? 2 : 0);
   return files.sort((a, b) => rank(a) - rank(b))[0] || null;
 }
 const TEXT_KEEP = 300;   // papers whose indexed text is kept; each is tens of kilobytes
@@ -3511,7 +3517,7 @@ async function openListen(item) {
   const start = standinStart(item.key, listen.list.length);
   listen.savedAt = start.savedAt;
   listen.savedPct = start.savedPct;
-  listen.standin = dropbox.linked && wantsMac() && listen.saying !== 'tr' && (!!start.savedBaked || start.savedPct > 0);
+  listen.standin = cloudLinked() && wantsMac() && listen.saying !== 'tr' && (!!start.savedBaked || start.savedPct > 0);
   listen.standinAt = start.at;
 
   if (listen.player) listen.player.stop();
@@ -3660,10 +3666,11 @@ let bakedList = null;
    means the plugin has not written it, and the rows simply carry what Zotero gave them. */
 let facts = null;
 async function loadFacts() {
-  if (facts || !dropbox.linked) return facts;
-  if (!bakedList) bakedList = bakedIndex({dropbox, folder: audioFolder()});
+  const cloud = activeCloud();
+  if (facts || !cloud) return facts;
+  if (!bakedList) bakedList = bakedIndex({dropbox: cloud, folder: audioFolder()});
   try {
-    facts = await libraryFacts({folder: audioFolder(), dropbox, index: bakedList});
+    facts = await libraryFacts({folder: audioFolder(), dropbox: cloud, index: bakedList});
     if (facts) render({keep: true});
   } catch (_) { facts = null; }
   return facts;
@@ -3688,8 +3695,9 @@ function rememberBakedKey(key) {
   try { localStorage.setItem(KEYS.bakedKeys, JSON.stringify([...bakedKeys].slice(-1000))); } catch (_) {}
 }
 async function loadBaked({refresh = false} = {}) {
-  if (!dropbox.linked) { bakedState = 'idle'; paintBakedBtn(); return null; }
-  if (!bakedList) bakedList = bakedIndex({dropbox, folder: audioFolder()});
+  const cloud = activeCloud();
+  if (!cloud) { bakedState = 'idle'; paintBakedBtn(); return null; }
+  if (!bakedList) bakedList = bakedIndex({dropbox: cloud, folder: audioFolder()});
   if (refresh) bakedList.forget();
   if (!bakedNames) {
     bakedState = 'loading';
@@ -3733,22 +3741,23 @@ function paperHasBaked(item) {
 }
 
 async function findBaked(item, {refresh = false} = {}) {
-  if (!dropbox.linked) return null;
+  const cloud = activeCloud();
+  if (!cloud) return null;
   const rawTitle = clean(item.data.title) || '논문';
   const cleanTitle = displayTitleOf(item) || rawTitle;
   const candidates = cleanTitle !== rawTitle ? [rawTitle, cleanTitle] : [rawTitle];
-  if (!bakedList) bakedList = bakedIndex({dropbox, folder: audioFolder()});
+  if (!bakedList) bakedList = bakedIndex({dropbox: cloud, folder: audioFolder()});
   try {
     let found = null;
     for (const title of candidates) {
-      found = await bakedAudio({title, folder: audioFolder(), dropbox, cache: fileCache, index: bakedList, refresh});
+      found = await bakedAudio({title, folder: audioFolder(), dropbox: cloud, cache: fileCache, index: bakedList, refresh});
       if (found) break;
     }
     if (!found) return null;
     rememberBakedKey(item.key);
-    const marks = await bakedMarks({path: found.path, dropbox});
+    const marks = await bakedMarks({path: found.path, dropbox: cloud});
     return {...found, marks};
-  } catch (_) { return null; }        // a Dropbox that is not well is not a reason to refuse to read
+  } catch (_) { return null; }        // a cloud that is not well is not a reason to refuse to read
 }
 
 /* The baked file, as something the player can be given in place of a voice: an audio element with
@@ -4126,7 +4135,8 @@ function keepAfterListening(baked) {
     if ((audio.currentTime || 0) < KEEP_AFTER) return;
     audio.removeEventListener('timeupdate', watch);
     baked.keeping = true;
-    keepBaked({path: baked.path, dropbox, cache: fileCache}).catch(() => {});
+    const cloud = activeCloud();
+    if (cloud) keepBaked({path: baked.path, dropbox: cloud, cache: fileCache}).catch(() => {});
   };
   audio.addEventListener('timeupdate', watch);
 }
@@ -4224,6 +4234,9 @@ function buildScope() {
 const FILE_CAP = 250 * 1024 * 1024;   // what this phone keeps of other people's PDFs
 
 const dropbox = createDropbox({store: localStorage});
+const gdrive = createGoogleDrive({store: localStorage});
+const activeCloud = () => (dropbox.linked ? dropbox : gdrive.linked ? gdrive : null);
+const cloudLinked = () => !!(dropbox.linked || gdrive.linked);
 const redirectUri = () => location.origin + location.pathname;
 
 let pdfjsPromise = null;
@@ -4264,7 +4277,7 @@ const fileCache = {
   put: keepFile
 };
 const fileBytes = (attachment, onStep) => paperFile({
-  attachment, base: dropbox.base, cache: fileCache, dropbox, onStep,
+  attachment, base: dropbox.base, gdriveBase: gdrive.base, cache: fileCache, dropbox, gdrive, onStep,
   zoteroFile: async key => (await api(`/items/${key}/file`)).arrayBuffer()
 });
 
@@ -4289,9 +4302,26 @@ function paperTrouble(error) {
   const card = el('section', {class: 'card'}, msg);
   el('h3', {text: 'PDF를 열지 못했습니다'}, card);
   el('p', {class: 'muted small', text: error.message}, card);
-  if (error.need === 'dropbox' || (error.source && error.source.kind === 'dropbox') || error.missing) {
+  if (error.need === 'gdrive' || (error.source && error.source.kind === 'gdrive')) {
     const row = el('div', {class: 'actions'}, card);
-    const go = el('button', {class: 'primary', type: 'button', text: dropbox.linked ? 'Dropbox 다시 연결' : 'Dropbox 연결'}, row);
+    if (gdrive.clientId) {
+      const quick = el('button', {class: 'primary', type: 'button', text: t('Google Drive 다시 연결')}, row);
+      quick.addEventListener('click', async () => {
+        try { location.assign(await gdrive.begin(redirectUri())); }
+        catch (err) { toast(err.message); }
+      });
+      const openSet = el('button', {class: 'secondary', type: 'button', text: t('설정 열기')}, row);
+      openSet.addEventListener('click', () => openSettings());
+    } else {
+      const go = el('button', {class: 'primary', type: 'button', text: t('Google Drive 연결')}, row);
+      go.addEventListener('click', () => openSettings());
+    }
+  } else if (error.need === 'dropbox' || (error.source && error.source.kind === 'dropbox') || error.missing) {
+    const row = el('div', {class: 'actions'}, card);
+    const label = dropbox.linked ? t('Dropbox 다시 연결')
+      : gdrive.linked ? t('클라우드 설정')
+      : t('Dropbox · Google Drive 연결');
+    const go = el('button', {class: 'primary', type: 'button', text: label}, row);
     go.addEventListener('click', () => openSettings());
   }
   offerArticleFallback();
@@ -4611,7 +4641,7 @@ async function readAlong(item, attachment) {
   const start = standinStart(item.key, listen.list.length);
   listen.savedAt = start.savedAt;
   listen.savedPct = start.savedPct;
-  listen.standin = dropbox.linked && wantsMac() && (!!start.savedBaked || start.savedPct > 0);
+  listen.standin = cloudLinked() && wantsMac() && (!!start.savedBaked || start.savedPct > 0);
   listen.standinAt = start.at;
   if (listen.player) listen.player.stop();
   listen.player = createPlayer({engine, rate, volume: readVolume(), lang: chosen ? chosen.lang : lang,
@@ -7614,7 +7644,7 @@ function paintSettings() {
   setRow(store.card, '논문', `${state_items()}편`);
   setRow(store.card, '컬렉션', `${state.collections.length}개`);
   const files = setRow(store.card, '받아 둔 PDF', '세는 중…');
-  if (dropbox.linked) {
+  if (cloudLinked()) {
     setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
     const folderRow = setRow(store.card, t('음성 폴더'), audioFolder());
     folderRow.row.addEventListener('click', () => {
@@ -7677,8 +7707,11 @@ function paintSettings() {
   });
   if (dropbox.linked) setConfirmGo(drop.card, '연결 끊기', t('Dropbox 연결을 끊을까요? · 확인'), () => {
     dropbox.forget();
+    bakedList = null; bakedNames = null; facts = null;
+    paintBakedBtn();
     toast('Dropbox 연결을 끊었습니다');
     paintSettings();
+    if (cloudLinked()) { loadFacts().catch(() => {}); loadBaked({refresh: true}).catch(() => {}); }
   }, {bad: true});
   setNote(drop.group,
     '이 라이브러리의 PDF는 Zotero 서버가 아니라 Dropbox 폴더에 있습니다. 그래서 Zotero 키만으로는 원본을 열 수 없고, ' +
@@ -7688,6 +7721,47 @@ function paintSettings() {
   el('li', {html: 'Permissions 탭에서 <b>files.metadata.read</b>와 <b>files.content.read</b>를 켜고 Submit.'}, steps);
   el('li', {html: `Settings 탭의 <b>Redirect URIs</b>에 <code>${redirectUri()}</code>를 넣고 Add.`}, steps);
   el('li', {html: '같은 탭의 <b>App key</b>를 위에 붙여넣고 연결을 누릅니다.'}, steps);
+
+  // Google Drive: alternative cloud for linked PDFs (ZotMoov / Attanger / ZotFile on Google Drive).
+  const gd = setGroup(body, t('Google Drive — PDF 원본'));
+  const gdStateText = gdrive.linked
+    ? (gdrive.hasRefresh ? t('연결됨 (자동 갱신)') : t('연결됨')) + (gdrive.hint ? ` · ${gdrive.hint}` : '')
+    : gdrive.expired ? t('만료됨') : t('안 됨');
+  const gdLinked = setRow(gd.card, '연결', gdStateText);
+  const gdDot = el('span', {class: `dot ${gdrive.linked ? 'on' : 'off'}`, 'aria-hidden': 'true'});
+  gdLinked.row.insertBefore(gdDot, gdLinked.said);
+  const gdClientInput = setField(gd.card, 'Client ID', gdrive.clientId, '….apps.googleusercontent.com');
+  const gdSecretInput = setField(gd.card, t('Client Secret (선택)'), gdrive.clientSecret, t('자동 갱신용 · 비워도 됨'));
+  gdSecretInput.type = 'password';
+  const gdBaseInput = setField(gd.card, '폴더', gdrive.base, DEFAULT_GDRIVE_BASE);
+  setGo(gd.card, gdrive.linked || gdrive.expired ? t('Google Drive 다시 연결') : t('Google Drive 연결'), async () => {
+    gdrive.clientId = gdClientInput.value;
+    gdrive.clientSecret = gdSecretInput.value;
+    gdrive.base = gdBaseInput.value || DEFAULT_GDRIVE_BASE;
+    if (!gdrive.clientId) { toast('Client ID를 넣어 주세요'); return; }
+    try { location.assign(await gdrive.begin(redirectUri())); }
+    catch (error) { toast(error.message); }
+  });
+  setGo(gd.card, t('Google Drive 폴더 저장'), () => {
+    gdrive.clientId = gdClientInput.value;
+    gdrive.clientSecret = gdSecretInput.value;
+    gdrive.base = gdBaseInput.value || DEFAULT_GDRIVE_BASE;
+    toast('저장했습니다');
+  });
+  if (gdrive.linked || gdrive.expired) setConfirmGo(gd.card, t('Google Drive 연결 끊기'), t('Google Drive 연결을 끊을까요? · 확인'), () => {
+    gdrive.forget();
+    bakedList = null; bakedNames = null; facts = null;
+    paintBakedBtn();
+    toast('Google Drive 연결을 끊었습니다');
+    paintSettings();
+    if (cloudLinked()) { loadFacts().catch(() => {}); loadBaked({refresh: true}).catch(() => {}); }
+  }, {bad: true});
+  setNote(gd.group, t('Google Drive(내 드라이브)에 Zotero PDF를 연동해 둔 경우 연결합니다. Client ID만 넣어도 바로 쓸 수 있으며(1시간마다 원탭 재연결), Client Secret까지 넣으면 자동으로 계속 유지됩니다.'));
+  const gdSteps = el('ol', {class: 'steps'}, gd.group);
+  el('li', {html: '<a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>에서 프로젝트 생성 후 <b>Google Drive API</b> 사용 설정.'}, gdSteps);
+  el('li', {html: '<b>OAuth 동의 화면</b>(외부)에서 본인 Google 계정을 테스트 사용자로 추가.'}, gdSteps);
+  el('li', {html: `<b>OAuth 클라이언트 ID → 웹 애플리케이션</b> 생성 시 승인된 리디렉션 URI에 <code>${redirectUri()}</code> 추가.`}, gdSteps);
+  el('li', {html: '생성된 <b>Client ID</b>(선택: Client Secret)를 위에 붙여넣고 연결을 누릅니다.'}, gdSteps);
 
   /* The home-screen app has its own storage, and deleting the icon empties it. This puts the
      keys back into the address so adding the icon again carries them, however often that happens. */
@@ -7704,7 +7778,10 @@ function paintSettings() {
       localStorage.setItem(KEYS.scope, 'paired');
       said.hidden = false;
       said.className = 'msg good';
-      said.innerHTML = `주소에 담았습니다${dropbox.linked ? ' (Dropbox 연결까지)' : ''}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.`;
+      const cloudTag = dropbox.linked && gdrive.linked ? t(' (Dropbox·Google Drive 연결까지)')
+        : dropbox.linked ? t(' (Dropbox 연결까지)')
+        : gdrive.linked ? t(' (Google Drive 연결까지)') : '';
+      said.innerHTML = `주소에 담았습니다${cloudTag}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.`;
     });
     // If the address will not carry it, one string will: copied here, pasted on the other side.
     setGo(carry.card, '키 복사', async () => {
@@ -7836,7 +7913,7 @@ function openCollections() {
       showing();
     });
 
-    if (dropbox.linked && !colQuery) {
+    if (cloudLinked() && !colQuery) {
       const quickCard = el('section', {class: 'card'}, treeHost);
       const wrap = el('div', {class: 'tags'}, quickCard);
       const chip = el('button', {
@@ -7934,10 +8011,28 @@ function carryKeys() {
      throw away everything the address is carrying. Dropping the manifest leaves the old iOS
      way — apple-touch-icon and apple-mobile-web-app-capable — which uses the address as it is. */
   try { document.querySelector('link[rel="manifest"]')?.remove(); } catch (_) {}
-  const extra = dropbox.linked
+  const dbExtra = dropbox.linked
     ? `&a=${encodeURIComponent(dropbox.appKey)}&d=${encodeURIComponent(localStorage.getItem('np.db.refresh') || '')}&b=${encodeURIComponent(dropbox.base)}`
     : '';
-  location.hash = `k=${encodeURIComponent(account.key)}&u=${encodeURIComponent(account.user)}${extra}`;
+  let gdExtra = '';
+  if (gdrive.clientId && (gdrive.linked || gdrive.hasRefresh)) {
+    const parts = [
+      `gc=${encodeURIComponent(gdrive.clientId)}`,
+      `gb=${encodeURIComponent(gdrive.base)}`
+    ];
+    if (gdrive.clientSecret) parts.push(`gs=${encodeURIComponent(gdrive.clientSecret)}`);
+    const gr = localStorage.getItem('np.gd.refresh') || '';
+    if (gr) parts.push(`gr=${encodeURIComponent(gr)}`);
+    else {
+      const ga = localStorage.getItem('np.gd.access') || '';
+      const gu = localStorage.getItem('np.gd.until') || '';
+      if (ga) parts.push(`ga=${encodeURIComponent(ga)}`);
+      if (gu) parts.push(`gu=${encodeURIComponent(gu)}`);
+    }
+    if (gdrive.hint) parts.push(`gh=${encodeURIComponent(gdrive.hint)}`);
+    gdExtra = '&' + parts.join('&');
+  }
+  location.hash = `k=${encodeURIComponent(account.key)}&u=${encodeURIComponent(account.user)}${dbExtra}${gdExtra}`;
   return location.hash;
 }
 
@@ -8935,15 +9030,21 @@ function wire() {
     syncActiveJumpUI();
   });
   $('setup-go').addEventListener('click', async () => {
-    const user = clean($('setup-user').value), key = clean($('setup-key').value);
+    let user = clean($('setup-user').value), key = clean($('setup-key').value);
     const msg = $('setup-msg');
-    msg.hidden = false; msg.className = 'msg'; msg.textContent = '확인 중…';
-    if (!/^\d+$/.test(user) || key.length < 12) { msg.className = 'msg bad'; msg.textContent = '사용자 번호와 키를 확인하세요.'; return; }
+    msg.hidden = false; msg.className = 'msg'; msg.textContent = t('확인 중…');
+    if (key.length < 12) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
+    if (!/^\d+$/.test(user)) {
+      const perm = await checkKeyAccess(key);
+      if (perm && !perm.valid) { msg.className = 'msg bad'; msg.textContent = t('유효하지 않은 키입니다.'); return; }
+      if (perm && perm.userID) { user = perm.userID; $('setup-user').value = user; }
+    }
+    if (!/^\d+$/.test(user)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
     account.save(user, key);
     try {
       const response = await api('/items?limit=1');
       await response.json();
-      msg.className = 'msg good'; msg.textContent = '연결되었습니다.';
+      msg.className = 'msg good'; msg.textContent = t('연결되었습니다.');
       $('setup').hidden = true; $('main').hidden = false;
       buildFilters(); await loadCache(); render(); sync({full: true});
       offerPairing();
@@ -8953,9 +9054,16 @@ function wire() {
   });
 }
 
-/* Dropbox sends the phone back here with a code in the address. It is traded for a token that
-   lasts, and the address is wiped, exactly as the Zotero key in a link is. */
-async function takeDropboxReturn() {
+/* Cloud OAuth sends the phone back here (Google Drive with state=gdrive:... or #access_token,
+   or Dropbox with ?code=...). The token/code is consumed and wiped from the address immediately. */
+async function takeCloudReturn() {
+  const gd = returningGoogle(location.search, location.hash);
+  if (gd.accessToken || gd.code || gd.error) {
+    try { history.replaceState(null, '', location.pathname); } catch (_) { location.hash = ''; }
+    if (gd.error) return `${t('Google Drive 연결이 취소되었습니다')} (${gd.error})`;
+    try { await gdrive.finish(gd, redirectUri()); return t('Google Drive에 연결되었습니다'); }
+    catch (error) { return error.message; }
+  }
   const back = returningCode(location.search);
   if (!back.code && !back.error) return '';
   try { history.replaceState(null, '', location.pathname); } catch (_) {}
@@ -9031,11 +9139,11 @@ async function start() {
   setReadSize(readSize());            // the size chosen last time, before anything is drawn
   try { history.replaceState({depth: 0}, ''); } catch (_) {}
   const paired = takeKeyFromLink();
-  const fromDropbox = await takeDropboxReturn();
+  const fromCloud = await takeCloudReturn();
   wire();
-  if (fromDropbox) setTimeout(() => toast(fromDropbox), 300);
+  if (fromCloud) setTimeout(() => toast(fromCloud), 300);
   if (!account.ready) {
-    $('setup-user').value = '16265664';
+    $('setup-user').value = '';
     $('setup-why').hidden = !standalone();
     $('setup').hidden = false;
     return;
