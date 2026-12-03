@@ -293,7 +293,7 @@ test('the first screen a new phone sees asks for two things, as rows', async () 
   await fresh.settle();
   const box = fresh.document.querySelector('#setup .setup-box');
   assert.ok(box.querySelector('.app-mark'), "the app's own mark is at the top of it");
-  assert.equal(box.querySelector('h1').textContent, '논문');
+  assert.equal(box.querySelector('h1').textContent, 'Zotero Link');
   // The two things it needs are rows in a card, the way the rest of the app asks for anything.
   const rows = [...box.querySelectorAll('.card.rows .set-row')];
   assert.deepEqual(rows.map(r => r.querySelector('.what')?.textContent || r.textContent),

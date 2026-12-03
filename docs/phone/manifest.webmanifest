@@ -1,6 +1,6 @@
 {
-  "name": "논문",
-  "short_name": "논문",
+  "name": "Zotero Link",
+  "short_name": "Zotero Link",
   "description": "Zotero 라이브러리를 폰에서 읽고, 듣고, 정리합니다.",
   "display": "standalone",
   "orientation": "portrait",
