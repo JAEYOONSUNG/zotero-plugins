@@ -146,7 +146,7 @@ Runs only when `extensions.style-custom.selfCheck` is set (it then clears itself
 
 An installable web app (**<https://jaeyoonsung.github.io/zotero-plugins/phone/>**) for reading, highlighting, translating, and listening to your Zotero library on iPhone, iPad, Android, or desktop — **with no app store and no backend server**. Full documentation is in **[docs/phone/README.md](docs/phone/README.md)**.
 
-**Anyone can use the same link independently.** GitHub Pages serves only the empty static app; every API key, OAuth token, paper record, PDF, and translation stays strictly in each user's own phone storage (`localStorage` / `IndexedDB`) and talks directly to `api.zotero.org` (and, for linked files, your own Dropbox or Google Drive).
+**Anyone can use the same link independently.** GitHub Pages serves only the empty static app; API keys, OAuth tokens, paper records, PDFs, and cached translations stay in each user's own browser storage (`localStorage` / `IndexedDB`, scoped to `jaeyoonsung.github.io`) and talk directly to `api.zotero.org` (and, for linked files, your own Dropbox or Google Drive; live machine translation sends translated paragraphs directly to Google Translate / MyMemory or your optional Gemini/OpenAI key).
 
 | Library | Article reader & highlights | Split-view translation |
 | :---: | :---: | :---: |
@@ -161,7 +161,7 @@ An installable web app (**<https://jaeyoonsung.github.io/zotero-plugins/phone/>*
 - **Mobile article reader & original PDF**: toggle between reflowed single-column reading (`Read`) and full `pdf.js` pages (`PDF`), complete with figure/table/reference/outline navigation, Light/Dark/Night/Sepia themes, and offline PDF caching.
 - **Native Zotero highlights & underlines**: draw highlights, underlines, and memos in all 8 Zotero colours in **both** `Read` and `PDF` modes. Annotations sync back to desktop Zotero automatically in standard PDF coordinates and queue safely when offline.
 - **Split-view bilingual translation**: switch between **Top / Bottom** (draggable divider with snap detents, default on phones), **Side by side** (default on iPads), and **By paragraph** interleaved cards. Automatically reuses saved Zotero desktop translation notes offline, includes zero-setup free auto-translation with scientific term protection (`Fig. 2A`, `Table S1`, `[1–5]`), and supports optional **Gemini** (`AIza…`) or **OpenAI** (`sk-…`) API keys.
-- **Read aloud, driving mode & Mac-baked audiobooks**: strips boilerplate, running heads, captions, references, and inline citation numbers before speaking; includes Driving Mode (`mediaSession` car/lock-screen controls) and streams pre-rendered Supertonic `.m4b` audiobooks (+ `library.json` journal metrics) from Dropbox or Google Drive.
+- **Read aloud, driving mode & Mac-baked audiobooks**: strips boilerplate, running heads, captions, references, and inline citation numbers before speaking; includes Driving Mode (`mediaSession` car/lock-screen controls) and plays pre-rendered Supertonic `.m4b` audiobooks (+ `library.json` journal metrics) — streamed from Dropbox or downloaded/cached from Google Drive.
 - **English & Korean UI**: matches your device language automatically or switches in **Settings → App → Language**.
 - **Add to iOS Home Screen**: in Safari open **Settings → Home Screen app → Carry the key too**, then **Share → Add to Home Screen** (installs as **Zotero Link**). *Never share a URL with `#k=...` appended — always share the clean base address `https://jaeyoonsung.github.io/zotero-plugins/phone/`.*
 

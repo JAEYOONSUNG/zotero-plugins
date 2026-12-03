@@ -4,7 +4,7 @@ A lightweight, installable web app (PWA) for reading, annotating, translating, a
 
 **Open app:** **<https://jaeyoonsung.github.io/zotero-plugins/phone/>**
 
-> **Privacy & multi-user access:** The URL above serves only the static app shell (HTML, CSS, JavaScript). Anyone can open the same address and connect **their own** Zotero, Dropbox, or Google Drive account. Every API key, OAuth token, paper record, PDF, and translation stays strictly inside each device's browser storage (`localStorage` and `IndexedDB`) — nothing passes through our servers, and no user can ever see another user's library.
+> **Privacy & multi-user access:** The URL above serves only the static app shell (HTML, CSS, JavaScript). Anyone can open the same address and connect **their own** Zotero, Dropbox, or Google Drive account. All API keys, OAuth tokens, library metadata, PDFs, and translation caches live strictly inside each device's browser storage (`localStorage` and `IndexedDB`) — nothing passes through our servers, and no user can see another user's library. *(Note: browser `localStorage` is scoped to the `jaeyoonsung.github.io` origin; live machine translation sends the paragraph text you translate directly from your browser to Google Translate / MyMemory, or to Gemini / OpenAI if you enter an optional AI key.)*
 
 ---
 
@@ -46,9 +46,9 @@ On iOS, a Home Screen web app has its own storage separate from Safari. To carry
 
 1. In Safari, open **Settings** (bottom-right gear) → **Home Screen app** → tap **Carry the key too**.
 2. Tap Safari's **Share** button → **Add to Home Screen** (appears as **Zotero Link**).
-3. On first launch, the app imports your Zotero key (plus any connected Dropbox / Google Drive credentials) and immediately strips them from the address bar.
+3. On first launch (when the Home Screen app has no saved account yet), it imports your Zotero key (plus Dropbox / offline Google Drive credentials) once using a one-time nonce and immediately strips them from the address bar — later key changes in Settings are never overwritten by the saved icon URL. Returning to Safari after adding the icon also clears the `#k=...` fragment automatically.
 
-> **Important when sharing the link:** **Carry the key too** temporarily appends `#k=...` (your private key/tokens) to Safari's address bar. When sharing Zotero Link with colleagues, **always copy only the clean base URL** (`https://jaeyoonsung.github.io/zotero-plugins/phone/`) with nothing after `#`.
+> **Important when sharing the link:** **Carry the key too** embeds `#k=...` (your private key and long-lived tokens; short-lived 1-hour Drive access tokens are omitted) in Safari's address bar until you return or reload. When sharing Zotero Link with colleagues, **always copy only the clean base URL** (`https://jaeyoonsung.github.io/zotero-plugins/phone/`) with nothing after `#`.
 
 ---
 
@@ -107,17 +107,17 @@ Google Drive path matching supports relative `attachments:...` paths, macOS Clou
 - **Offline cache:** PDFs opened once stay cached on-device (LRU up to 250 MB) and reopen with no signal. Clear anytime in **Settings → Library → Clear PDFs**.
 
 ### Split-view & bilingual translation
-Tap **The translation (`번역`)** on any open paper — works in both **Read** and **PDF** modes:
+Tap **Translate** (`번역`) on any open paper — works in both **Read** and **PDF** modes:
 - **Three layouts** (cycle in one tap):
   - **Top / Bottom** *(phone default `< 720 px`)*: original above, translation below, separated by a draggable divider with snap detents (`32%` / `48%` / `66%`, remembered across sessions).
   - **Side by side** *(iPad & wide-screen default `≥ 720 px`, also selectable on phones)*: 50/50 left-and-right bilingual columns.
   - **By paragraph** *(available in `Read` mode)*: interleaved translation cards directly underneath each original paragraph, collapsing the panel into a slim bottom bar.
-- **Scroll & tap sync:** scrolling or tapping an original paragraph highlights and aligns its translation (and vice versa). Long-press any paragraph in `Read` mode to translate just that paragraph.
+- **Scroll & tap sync:** scrolling the original paper highlights and follows along in the translation pane; tapping any translated card jumps the original view back to that paragraph or page. Long-press any paragraph in `Read` mode to translate just that paragraph.
 - **Zero-setup translation + Zotero reuse + optional AI key:**
-  1. Reuses saved Zotero desktop translation child notes instantly (`0 ms`, works offline).
-  2. Falls back to free browser-CORS auto-translation (Google Translate endpoint with cooldown fallback to MyMemory), protecting scientific tokens (`Fig. 2A`, `Table S1`, `Extended Data`, `[1–5]`) from literal mistranslation.
-  3. Optionally enter your own **Gemini** (`AIza…`) or **OpenAI** (`sk-…`) key under **Settings → Translation** for higher-quality technical terminology. *(DeepL is omitted because its API blocks direct browser CORS requests.)*
-- **Visible-first lazy loading & caching:** translates visible paragraphs first (or tap **Translate all** / stop anytime) and caches results in `IndexedDB` (up to 150 papers) for offline re-reading.
+  1. Reuses saved Zotero desktop translation child notes instantly (`0 ms`, works offline, never sent to an external translator).
+  2. Falls back to free browser-CORS auto-translation (unofficial `translate.googleapis.com` `client=gtx` endpoint with cooldown fallback to MyMemory, UTF-8 byte-chunked for Korean/CJK text), protecting scientific tokens (`Fig. 2A`, `Table S1`, `Extended Data`, `[1–5]`) from literal mistranslation while leaving surrounding prose intact.
+  3. Optionally enter your own **Gemini** (`AIza…`, sent via `x-goog-api-key` header) or **OpenAI** (`sk-…`) key under **Settings → Translation** for higher-quality technical terminology; refused keys notify you via toast before falling back. *(DeepL is omitted because its API blocks direct browser CORS requests.)*
+- **Visible-first lazy loading & caching:** translates visible paragraphs first (or tap **Translate all** / stop anytime — paced with a 429 rate-limit circuit breaker) and caches results in `IndexedDB` (up to 150 papers) for offline re-reading.
 
 ### Highlighting, underlining & memos
 - Works natively in **both** the **Mobile Article Reader (`Read`)** and the **Original PDF (`PDF`)** view.
@@ -131,7 +131,7 @@ Tap **The translation (`번역`)** on any open paper — works in both **Read** 
 - **Device voices:** lists every available system voice (paper's language first, premium/Siri voices ranked above default ones) with sample playback, separate volume slider, speeds up to `2×`, sleep timer, and an iOS speech-drop watchdog.
 - **Driving mode:** oversized single-sentence display, thumb-sized controls, tap-anywhere pause, continuous play-next-paper queue, wake lock, and `mediaSession` integration for steering-wheel / dashboard / lock-screen controls.
 - **Listen to translations:** when a paper has a saved translation note, toggle **Original / Translation** in player settings to hear the translation read in a matching voice.
-- **Mac-baked Supertonic audiobooks (`.m4b`):** if you pre-render papers on your Mac with the desktop plugin into a synced folder (default `/논문 음성`, configurable in **Settings → Library → Audio folder** on either Dropbox or Google Drive), Zotero Link streams/caches the `.m4b` with its `.json` sentence-timing sidecar for true screen-off background playback.
+- **Mac-baked Supertonic audiobooks (`.m4b`):** if you pre-render papers on your Mac with the desktop plugin into a synced folder (default `/논문 음성`, configurable in **Settings → Library → Audio folder** on either Dropbox or Google Drive), Zotero Link plays the `.m4b` with its `.json` sentence-timing sidecar for true screen-off background playback — streamed directly via temporary link on Dropbox, or downloaded and cached locally on Google Drive.
 
 ---
 
@@ -171,7 +171,7 @@ Tap **The translation (`번역`)** on any open paper — works in both **Read** 
 | `sw.js` | Offline app-shell service worker (never caches external API responses) |
 | `vendor/` | Unmodified Mozilla `pdf.js` distribution |
 
-Everything except `app.js` is a pure ES module with no direct DOM dependency.
+Everything except `app.js` and `pdfview.js` is a pure ES module with no direct DOM dependency.
 
 ## Testing
 
@@ -179,7 +179,7 @@ Everything except `app.js` is a pure ES module with no direct DOM dependency.
 node --test docs/phone/test/*.test.mjs
 ```
 
-Runs 365 automated tests covering sync, conflict merging, offline queues, annotations, Dropbox & Google Drive OAuth/routing, split-view translation, speech cleaning, playback timing, CSS class/ID contracts, service worker shell completeness, and bidirectional `en.js` translation coverage.
+Runs automated unit, integration, and static contract tests covering sync, conflict merging, atomic offline queues, annotations, Dropbox & Google Drive OAuth/routing (including Shared Drives and ambiguous-name protection), split-view translation, speech cleaning, playback timing, CSS class/ID contracts, service worker shell completeness, and bidirectional `en.js` translation coverage.
 
 Two corpus checks can also run against a local Zotero storage directory:
 
@@ -190,4 +190,4 @@ node docs/phone/tools/coverage.mjs ~/Zotero/storage 200   # body-text retention 
 
 ## Artwork & licence
 
-Source code is released under the repository's [MIT licence](../../LICENSE). The home-screen icon (`icon-180.png`, `icon-192.png`, `icon-512.png`) is Zotero's own iOS app icon artwork, retained for visual recognition on personal home screens.
+Source code and the original full-bleed crimson vector app icons (`icon-180.png`, `icon-192.png`, `icon-512.png`) are released under the repository's [MIT licence](../../LICENSE). *Zotero Link* is an independent community companion tool and is not affiliated with or endorsed by the Corporation for Digital Scholarship / Zotero.

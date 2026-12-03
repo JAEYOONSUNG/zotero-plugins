@@ -25,6 +25,16 @@ test('protectTerms shields Fig., Table, Extended Data, and bracket citations fro
   // Machine translators sometimes insert spaces inside placeholders ("[[ T 0 ]]").
   const mangled = masked.replace('[[T0]]', '[[ T 0 ]]').replace('[[T1]]', '[[t1]]');
   assert.equal(restoreTerms(mangled, tokens), src);
+
+  // Must NOT eat following English prose after a comma ("Fig. 2, and", "Fig. 2, a method", "Table 1, see")
+  const prose = 'Shown in Fig. 2, and Fig. 2, a new method in Table 1, see Fig. 2A, B and Fig. 2a–d.';
+  const p2 = protectTerms(prose);
+  assert.ok(p2.masked.includes(', and '), 'leaves "and" intact after Fig. 2,');
+  assert.ok(p2.masked.includes(', a new method'), 'leaves lowercase "a" intact after Fig. 2,');
+  assert.ok(p2.masked.includes(', see '), 'leaves "see" intact after Table 1,');
+  assert.equal(p2.tokens.includes('Fig. 2A, B'), true, 'keeps uppercase panel list');
+  assert.equal(p2.tokens.includes('Fig. 2a–d'), true, 'keeps panel range');
+  assert.equal(restoreTerms(p2.masked, p2.tokens), prose);
 });
 
 test('chunkForTranslate splits long paragraphs along sentence boundaries without breaking abbreviations', () => {
@@ -94,9 +104,11 @@ test('translateText routes Gemini/OpenAI keys and falls back from rate-limited G
   assert.equal(r2.provider, 'mymemory');
   assert.equal(calls.filter(u => u.includes('translate.googleapis.com')).length, 1, 'Google stayed on cooldown');
 
-  // 2) Gemini BYO key takes precedence
+  // 2) Gemini BYO key takes precedence and travels in x-goog-api-key header (never URL query)
   const gemFetch = async (url, init) => {
     assert.match(String(url), /generativelanguage\.googleapis\.com/);
+    assert.ok(!String(url).includes('key='), 'Gemini API key must not travel in URL query string');
+    assert.equal(init.headers['x-goog-api-key'], 'AIza' + 'x'.repeat(30));
     assert.equal(init.method, 'POST');
     return new Response(JSON.stringify({
       candidates: [{content: {parts: [{text: '제미나이 번역 결과'}]}}]
@@ -105,6 +117,29 @@ test('translateText routes Gemini/OpenAI keys and falls back from rate-limited G
   const r3 = await translateText('Viral capsid protein.', {target: 'ko', apiKey: 'AIza' + 'x'.repeat(30), fetchImpl: gemFetch});
   assert.equal(r3.provider, 'gemini');
   assert.equal(r3.text, '제미나이 번역 결과');
+
+  // 2b) Refused AI key surfaces keyAuthError while gracefully falling back
+  const badKeyFetch = async url => {
+    if (String(url).includes('generativelanguage.googleapis.com')) return new Response('Forbidden', {status: 403});
+    return new Response(JSON.stringify({responseStatus: 200, responseData: {translatedText: '폴백 번역'}}), {status: 200});
+  };
+  const r3b = await translateText('Test sentence.', {target: 'ko', apiKey: 'AIza' + 'z'.repeat(30), fetchImpl: badKeyFetch});
+  assert.equal(r3b.keyAuthError, 'gemini');
+  assert.equal(r3b.text, '폴백 번역');
+
+  // 2c) Korean -> English chunks stay under MyMemory 500 UTF-8 byte cap
+  const koBytes = [];
+  const longKo = '단백질 구조 예측은 생물학에서 매우 중요한 핵심 연구 분야입니다. '.repeat(12);
+  await translateText(longKo, {
+    target: 'en',
+    fetchImpl: async url => {
+      const q = new URL(String(url)).searchParams.get('q') || '';
+      koBytes.push(new TextEncoder().encode(q).length);
+      return new Response(JSON.stringify({responseStatus: 200, responseData: {translatedText: 'ok'}}), {status: 200});
+    }
+  });
+  assert.ok(koBytes.length >= 2, 'long Korean paragraph split into multiple byte-safe chunks');
+  assert.ok(koBytes.every(n => n <= 460), `every MyMemory chunk <= 460 UTF-8 bytes (got ${koBytes.join(',')})`);
 
   // 3) OpenAI BYO key
   const oaiFetch = async (url, init) => {

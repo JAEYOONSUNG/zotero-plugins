@@ -74,8 +74,9 @@ export function hashBlockText(text) {
 }
 
 /* Protect scientific figure/table labels ("Fig. 2A", "Extended Data Fig. 1", "Table S2") and
-   bracketed citation runs ("[1–5]") from literal machine translation (e.g. "Fig." -> "무화과"). */
-const PROTECT_RE = /\b(?:(?:Extended\s+Data|Supplementary|Supplemental|Suppl\.?)\s+)?(?:Figs?\.|Figures?|Tables?)\s*S?\d{1,3}[A-Za-z]?(?:\s*[-\u2013\u2014,]\s*S?\d{0,3}[A-Za-z]?)*|\[\s*\d{1,3}(?:\s*[-\u2013\u2014,]\s*\d{1,3})*\s*\]/gi;
+   bracketed citation runs ("[1–5]") from literal machine translation (e.g. "Fig." -> "무화과").
+   Case-sensitive on continuation panel letters so "Fig. 2, and" / "Fig. 2, a method" leave prose intact. */
+const PROTECT_RE = /\b(?:(?:Extended\s+Data|extended\s+data|Supplementary|supplementary|Supplemental|supplemental|Suppl?\.?|suppl?\.?)\s+)?(?:Figs?\.|figs?\.|Figures?|figures?|Tables?|tables?)\s*S?\d{1,3}[A-Za-z]?(?:\s*[-\u2013\u2014]\s*(?:S?\d{1,3}[A-Za-z]?|[A-Za-z]\b)|\s*,\s*(?:S?\d{1,3}[A-Za-z]?|[A-Z]\b))*|\[\s*\d{1,3}(?:\s*[-\u2013\u2014,]\s*\d{1,3})*\s*\]/g;
 
 export function protectTerms(text) {
   const tokens = [];
@@ -226,12 +227,35 @@ export function matchSavedTranslation(blocks, pairs) {
 let googleCoolUntil = 0;
 export function resetTranslatorCooldown() { googleCoolUntil = 0; }
 
+const utf8Bytes = s => (typeof TextEncoder === 'function' ? new TextEncoder().encode(s).length : encodeURIComponent(s).replace(/%[0-9A-F]{2}/gi, 'x').length);
+function chunkByBytes(text, maxBytes = 460) {
+  const initial = chunkForTranslate(text, maxBytes);
+  const out = [];
+  for (const piece of initial) {
+    if (utf8Bytes(piece) <= maxBytes) { out.push(piece); continue; }
+    let cur = '';
+    for (const word of piece.split(/\s+/)) {
+      const next = cur ? `${cur} ${word}` : word;
+      if (utf8Bytes(next) <= maxBytes) { cur = next; continue; }
+      if (cur) out.push(cur);
+      if (utf8Bytes(word) <= maxBytes) { cur = word; continue; }
+      cur = '';
+      for (const ch of word) {
+        if (utf8Bytes(cur + ch) > maxBytes) { if (cur) out.push(cur); cur = ch; }
+        else cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
 async function viaGemini(text, {target, apiKey, fetchImpl, signal}) {
   const langName = target === 'en' ? 'English' : 'Korean';
   const prompt = `Translate the following scientific paper text into natural, accurate academic ${langName}. Preserve gene/protein names, species names, chemical formulas, units, abbreviations, and figure/table references (e.g. Fig. 2A). Output ONLY the translation without notes or markdown.\n\n${text}`;
-  const res = await fetchImpl(`${GEMINI_URL}?key=${encodeURIComponent(apiKey)}`, {
+  const res = await fetchImpl(GEMINI_URL, {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: {'Content-Type': 'application/json', 'x-goog-api-key': apiKey},
     body: JSON.stringify({
       contents: [{parts: [{text: prompt}]}],
       generationConfig: {temperature: 0.15}
@@ -269,7 +293,7 @@ async function viaOpenAI(text, {target, apiKey, fetchImpl, signal}) {
 }
 
 async function viaGoogle(text, {target, fetchImpl, signal}) {
-  const chunks = chunkForTranslate(text, 1200);
+  const chunks = chunkByBytes(text, 1400);
   const out = [];
   for (const chunk of chunks) {
     const url = `${GOOGLE_URL}?client=gtx&sl=auto&tl=${encodeURIComponent(target)}&dt=t&q=${encodeURIComponent(chunk)}`;
@@ -288,7 +312,7 @@ async function viaGoogle(text, {target, fetchImpl, signal}) {
 }
 
 async function viaMyMemory(text, {source, target, fetchImpl, signal}) {
-  const chunks = chunkForTranslate(text, 440);
+  const chunks = chunkByBytes(text, 460);
   const out = [];
   for (const chunk of chunks) {
     const url = `${MYMEMORY_URL}?q=${encodeURIComponent(chunk)}&langpair=${encodeURIComponent(`${source}|${target}`)}`;
@@ -312,19 +336,21 @@ export async function translateText(rawText, {target = '', apiKey = '', fetchImp
   const tl = target || detectTargetLang(cleanText);
   const sl = detectSourceLang(cleanText, tl);
   const keyProvider = providerOfKey(apiKey);
+  let keyAuthError = '';
 
   if (keyProvider === 'gemini') {
     try {
       return {text: await viaGemini(cleanText, {target: tl, apiKey: apiKey.trim(), fetchImpl, signal}), provider: 'gemini'};
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
-      // Fall through to free providers if a user's AI key hits a transient quota/error.
+      if (err && (err.status === 401 || err.status === 403)) keyAuthError = 'gemini';
     }
   } else if (keyProvider === 'openai') {
     try {
       return {text: await viaOpenAI(cleanText, {target: tl, apiKey: apiKey.trim(), fetchImpl, signal}), provider: 'openai'};
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
+      if (err && (err.status === 401 || err.status === 403)) keyAuthError = 'openai';
     }
   }
 
@@ -332,12 +358,12 @@ export async function translateText(rawText, {target = '', apiKey = '', fetchImp
   if (Date.now() >= googleCoolUntil) {
     try {
       const tr = await viaGoogle(masked, {target: tl, fetchImpl, signal});
-      return {text: restoreTerms(tr, tokens), provider: 'google'};
+      return {text: restoreTerms(tr, tokens), provider: 'google', ...(keyAuthError ? {keyAuthError} : {})};
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
     }
   }
 
   const tr = await viaMyMemory(masked, {source: sl, target: tl, fetchImpl, signal});
-  return {text: restoreTerms(tr, tokens), provider: 'mymemory'};
+  return {text: restoreTerms(tr, tokens), provider: 'mymemory', ...(keyAuthError ? {keyAuthError} : {})};
 }

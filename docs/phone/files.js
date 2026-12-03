@@ -32,6 +32,7 @@ export const GDRIVE = {
   authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
   token: 'https://oauth2.googleapis.com/token',
   files: 'https://www.googleapis.com/drive/v3/files',
+  drives: 'https://www.googleapis.com/drive/v3/drives',
   about: 'https://www.googleapis.com/drive/v3/about',
   scope: 'https://www.googleapis.com/auth/drive.readonly'
 };
@@ -107,10 +108,11 @@ export function fileSource(attachment, base = '', {gdriveBase = '', prefer = ''}
   const raw = String(data.path || '').trim();
   const isFull = /^[\\/]|^[A-Za-z]:/.test(raw);
   if (isFull) {
-    const db = dropboxPath(raw, base);
-    if (db) return {kind: 'dropbox', path: db, name};
+    // Check Google Drive markers first so a Drive path containing a subfolder named "Dropbox..." routes to Drive.
     const gd = gdrivePath(raw, gdriveBase);
     if (gd) return {kind: 'gdrive', path: gd, name};
+    const db = dropboxPath(raw, base);
+    if (db) return {kind: 'dropbox', path: db, name};
     return {kind: 'none', why: mode === 'linked_file' ? 'base' : 'unknown'};
   }
   const db = dropboxPath(raw, base);
@@ -139,9 +141,8 @@ export const DROPBOX_KEYS = {
   access: 'np.db.access', until: 'np.db.until', pkce: 'np.db.pkce'
 };
 
-/* The folder this library's files sit in, as Dropbox sees it. The Mac knows it as
-   ~/Dropbox/0.Personal folder/0. Zotero, and Dropbox's own paths start below ~/Dropbox. */
-export const DEFAULT_BASE = '/0.Personal folder/0. Zotero';
+/* Default folder inside Dropbox when the reader has not set a custom folder yet. */
+export const DEFAULT_BASE = '/Zotero';
 
 export function createDropbox({
   store = localStorage,
@@ -331,7 +332,8 @@ export const GDRIVE_KEYS = {
   until: 'np.gd.until',
   pkce: 'np.gd.pkce',
   state: 'np.gd.state',
-  hint: 'np.gd.hint'
+  hint: 'np.gd.hint',
+  expired: 'np.gd.expired'
 };
 
 export const DEFAULT_GDRIVE_BASE = '/Zotero';
@@ -356,7 +358,7 @@ function gdriveWhy(answer, status) {
 export function returningGoogle(search = '', hash = '') {
   const h = new URLSearchParams(String(hash || '').replace(/^#/, ''));
   const hState = h.get('state') || '';
-  if (hState.startsWith('gdrive:') || h.has('access_token')) {
+  if (hState.startsWith('gdrive:')) {
     if (h.get('error')) return {provider: 'gdrive', state: hState, error: h.get('error_description') || h.get('error')};
     const accessToken = h.get('access_token') || '';
     if (accessToken) {
@@ -405,6 +407,7 @@ export function createGoogleDrive({
       set(GDRIVE_KEYS.access, '');
       set(GDRIVE_KEYS.until, '');
       if (self.hasRefresh) set(GDRIVE_KEYS.refresh, '');
+      set(GDRIVE_KEYS.expired, '1');
       throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
     }
     if (!response.ok) {
@@ -414,27 +417,52 @@ export function createGoogleDrive({
     return binary ? response.arrayBuffer() : response.json().catch(() => ({}));
   }
 
+  async function resolveSharedDrive(driveName) {
+    const key = `/Shared drives/${String(driveName || '').normalize('NFC')}`;
+    if (folderIds.has(key)) return folderIds.get(key);
+    const answer = await apiGet(GDRIVE.drives, {
+      q: driveNameClause(driveName),
+      fields: 'drives(id,name)',
+      pageSize: '5'
+    }).catch(() => ({}));
+    const hit = (answer.drives || [])[0];
+    if (!hit || !hit.id) return '';
+    folderIds.set(key, hit.id);
+    return hit.id;
+  }
+
   async function resolveFolder(folderPath) {
     const clean = stripDriveRoot(folderPath).replace(/^\/+/, '');
-    if (!clean) return 'root';
-    const key = '/' + clean.normalize('NFC');
-    if (folderIds.has(key)) return folderIds.get(key);
+    if (!clean) return {id: 'root', driveId: ''};
+    const segs = clean.split('/').filter(Boolean);
     let parentId = 'root';
+    let driveId = '';
     let built = '';
-    for (const seg of clean.split('/').filter(Boolean)) {
+    let startIdx = 0;
+    if (/^(?:Shared drives|공유 드라이브)$/i.test(segs[0]) && segs.length >= 2) {
+      driveId = await resolveSharedDrive(segs[1]);
+      if (!driveId) return null;
+      parentId = driveId;
+      built = `/Shared drives/${segs[1].normalize('NFC')}`;
+      startIdx = 2;
+    }
+    for (let i = startIdx; i < segs.length; i++) {
+      const seg = segs[i];
       built += '/' + seg.normalize('NFC');
       if (folderIds.has(built)) { parentId = folderIds.get(built); continue; }
       const q = `mimeType = 'application/vnd.google-apps.folder' and '${escDriveQ(parentId)}' in parents and trashed = false and ${driveNameClause(seg)}`;
-      const answer = await apiGet(GDRIVE.files, {
+      const params = {
         q, fields: 'files(id,name)', pageSize: '5',
-        supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
-      });
+        supportsAllDrives: 'true', includeItemsFromAllDrives: 'true',
+        ...(driveId ? {corpora: 'drive', driveId} : {})
+      };
+      const answer = await apiGet(GDRIVE.files, params);
       const hit = (answer.files || [])[0];
-      if (!hit || !hit.id) return '';
+      if (!hit || !hit.id) return null;
       parentId = hit.id;
       folderIds.set(built, parentId);
     }
-    return parentId;
+    return {id: parentId, driveId};
   }
 
   async function resolveFile(path) {
@@ -443,12 +471,13 @@ export function createGoogleDrive({
     const parts = clean.split('/').filter(Boolean);
     const name = parts.pop();
     if (!name) return null;
-    const folderId = await resolveFolder(parts.join('/'));
-    if (!folderId) return null;
-    const q = `'${escDriveQ(folderId)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder' and ${driveNameClause(name)}`;
+    const folder = await resolveFolder(parts.join('/'));
+    if (!folder || !folder.id) return null;
+    const q = `'${escDriveQ(folder.id)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder' and ${driveNameClause(name)}`;
     const answer = await apiGet(GDRIVE.files, {
       q, fields: 'files(id,name,size,mimeType)', pageSize: '5',
-      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true',
+      ...(folder.driveId ? {corpora: 'drive', driveId: folder.driveId} : {})
     });
     return (answer.files || [])[0] || null;
   }
@@ -459,16 +488,21 @@ export function createGoogleDrive({
     const answer = await apiGet(GDRIVE.files, {
       q, fields: 'files(id,name,size,parents,modifiedTime)',
       orderBy: 'modifiedTime desc', pageSize: '10',
-      supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+      corpora: 'allDrives', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
     });
     const hits = answer.files || [];
     if (!hits.length) return null;
-    if (hits.length > 1 && self.base) {
-      const baseId = await resolveFolder(self.base).catch(() => '');
-      const under = baseId && hits.find(f => Array.isArray(f.parents) && f.parents.includes(baseId));
-      if (under) return under;
+    if (hits.length === 1) return hits[0];
+    // Multiple files share the same bare filename: accept only a unique match under the configured base folder
+    // so we never silently open (or cache/annotate) the wrong paper.
+    if (self.base) {
+      const baseFolder = await resolveFolder(self.base).catch(() => null);
+      if (baseFolder && baseFolder.id) {
+        const under = hits.filter(f => Array.isArray(f.parents) && f.parents.includes(baseFolder.id));
+        if (under.length === 1) return under[0];
+      }
     }
-    return hits[0];
+    return null;
   }
 
   async function fetchEmail(token) {
@@ -511,8 +545,9 @@ export function createGoogleDrive({
       return !!(get(GDRIVE_KEYS.access) && Number(get(GDRIVE_KEYS.until) || 0) > now() + 30000);
     },
     get expired() {
-      return !!(self.clientId && !get(GDRIVE_KEYS.refresh) && get(GDRIVE_KEYS.access)
-        && Number(get(GDRIVE_KEYS.until) || 0) <= now() + 30000);
+      if (!self.clientId || get(GDRIVE_KEYS.refresh)) return false;
+      if (get(GDRIVE_KEYS.expired) === '1') return true;
+      return !!(get(GDRIVE_KEYS.access) && Number(get(GDRIVE_KEYS.until) || 0) <= now() + 30000);
     },
 
     async begin(redirectUri, {silent = false} = {}) {
@@ -545,12 +580,13 @@ export function createGoogleDrive({
 
     async finish(returned, redirectUri) {
       const savedState = get(GDRIVE_KEYS.state);
-      if (savedState && returned.state !== savedState) {
+      if (!savedState || returned.state !== savedState) {
         throw new Error('이 폰에서 시작한 Google Drive 연결이 아닙니다. 다시 눌러 주세요.');
       }
       set(GDRIVE_KEYS.state, '');
       if (returned.accessToken) {
         set(GDRIVE_KEYS.pkce, '');
+        set(GDRIVE_KEYS.expired, '');
         set(GDRIVE_KEYS.access, returned.accessToken);
         set(GDRIVE_KEYS.until, String(now() + Number(returned.expiresIn || 3600) * 1000));
         await fetchEmail(returned.accessToken);
@@ -577,6 +613,7 @@ export function createGoogleDrive({
           throw new Error(gdriveWhy(answer, response.status));
         }
         set(GDRIVE_KEYS.pkce, '');
+        set(GDRIVE_KEYS.expired, '');
         if (answer.refresh_token) set(GDRIVE_KEYS.refresh, answer.refresh_token);
         if (answer.access_token) {
           set(GDRIVE_KEYS.access, answer.access_token);
@@ -624,22 +661,23 @@ export function createGoogleDrive({
         hit = await searchByName(name);
       }
       if (!hit || !hit.id) {
-        throw Object.assign(new Error('Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.'), {missing: true, need: 'gdrive'});
+        throw Object.assign(new Error('Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
       return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true});
     },
 
     async list(folder) {
-      const folderId = await resolveFolder(folder);
-      if (!folderId) return [];
+      const resolved = await resolveFolder(folder);
+      if (!resolved || !resolved.id) return [];
       const cleanFolder = '/' + stripDriveRoot(folder).replace(/^\/+/, '');
       const out = [];
       let pageToken = '';
       for (let page = 0; page < 40; page++) {
-        const q = `'${escDriveQ(folderId)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+        const q = `'${escDriveQ(resolved.id)}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
         const params = {
           q, fields: 'nextPageToken,files(id,name,size,modifiedTime)',
-          pageSize: '500', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+          pageSize: '500', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true',
+          ...(resolved.driveId ? {corpora: 'drive', driveId: resolved.driveId} : {})
         };
         if (pageToken) params.pageToken = pageToken;
         const answer = await apiGet(GDRIVE.files, params);
@@ -669,7 +707,7 @@ export function createGoogleDrive({
 
     forget() {
       folderIds.clear();
-      for (const key of [GDRIVE_KEYS.refresh, GDRIVE_KEYS.access, GDRIVE_KEYS.until, GDRIVE_KEYS.pkce, GDRIVE_KEYS.state]) {
+      for (const key of [GDRIVE_KEYS.refresh, GDRIVE_KEYS.access, GDRIVE_KEYS.until, GDRIVE_KEYS.pkce, GDRIVE_KEYS.state, GDRIVE_KEYS.expired]) {
         set(key, '');
       }
     }

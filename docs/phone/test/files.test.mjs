@@ -161,7 +161,7 @@ test('the address Dropbox sends the phone back to is read, refusal and all', () 
   assert.deepEqual(returningCode('?code=ABC'), {code: 'ABC'});
   assert.deepEqual(returningCode(''), {});
   assert.equal(returningCode('?error=access_denied&error_description=no').error, 'no');
-  assert.equal(DEFAULT_BASE, '/0.Personal folder/0. Zotero');
+  assert.equal(DEFAULT_BASE, '/Zotero');
 });
 
 /* ---- the audio this Mac baked ---- */
@@ -611,4 +611,63 @@ test('Google Drive 파일 다운로드(폴더 탐색·이름 폴백), 폴더 목
   const baked = await F.bakedAudio({title: 'A paper', dropbox: gd, index});
   assert.equal(baked.path, '/논문 음성/A paper.m4b');
   assert.equal(baked.bytes.byteLength, 2400);
+});
+
+test('Google Drive 보안·엣지케이스: state 없는 토큰 주입 거부, 중복 파일명 차단, Shared drives 탐색, 401 만료 유지', async () => {
+  // 1) Bare #access_token without gdrive: state is ignored
+  assert.deepEqual(F.returningGoogle('', '#access_token=ATTACKER_TOK&expires_in=3600'), {});
+  const noStateGd = F.createGoogleDrive({store: fakeStore({'np.gd.client': 'CID'})});
+  await assert.rejects(
+    () => noStateGd.finish({accessToken: 'ATTACKER_TOK', expiresIn: 3600, state: 'gdrive:fake'}, 'https://x.test/phone/'),
+    /이 폰에서 시작한/
+  );
+
+  // 2) Ambiguous duplicate filenames outside base folder return missing instead of wrong PDF
+  const dupStore = fakeStore({'np.gd.client': 'CID', 'np.gd.access': 'AT', 'np.gd.until': String(Date.now() + 1e7), 'np.gd.base': '/Zotero'});
+  const dupGd = F.createGoogleDrive({
+    store: dupStore,
+    fetchImpl: async url => {
+      const q = new URL(String(url)).searchParams.get('q') || '';
+      if (/mimeType = 'application\/vnd\.google-apps\.folder'/.test(q)) {
+        return new Response(JSON.stringify({files: [{id: 'DIR_Z', name: 'Zotero'}]}), {status: 200});
+      }
+      if (/'DIR_Z' in parents/.test(q)) return new Response(JSON.stringify({files: []}), {status: 200});
+      return new Response(JSON.stringify({files: [
+        {id: 'F1', name: 'Smith 2020.pdf', parents: ['OTHER_A']},
+        {id: 'F2', name: 'Smith 2020.pdf', parents: ['OTHER_B']}
+      ]}), {status: 200});
+    }
+  });
+  await assert.rejects(() => dupGd.download('/Zotero/Smith 2020.pdf'), err => err.missing === true && !err.need);
+
+  // 3) Shared drives path resolves via /drive/v3/drives with corpora=drive
+  let hitDrivesApi = false;
+  const sdGd = F.createGoogleDrive({
+    store: fakeStore({'np.gd.client': 'CID', 'np.gd.access': 'AT', 'np.gd.until': String(Date.now() + 1e7)}),
+    fetchImpl: async url => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith('/drives')) {
+        hitDrivesApi = true;
+        return new Response(JSON.stringify({drives: [{id: 'SD_BIO', name: 'BioLab'}]}), {status: 200});
+      }
+      if (u.pathname.endsWith('/files/SD_FILE')) return new Response(bytes(900), {status: 200});
+      assert.equal(u.searchParams.get('corpora'), 'drive');
+      assert.equal(u.searchParams.get('driveId'), 'SD_BIO');
+      return new Response(JSON.stringify({files: [{id: 'SD_FILE', name: 'p.pdf', size: '900'}]}), {status: 200});
+    }
+  });
+  const sdBytes = await sdGd.download('/Shared drives/BioLab/p.pdf');
+  assert.equal(hitDrivesApi, true);
+  assert.equal(sdBytes.byteLength, 900);
+
+  // 4) 401 on implicit token preserves expired=true even after access token is cleared
+  const expStore = fakeStore({'np.gd.client': 'CID', 'np.gd.access': 'REVOKED', 'np.gd.until': String(Date.now() + 1e7)});
+  const expGd = F.createGoogleDrive({store: expStore, fetchImpl: async () => new Response('Unauthorized', {status: 401})});
+  await assert.rejects(() => expGd.list('/Zotero'), err => err.need === 'gdrive' && err.expired === true);
+  assert.equal(expGd.linked, false);
+  assert.equal(expGd.expired, true, 'remains marked expired so UI offers 1-tap reconnect');
+
+  // 5) Google Drive path containing a subfolder named "Dropbox" routes to gdrive, not dropbox
+  const nested = linked('/Users/alice/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/Dropbox backup/x.pdf');
+  assert.equal(fileSource(nested, BASE).kind, 'gdrive');
 });

@@ -5128,12 +5128,13 @@ test('다중 사용자 Zotero 키 단독 자동 연결 및 Google Drive OAuth·P
   open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
   await open.settle(10);
   assert.match(open.document.getElementById('settings-body').textContent, /연결됨 · researcher@lab\.org/);
-  // Home Screen key carrying includes Google Drive parameters
+  // Home Screen key carrying includes Google Drive client/base/nonce but omits ephemeral 1-hour access token
   const carryBtn = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '키까지 함께 담기');
   carryBtn.dispatchEvent(new open.window.Event('click'));
   await open.settle(5);
   assert.match(open.location.hash, /gc=CID\.apps\.googleusercontent\.com/, 'carryKeys includes Google Drive Client ID');
-  assert.match(open.location.hash, /ga=GD_ACCESS_TOK/, 'carryKeys includes Google Drive token');
+  assert.match(open.location.hash, /&n=[0-9a-f]+/, 'carryKeys embeds one-time pairing nonce');
+  assert.ok(!/ga=/.test(open.location.hash), 'carryKeys does not bake short-lived access tokens into Home Screen URL');
   const carriedHash = open.location.hash;
 
   // Close settings and open paper PDF -> fetched from Google Drive API v3!
@@ -5145,10 +5146,24 @@ test('다중 사용자 Zotero 키 단독 자동 연결 및 Google Drive OAuth·P
   await open.settle(25);
   assert.ok(gdriveHits.includes('download:GD_PDF_1'), 'linked PDF was downloaded from Google Drive');
 
-  // Home Screen app restores Google Drive connection from carried hash
+  // Home Screen app restores Google Drive connection from carried hash (first launch only)
   const home = await boot({server: gdServer, stored: {}, hash: carriedHash});
   await home.settle(10);
   assert.equal(home.storage.get('np.gd.client'), 'CID.apps.googleusercontent.com');
-  assert.equal(home.storage.get('np.gd.access'), 'GD_ACCESS_TOK');
   assert.equal(home.storage.get('np.gd.base'), '/Zotero');
+  assert.equal(home.storage.get('np.gd.hint'), 'researcher@lab.org');
+
+  // Crafted #k= link or Home Screen cold relaunch must NEVER overwrite an already-configured account or accept XSS keys
+  const kept = await boot({
+    server: gdServer,
+    stored: {'np.user': '16265664', 'np.key': 'newkey123456789012345678'},
+    hash: '#k=oldkey123456789012345678&u=99999999'
+  });
+  await kept.settle(10);
+  assert.equal(kept.storage.get('np.user'), '16265664', 'existing user is not overwritten by link hash');
+  assert.equal(kept.storage.get('np.key'), 'newkey123456789012345678', 'existing key is preserved across relaunch');
+
+  const xss = await boot({stored: {}, hash: '#k=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E&u=16265664'});
+  await xss.settle(5);
+  assert.equal(xss.storage.has('np.key'), false, 'malformed/XSS key in link hash is rejected');
 });

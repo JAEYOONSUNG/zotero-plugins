@@ -1173,7 +1173,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .paper-tr.sepia { background:#efe6d3; color:#2b2319; --card:#fbf6eb; --canvas:#efe6d3; --ink:#2b2319;
                   --muted:#655847; --faint:#756756; --line:rgba(92,74,48,.2);
                   --track:rgba(120,96,62,.14); --sel:#fffaf0; --link:#1459b3; }
-.tr-grab { flex:none; display:flex; justify-content:center; padding:6px 0 4px; cursor:row-resize;
+.tr-grab { flex:none; display:flex; align-items:center; justify-content:center; padding:12px 0 8px; cursor:row-resize;
            background:var(--card); touch-action:none; overscroll-behavior:contain; }
 .tr-grab i { display:block; width:38px; height:4px; border-radius:999px; background:var(--line); }
 .tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px 8px 6px 12px;

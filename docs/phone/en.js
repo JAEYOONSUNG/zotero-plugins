@@ -384,8 +384,8 @@ export default {
   '인용 {0}': 'cited {0}',
   '읽을 말': 'Which words',
   '원문': 'The paper',
-  '번역': 'The translation',
-  '맥 음성': 'The Mac\u2019s voice',
+  '번역': 'Translate',
+  '맥 음성': 'Mac voice',
   '맥 음성 있음': 'The Mac has read this one',
   '폰 음성': 'This phone\u2019s voice',
   '맥 음성을 받지 못해 폰 목소리로 읽습니다': 'The baked file could not be fetched; reading in the phone\u2019s voice',
@@ -481,5 +481,55 @@ export default {
   '<b>OAuth 동의 화면</b>(외부)에서 본인 Google 계정을 테스트 사용자로 추가.':
     'In <b>OAuth consent screen</b> (External), add your Google account under Test users.',
   '생성된 <b>Client ID</b>(선택: Client Secret)를 위에 붙여넣고 연결을 누릅니다.':
-    'Paste the <b>Client ID</b> (and optional Client Secret) above, then press Connect.'
+    'Paste the <b>Client ID</b> (and optional Client Secret) above, then press Connect.',
+
+  /* ---- complete Settings, queue, status & date localisation ---- */
+  '이 폰의 목소리가 멈췄습니다. 다시 눌러 주세요.': 'This phone’s voice stopped. Press play again.',
+  '앱': 'App',
+  '버전': 'Version',
+  '업데이트 확인': 'Check for updates',
+  '앱 새로 받기': 'Fetch app again',
+  '설정을 바꾸려면 듣는 화면 아래 ☰ 를 누르세요. 목소리, 소리 크기, 본문만 읽을지 캡션까지 읽을지가 그 안에 있습니다.':
+    'To change speech settings, press ☰ at the bottom of the listening screen for voice, volume, and body vs. captions.',
+  '받아 둔 PDF': 'Cached PDFs',
+  '세는 중…': 'Counting…',
+  '마지막 동기화': 'Last sync',
+  'PDF 비우기': 'Clear PDFs',
+  '라이브러리 다시 받기': 'Re-sync library',
+  'Dropbox — PDF 원본': 'Dropbox — original PDFs',
+  '앱 키': 'App key',
+  '폴더': 'Folder',
+  '폴더만 저장': 'Save folder',
+  '연결 끊기': 'Disconnect',
+  '이 라이브러리의 PDF는 Zotero 서버가 아니라 Dropbox 폴더에 있습니다. 그래서 Zotero 키만으로는 원본을 열 수 없고, 폰이 Dropbox에 직접 물어봐야 합니다. 아래 앱은 이 폰과 내 Dropbox 사이에만 쓰이고, 토큰은 이 폰에만 저장됩니다.':
+    'Connect this if your Zotero linked PDFs live in a Dropbox folder. Your phone talks directly to Dropbox using your own PKCE app, and tokens stay only on this device.',
+  '홈 화면 앱': 'Home Screen app',
+  '지금': 'Running in',
+  '키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.':
+    'To carry keys again, open the same address in Safari and return to this screen.',
+  '키 복사': 'Copy key',
+  '홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 클라우드 연결이 주소에 담기고, 그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.':
+    'A Home Screen app has separate storage from Safari. Carrying the key embeds your Zotero key and saved cloud connections in the URL so adding the icon transfers them once.',
+  '아직 없음': 'Not yet',
+  '방금': 'Just now',
+  '{0} 외 {1}': '{0} et al.',
+  '잠들기 {0}분': 'Sleep in {0} min',
+  '{0}까지': 'Until {0}',
+  '남은 {0}분': '{0} min left',
+  '{0}개': '{0}',
+  '보낼 변경 {0}건': '{0} pending changes',
+  'Settings 탭의 <b>Redirect URIs</b>에 <code>{0}</code>를 넣고 Add.':
+    'On the Settings tab, add <code>{0}</code> under <b>Redirect URIs</b> and press Add.',
+  '<b>OAuth 클라이언트 ID → 웹 애플리케이션</b> 생성 시 승인된 리디렉션 URI에 <code>{0}</code> 추가.':
+    'Create an <b>OAuth client ID → Web application</b> and add <code>{0}</code> under Authorized redirect URIs.',
+  '주소에 담았습니다{0}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.':
+    'Placed in the address{0}. Now tap <b>Share → Add to Home Screen</b> below (remove the old icon first).',
+  '길게 눌러 복사하세요: ': 'Press and hold to copy: ',
+  '마지막 업데이트 {0}': 'Updated {0}',
+  '{0}분 전': '{0} min ago',
+  '{0}시간 전': '{0} hr ago',
+  'Dropbox 연결이 취소되었습니다': 'Dropbox sign-in was cancelled',
+  'Dropbox에 연결되었습니다': 'Connected to Dropbox',
+  'AI 번역 키가 거부되어 무료 자동 번역으로 전환했습니다': 'AI translation key was refused; switched to free auto-translate',
+  '번역 요청 한도에 도달해 전체 번역을 잠시 멈췄습니다': 'Translation rate limit reached; paused batch translate'
 };

@@ -35,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v47';
+export const BUILD = 'nonmun-v48';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -59,7 +59,7 @@ const el = (tag, attrs = {}, parent) => {
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
     if (k === 'text') node.textContent = SAYS.has(k) ? t(v) : v;
-    else if (k === 'html') node.innerHTML = v;
+    else if (k === 'html') node.innerHTML = typeof v === 'string' && /[가-힣]/.test(v) ? t(v) : v;
     else node.setAttribute(k, v === true ? '' : SAYS.has(k) ? t(String(v)) : String(v));
   }
   if (parent) parent.appendChild(node);
@@ -138,24 +138,33 @@ const standalone = () => {
   try { return window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches; }
   catch (_) { return false; }
 };
+const VALID_ZOTERO_KEY = /^[A-Za-z0-9_-]{12,64}$/;
 function takeKeyFromLink() {
   const hash = String(location.hash || '');
   if (!/(?:^|[#&])k=/.test(hash) || hash.includes('access_token=')) return false;
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const user = clean(params.get('u')), key = clean(params.get('k'));
-  if (!/^\d+$/.test(user) || key.length < 12) return false;
+  const nonce = clean(params.get('n'));
+  const wipe = () => {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
+  };
+  if (!/^\d+$/.test(user) || !VALID_ZOTERO_KEY.test(key)) return false;
+  // Never silently overwrite an already-configured account or replay a previously imported Home Screen link.
+  if (localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key)) { wipe(); return false; }
+  if (nonce && localStorage.getItem('np.paired.n') === nonce) { wipe(); return false; }
   localStorage.setItem(KEYS.user, user);
   localStorage.setItem(KEYS.key, key);
-  // The cloud connections (Dropbox / Google Drive) travel the same way: the home-screen app has its own storage too.
+  if (nonce) localStorage.setItem('np.paired.n', nonce);
+  // The cloud connections (Dropbox / Google Drive) travel the same way; skip short-lived implicit Drive access tokens.
   for (const [from, to] of [
     ['a', 'np.db.app'], ['d', 'np.db.refresh'], ['b', 'np.db.base'],
     ['gc', 'np.gd.client'], ['gs', 'np.gd.secret'], ['gr', 'np.gd.refresh'],
-    ['ga', 'np.gd.access'], ['gu', 'np.gd.until'], ['gb', 'np.gd.base'], ['gh', 'np.gd.hint']
+    ['gb', 'np.gd.base'], ['gh', 'np.gd.hint']
   ]) {
     const value = clean(params.get(from));
     if (value) localStorage.setItem(to, value);
   }
-  try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
+  wipe();
   return true;
 }
 
@@ -239,7 +248,7 @@ const authorsOf = item => {
   const list = (item.data?.creators || []).filter(c => c.creatorType === 'author');
   if (!list.length) return '';
   const name = c => clean(c.lastName || c.name || '');
-  return list.length === 1 ? name(list[0]) : list.length === 2 ? `${name(list[0])} · ${name(list[1])}` : `${name(list[0])} 외 ${list.length - 1}`;
+  return list.length === 1 ? name(list[0]) : list.length === 2 ? `${name(list[0])} · ${name(list[1])}` : T('{0} 외 {1}', name(list[0]), list.length - 1);
 };
 const venueOf = item => clean(item.data?.publicationTitle || item.data?.bookTitle || item.data?.repository || item.data?.publisher || '');
 const REGULAR = /^(?:journalArticle|preprint|conferencePaper|bookSection|book|thesis|report|manuscript|magazineArticle|newspaperArticle|patent|dataset|webpage|document)$/;
@@ -438,12 +447,32 @@ async function heldWrites() {
 }
 /* Rewriting the whole queue is the simplest way to merge one change into it, so the rewrites are
    taken in turn: two changes made at once would otherwise each write over the other's. */
+let writeSeq = 0;
+const newWriteId = (kind, key) => {
+  const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${(++writeSeq).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  return `${kind}:${key}:${rand}`;
+};
+const writeTokenFor = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return (Date.now().toString(16) + Math.random().toString(16).slice(2)).padEnd(32, '0').slice(0, 32);
+};
 let holding = Promise.resolve();
 function holdWrite(write) {
   holding = holding.then(async () => {
-    const queue = mergeQueue(await heldWrites(), {...write, at: Date.now()});
-    await DB.clear('queue').catch(() => {});
-    await DB.put('queue', queue.map((row, i) => ({...row, id: `${row.kind}:${row.key}:${row.at}:${i}`}))).catch(() => {});
+    const before = await heldWrites();
+    const incoming = {...write, at: Date.now(), id: write.id || newWriteId(write.kind, write.key)};
+    const queue = mergeQueue(before, incoming).map(row => (row.id ? row : {...row, id: newWriteId(row.kind, row.key)}));
+    const keepIds = new Set(queue.map(r => r.id));
+    const droppedIds = before.map(r => r.id).filter(id => id && !keepIds.has(id));
+    // Put updated/new rows first, then remove superseded ids — never clear the entire store.
+    await DB.put('queue', queue);
+    if (droppedIds.length) await DB.remove('queue', droppedIds).catch(() => {});
     paintHeld(queue.length);
   }).catch(() => {});
   return holding;
@@ -456,7 +485,7 @@ function paintHeld(n, {sending = false, retry = false} = {}) {
   mark.classList.toggle('flushing', !!sending);
   mark.setAttribute('aria-busy', String(!!sending));
   if (sending) mark.textContent = t('보내는 중…');
-  else if (n) mark.textContent = retry ? `보낼 변경 ${n}건 · ${t('다시 시도')}` : `보낼 변경 ${n}건`;
+  else if (n) mark.textContent = retry ? `${T('보낼 변경 {0}건', n)} · ${t('다시 시도')}` : T('보낼 변경 {0}건', n);
   else mark.textContent = '';
 }
 
@@ -491,8 +520,10 @@ async function flushWrites({quiet = true} = {}) {
         await DB.remove('queue', [write.id]);
         sent++;
       } catch (error) {
-        if (error.offline || error.busy) break;   // no signal yet; the rest can wait with it
-        await DB.remove('queue', [write.id]);     // refused for good: keeping it would retry forever
+        if (error.status === 403) { showKeyTrouble(); break; }   // keep offline work until write access is enabled
+        const permanent = error.status === 400 || error.status === 404 || error.status === 409 || error.status === 413;
+        if (!permanent || error.offline || error.busy) break;    // transient 5xx / 412 / offline: keep waiting
+        await DB.remove('queue', [write.id]);                    // permanently invalid item: drop so rest can flush
         toast(T('보내지 못한 변경 하나를 버렸습니다 — {0}', error.message));
       }
     }
@@ -548,6 +579,7 @@ async function postNote(key, text) {
   const html = body.split(/\n{2,}/).map(p => `<p>${p.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]).replace(/\n/g, '<br>')}</p>`).join('');
   const response = await api('/items', {
     method: 'POST',
+    headers: {'Zotero-Write-Token': writeTokenFor()},
     body: [{itemType: 'note', parentItem: key, note: html, tags: []}]
   });
   const result = await response.json();
@@ -1716,7 +1748,7 @@ function drawMore() {
     if (under && under !== render.group) {
       render.group = under;
       const head = el('h3', {class: 'group'}, batch);
-      el('span', {text: under}, head);
+      el('span', {text: displayGroup(under)}, head);
       const n = render.sizes ? render.sizes.get(under) : 0;
       if (n > 1) el('span', {class: 'n', text: T('{0}편', n.toLocaleString())}, head);
     }
@@ -1725,6 +1757,26 @@ function drawMore() {
   list.insertBefore(batch, more || null);
   state.shown = to;
   if (more && state.shown >= rows.length) { more.remove(); more = null; }
+}
+
+const EN_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
+                   'July', 'August', 'September', 'October', 'November', 'December'];
+function displayGroup(name) {
+  const s = String(name || '');
+  if (!s || using() !== 'en') return s;
+  const ym = /^(\d{4})년 (\d{1,2})월$/.exec(s);
+  if (ym) return `${EN_MONTHS[Number(ym[2]) - 1] || ym[2]} ${ym[1]}`;
+  const m = /^(\d{1,2})월$/.exec(s);
+  if (m) return EN_MONTHS[Number(m[1]) - 1] || s;
+  const y = /^(\d{4})년$/.exec(s);
+  if (y) return y[1];
+  if (s === '이번 주') return 'This week';
+  if (s === '이번 달') return 'This month';
+  if (s === '별점 없음') return 'Unrated';
+  if (s === 'JIF 없음') return 'No JIF';
+  if (s === '인용 없음') return 'No citations';
+  if (s.startsWith('인용 ')) return 'Cited ' + s.slice(3);
+  return t(s);
 }
 
 /* How many papers fall under each heading, counted once for the whole list rather than guessed
@@ -2866,13 +2918,13 @@ function paintReading(state, eventType = '') {
   /* Where in the paper on one side, how much of it is left on the other — which is where a player
      puts them, and what a glance is looking for. */
   const line = state.status === 'error'
-    ? '이 폰의 목소리가 멈췄습니다. 다시 눌러 주세요.'
-    : `${state.index + 1} / ${state.total}${unit && unit.page ? ` · ${unit.page}쪽` : ''}`;
+    ? t('이 폰의 목소리가 멈췄습니다. 다시 눌러 주세요.')
+    : `${state.index + 1} / ${state.total}${unit && unit.page ? ` · ${T('{0}쪽', unit.page)}` : ''}`;
   const sleepIn = listen.sleepAt ? Math.max(1, Math.round((listen.sleepAt - Date.now()) / 60000)) : 0;
   const rest = state.status === 'error' ? ''
-    : sleepIn ? `잠들기 ${sleepIn}분`
-    : listen.sleepSection ? `${listen.sleepSection}까지`
-    : `남은 ${Math.max(1, Math.round(left / 60))}분`;
+    : sleepIn ? T('잠들기 {0}분', sleepIn)
+    : listen.sleepSection ? T('{0}까지', listen.sleepSection)
+    : T('남은 {0}분', Math.max(1, Math.round(left / 60)));
   if (item) {
     if (listen.saying === 'mac') {
       listen.standin = false;
@@ -3715,7 +3767,7 @@ async function loadBaked({refresh = false} = {}) {
     paintBakedBtn();
     return bakedNames;
   }
-  const next = new Set(list.filter(entry => /\.m4b$/i.test(entry.name)).map(entry => entry.name));
+  const next = new Set(list.filter(entry => /\.m4b$/i.test(entry.name)).map(entry => String(entry.name).normalize('NFC')));
   const was = bakedNames ? bakedNames.size : -1;
   bakedNames = next;
   bakedState = 'ready';
@@ -3729,7 +3781,7 @@ async function loadBaked({refresh = false} = {}) {
 export const bakedCount = () => (bakedNames ? bakedNames.size : 0);
 export function hasBaked(title, names = bakedNames) {
   if (!names || !names.size) return false;
-  return bakedPaths(clean(title) || '논문', audioFolder()).some(path => names.has(path.split('/').pop()));
+  return bakedPaths(clean(title) || '논문', audioFolder()).some(path => names.has(path.split('/').pop().normalize('NFC')));
 }
 function paperHasBaked(item) {
   if (!item) return false;
@@ -5451,7 +5503,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
 /* Posted, and the item the server made out of it. A post is never sent twice: the server may have
    taken it even though the answer never arrived, and a second one would be a second highlight. */
 async function postMark(body) {
-  const response = await api('/items', {method: 'POST', body: [body]});
+  const response = await api('/items', {method: 'POST', headers: {'Zotero-Write-Token': writeTokenFor()}, body: [body]});
   const result = await response.json();
   const failed = result.failed && Object.values(result.failed)[0];
   if (failed) throw new Error(T('표시를 저장하지 못했습니다 — {0}', failed.message || ''));
@@ -6188,6 +6240,10 @@ function clearInlineTranslations() {
 }
 
 function resetPaperTranslation() {
+  if (paper.trSaveTimer && paper.item && paper.trMap.size) {
+    clearTimeout(paper.trSaveTimer); paper.trSaveTimer = null;
+    flushTrCacheNow(paper.item.key, paper.trTarget, paper.trMap);
+  }
   if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} paper.trAllAbort = null; }
   paper.trAllBusy = false;
   paper.trOpen = false;
@@ -6195,6 +6251,8 @@ function resetPaperTranslation() {
   paper.trMap = new Map();
   paper.trPending = new Set();
   paper.trFailed = new Set();
+  paper.trSavedPairs = null;
+  paper.trKeyWarned = false;
   paper.trSource = '';
   paper.trActiveId = '';
   paper.trLoadedKey = '';
@@ -6305,20 +6363,27 @@ function updateTrStatus() {
   }
 }
 
+async function flushTrCacheNow(itemKey, target, map) {
+  if (!itemKey || !map || !map.size) return;
+  const cacheKey = `${itemKey}:${target}`;
+  const snapshot = Object.fromEntries(map.entries());
+  try {
+    await DB.put('translations', [{key: cacheKey, target, map: snapshot, at: Date.now()}]);
+    const rows = await DB.all('translations');
+    if (rows.length > TR_CACHE_KEEP) {
+      const old = rows.sort((a, b) => (a.at || 0) - (b.at || 0)).slice(0, rows.length - TR_CACHE_KEEP);
+      await DB.remove('translations', old.map(r => r.key));
+    }
+  } catch (_) {}
+}
+
 function scheduleSaveTrCache() {
   if (!paper.item || !paper.trMap.size) return;
-  const cacheKey = `${paper.item.key}:${paper.trTarget}`;
-  const snapshot = Object.fromEntries(paper.trMap.entries());
+  const itemKey = paper.item.key, target = paper.trTarget;
   clearTimeout(paper.trSaveTimer);
-  paper.trSaveTimer = setTimeout(async () => {
-    try {
-      await DB.put('translations', [{key: cacheKey, target: paper.trTarget, map: snapshot, at: Date.now()}]);
-      const rows = await DB.all('translations');
-      if (rows.length > TR_CACHE_KEEP) {
-        const old = rows.sort((a, b) => (a.at || 0) - (b.at || 0)).slice(0, rows.length - TR_CACHE_KEEP);
-        await DB.remove('translations', old.map(r => r.key));
-      }
-    } catch (_) {}
+  paper.trSaveTimer = setTimeout(() => {
+    paper.trSaveTimer = null;
+    flushTrCacheNow(itemKey, target, paper.trMap);
   }, 450);
 }
 
@@ -6372,6 +6437,10 @@ async function translateBlockById(id, {force = false, signal = undefined} = {}) 
     });
     if (!paper.item || paper.item.key !== ownerKey) return false;
     paper.trPending.delete(block.hash);
+    if (res && res.keyAuthError && !paper.trKeyWarned) {
+      paper.trKeyWarned = true;
+      toast('AI 번역 키가 거부되어 무료 자동 번역으로 전환했습니다');
+    }
     if (res && res.text) {
       paper.trMap.set(block.hash, res.text);
       if (paper.trSource !== 'zotero') paper.trSource = res.provider || '';
@@ -6388,6 +6457,7 @@ async function translateBlockById(id, {force = false, signal = undefined} = {}) 
     if (!paper.item || paper.item.key !== ownerKey) return false;
     paper.trFailed.add(block.hash);
     updateTrBlockUI(block);
+    if (err && err.status === 429) return 'rate_limited';
     return false;
   }
 }
@@ -6418,16 +6488,26 @@ async function translateAllBlocks() {
   paper.trAllAbort = ctrl;
   paper.trAllBusy = true;
   updateTrStatus();
-  let cursor = 0;
+  let cursor = 0, hitLimit = false, failStreak = 0;
+  const pace = ms => new Promise(resolve => setTimeout(resolve, ms));
   const worker = async () => {
-    while (paper.trAllBusy && (!ctrl || !ctrl.signal.aborted)) {
+    while (paper.trAllBusy && !hitLimit && (!ctrl || !ctrl.signal.aborted)) {
       const idx = cursor++;
       if (idx >= todo.length) break;
-      await translateBlockById(todo[idx].id, {force: true, signal: ctrl ? ctrl.signal : undefined});
+      const outcome = await translateBlockById(todo[idx].id, {force: true, signal: ctrl ? ctrl.signal : undefined});
+      if (outcome === 'rate_limited') {
+        hitLimit = true;
+        if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+        break;
+      }
+      failStreak = outcome === true ? 0 : failStreak + 1;
+      if (failStreak >= 4) { hitLimit = true; break; }
+      if (cursor < todo.length && paper.trAllBusy && (!ctrl || !ctrl.signal.aborted)) await pace(240);
     }
   };
   try {
     await Promise.all([worker(), worker()]);
+    if (hitLimit) toast('번역 요청 한도에 도달해 전체 번역을 잠시 멈췄습니다');
   } finally {
     if (paper.trAllAbort === ctrl) {
       paper.trAllAbort = null;
@@ -6557,13 +6637,32 @@ function renderPaperTranslation({focusId = ''} = {}) {
   if (initialId) syncTrToBlock(initialId, {scrollPane: true});
 }
 
+function applySavedPairsToBlocks(pairs) {
+  if (!pairs || !pairs.length || !paper.trBlocks.length) return;
+  const matched = matchSavedTranslation(paper.trBlocks, pairs);
+  if (matched.size) {
+    paper.trSource = 'zotero';
+    for (const [blockId, txt] of matched) {
+      const blk = paper.trBlocks.find(b => b.id === blockId);
+      if (blk && txt) paper.trMap.set(blk.hash, txt);
+    }
+  }
+}
+
 async function loadSavedTranslationsForPaper() {
   if (!paper.item || !paper.trBlocks.length) return;
-  const sample = paper.trBlocks.slice(0, 4).map(b => b.text).join(' ');
-  paper.trTarget = detectTargetLang(sample);
+  // Sample across start, middle, and end so a Korean paper with an English abstract picks 'en', not 'ko'.
+  const total = paper.trBlocks.length;
+  const picks = total <= 6
+    ? paper.trBlocks
+    : [0, 1, Math.floor(total * 0.35), Math.floor(total * 0.55), Math.floor(total * 0.75), total - 1].map(i => paper.trBlocks[i]);
+  paper.trTarget = detectTargetLang(picks.map(b => b.text).join(' '));
   const cacheKey = `${paper.item.key}:${paper.trTarget}`;
-  if (paper.trLoadedKey === cacheKey) return;
-  paper.trLoadedKey = cacheKey;
+  if (paper.trLoadedKey === cacheKey) {
+    // Re-match stored Zotero translation pairs if blocks rebuilt (e.g. raw PDF pages -> mobile article).
+    if (paper.trSavedPairs) applySavedPairsToBlocks(paper.trSavedPairs);
+    return;
+  }
   const item = paper.item;
   try {
     const cached = await DB.get('translations', cacheKey);
@@ -6579,15 +6678,12 @@ async function loadSavedTranslationsForPaper() {
     if (paper.item !== item) return;
     if (note && note.html) {
       const {pairs} = parseNotePairs(note.html);
-      const matched = matchSavedTranslation(paper.trBlocks, pairs);
-      if (matched.size) {
-        paper.trSource = 'zotero';
-        for (const [blockId, txt] of matched) {
-          const blk = paper.trBlocks.find(b => b.id === blockId);
-          if (blk && txt) paper.trMap.set(blk.hash, txt);
-        }
-      }
+      paper.trSavedPairs = pairs;
+      applySavedPairsToBlocks(pairs);
+    } else {
+      paper.trSavedPairs = [];
     }
+    paper.trLoadedKey = cacheKey;
   } catch (_) {}
 }
 
@@ -7531,15 +7627,29 @@ function paintSettings() {
     let nextUser = account.user, nextKey = raw;
     const both = /^(\d{3,})\s*[:|,\s]\s*(\S{12,})$/.exec(raw);
     if (both) { nextUser = both[1]; nextKey = both[2]; }
-    if (nextKey.length < 12) { toast('API 키가 너무 짧습니다'); return; }
+    if (!VALID_ZOTERO_KEY.test(nextKey)) { toast('API 키가 너무 짧습니다'); return; }
     saveKeyBtn.disabled = true;
     try {
       const perm = await checkKeyAccess(nextKey);
       if (perm && !perm.valid) { toast('유효하지 않은 키입니다'); return; }
       if (perm && perm.userID) nextUser = perm.userID;
+      const switched = account.user && String(nextUser) !== String(account.user);
       account.save(nextUser, nextKey);
       keyInput.value = '';
       userRow.said.textContent = nextUser;
+      if (switched) {
+        account.version = 0;
+        state.items = []; state.collections = [];
+        await Promise.all([
+          DB.clear('items').catch(() => {}),
+          DB.clear('collections').catch(() => {}),
+          DB.clear('queue').catch(() => {}),
+          DB.clear('translations').catch(() => {})
+        ]);
+        paintHeld(0);
+        render();
+        sync({full: true});
+      }
       if (perm && !perm.write) toast('저장했지만 쓰기 권한이 꺼져 있습니다');
       else toast('API 키를 저장했습니다');
       paintSettings();
@@ -7580,7 +7690,7 @@ function paintSettings() {
 
   /* Which build this is, and the way to ask for a newer one — because the usual answer to "is it
      the new version?" should not be "close the app completely and open it again". */
-  const about = setGroup(body, '앱');
+  const about = setGroup(body, t('앱'));
   /* Korean, English, or whatever the phone itself is set to. Everything on screen is drawn from the
      Korean text, so switching is a reload rather than a thousand repaints. */
   const pick = setRow(about.card, '언어', '').row;
@@ -7611,8 +7721,8 @@ function paintSettings() {
     });
   }
   requestAnimationFrame(() => slide(scheme));
-  setRow(about.card, '버전', BUILD.replace(/^nonmun-/, ''));
-  const check = setGo(about.card, '업데이트 확인', async () => {
+  setRow(about.card, t('버전'), BUILD.replace(/^nonmun-/, ''));
+  const check = setGo(about.card, t('업데이트 확인'), async () => {
     check.disabled = true;
     try {
       const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
@@ -7626,7 +7736,7 @@ function paintSettings() {
   /* When a phone holds on to an old copy anyway — iOS can keep a home-screen app on its own shell for
      days — this throws the shell away and fetches it again. The library is in IndexedDB and is not
      touched; only the cached files are. Offline it would leave nothing to open, so it waits for signal. */
-  const again = setGo(about.card, '앱 새로 받기', async () => {
+  const again = setGo(about.card, t('앱 새로 받기'), async () => {
     if (navigator.onLine === false) { toast('신호가 있을 때 눌러 주세요'); return; }
     again.disabled = true;
     try {
@@ -7637,13 +7747,13 @@ function paintSettings() {
       setTimeout(() => location.reload(), 600);
     } catch (error) { again.disabled = false; toast(error.message || '다시 받지 못했습니다'); }
   });
-  setNote(about.group, '설정을 바꾸려면 듣는 화면 아래 ☰ 를 누르세요. 목소리, 소리 크기, 본문만 읽을지 캡션까지 읽을지가 그 안에 있습니다.');
+  setNote(about.group, t('설정을 바꾸려면 듣는 화면 아래 ☰ 를 누르세요. 목소리, 소리 크기, 본문만 읽을지 캡션까지 읽을지가 그 안에 있습니다.'));
 
   // What this phone is holding, and the two ways of asking for it again.
-  const store = setGroup(body, '라이브러리');
-  setRow(store.card, '논문', `${state_items()}편`);
-  setRow(store.card, '컬렉션', `${state.collections.length}개`);
-  const files = setRow(store.card, '받아 둔 PDF', '세는 중…');
+  const store = setGroup(body, t('라이브러리'));
+  setRow(store.card, '논문', T('{0}편', state_items()));
+  setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
+  const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
   if (cloudLinked()) {
     setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
     const folderRow = setRow(store.card, t('음성 폴더'), audioFolder());
@@ -7669,30 +7779,30 @@ function paintSettings() {
       try { inp.focus(); } catch (_) {}
     });
   }
-  setRow(store.card, '마지막 동기화', whenSynced());
-  setConfirmGo(store.card, 'PDF 비우기', t('정말 비울까요? · 확인'), async () => {
+  setRow(store.card, t('마지막 동기화'), whenSynced());
+  setConfirmGo(store.card, t('PDF 비우기'), t('정말 비울까요? · 확인'), async () => {
     await DB.clear('files').catch(() => {});
     toast('받아 둔 PDF를 지웠습니다');
     paintSettings();
   });
-  setConfirmGo(store.card, '라이브러리 다시 받기', t('처음부터 다시 받을까요? · 확인'), async () => {
+  setConfirmGo(store.card, t('라이브러리 다시 받기'), t('처음부터 다시 받을까요? · 확인'), async () => {
     account.version = 0;
     closeSheet('settings');
     await sync({full: true});
   });
   DB.all('files').then(rows => {
     const size = rows.reduce((sum, row) => sum + (row.size || 0), 0);
-    files.said.textContent = `${rows.length}개 · ${(size / 1048576).toFixed(1)} MB`;
-  }).catch(() => { files.said.textContent = '알 수 없음'; });
+    files.said.textContent = `${T('{0}개', rows.length)} · ${(size / 1048576).toFixed(1)} MB`;
+  }).catch(() => { files.said.textContent = t('알 수 없음'); });
 
   // Dropbox: where the PDFs actually are.
-  const drop = setGroup(body, 'Dropbox — PDF 원본');
+  const drop = setGroup(body, t('Dropbox — PDF 원본'));
   const linked = setRow(drop.card, '연결', dropbox.linked ? '연결됨' : '안 됨');
   // A light beside the word, because "연결됨" and "안 됨" are read at a glance and a colour faster.
   const dot = el('span', {class: `dot ${dropbox.linked ? 'on' : 'off'}`, 'aria-hidden': 'true'});
   linked.row.insertBefore(dot, linked.said);
-  const appInput = setField(drop.card, '앱 키', dropbox.appKey, 'App key');
-  const baseInput = setField(drop.card, '폴더', dropbox.base, DEFAULT_BASE);
+  const appInput = setField(drop.card, t('앱 키'), dropbox.appKey, 'App key');
+  const baseInput = setField(drop.card, t('폴더'), dropbox.base, DEFAULT_BASE);
   setGo(drop.card, dropbox.linked ? '다시 연결' : '연결', async () => {
     dropbox.appKey = appInput.value;
     dropbox.base = baseInput.value || DEFAULT_BASE;
@@ -7700,12 +7810,12 @@ function paintSettings() {
     try { location.assign(await dropbox.begin(redirectUri())); }
     catch (error) { toast(error.message); }
   });
-  setGo(drop.card, '폴더만 저장', () => {
+  setGo(drop.card, t('폴더만 저장'), () => {
     dropbox.appKey = appInput.value;
     dropbox.base = baseInput.value || DEFAULT_BASE;
     toast('저장했습니다');
   });
-  if (dropbox.linked) setConfirmGo(drop.card, '연결 끊기', t('Dropbox 연결을 끊을까요? · 확인'), () => {
+  if (dropbox.linked) setConfirmGo(drop.card, t('연결 끊기'), t('Dropbox 연결을 끊을까요? · 확인'), () => {
     dropbox.forget();
     bakedList = null; bakedNames = null; facts = null;
     paintBakedBtn();
@@ -7713,13 +7823,11 @@ function paintSettings() {
     paintSettings();
     if (cloudLinked()) { loadFacts().catch(() => {}); loadBaked({refresh: true}).catch(() => {}); }
   }, {bad: true});
-  setNote(drop.group,
-    '이 라이브러리의 PDF는 Zotero 서버가 아니라 Dropbox 폴더에 있습니다. 그래서 Zotero 키만으로는 원본을 열 수 없고, ' +
-    '폰이 Dropbox에 직접 물어봐야 합니다. 아래 앱은 이 폰과 내 Dropbox 사이에만 쓰이고, 토큰은 이 폰에만 저장됩니다.');
+  setNote(drop.group, t('이 라이브러리의 PDF는 Zotero 서버가 아니라 Dropbox 폴더에 있습니다. 그래서 Zotero 키만으로는 원본을 열 수 없고, 폰이 Dropbox에 직접 물어봐야 합니다. 아래 앱은 이 폰과 내 Dropbox 사이에만 쓰이고, 토큰은 이 폰에만 저장됩니다.'));
   const steps = el('ol', {class: 'steps'}, drop.group);
   el('li', {html: '<a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noopener">dropbox.com/developers/apps</a>에서 <b>Create app</b> → Scoped access → <b>Full Dropbox</b>.'}, steps);
   el('li', {html: 'Permissions 탭에서 <b>files.metadata.read</b>와 <b>files.content.read</b>를 켜고 Submit.'}, steps);
-  el('li', {html: `Settings 탭의 <b>Redirect URIs</b>에 <code>${redirectUri()}</code>를 넣고 Add.`}, steps);
+  el('li', {html: T('Settings 탭의 <b>Redirect URIs</b>에 <code>{0}</code>를 넣고 Add.', redirectUri())}, steps);
   el('li', {html: '같은 탭의 <b>App key</b>를 위에 붙여넣고 연결을 누릅니다.'}, steps);
 
   // Google Drive: alternative cloud for linked PDFs (ZotMoov / Attanger / ZotFile on Google Drive).
@@ -7733,7 +7841,7 @@ function paintSettings() {
   const gdClientInput = setField(gd.card, 'Client ID', gdrive.clientId, '….apps.googleusercontent.com');
   const gdSecretInput = setField(gd.card, t('Client Secret (선택)'), gdrive.clientSecret, t('자동 갱신용 · 비워도 됨'));
   gdSecretInput.type = 'password';
-  const gdBaseInput = setField(gd.card, '폴더', gdrive.base, DEFAULT_GDRIVE_BASE);
+  const gdBaseInput = setField(gd.card, t('폴더'), gdrive.base, DEFAULT_GDRIVE_BASE);
   setGo(gd.card, gdrive.linked || gdrive.expired ? t('Google Drive 다시 연결') : t('Google Drive 연결'), async () => {
     gdrive.clientId = gdClientInput.value;
     gdrive.clientSecret = gdSecretInput.value;
@@ -7760,17 +7868,17 @@ function paintSettings() {
   const gdSteps = el('ol', {class: 'steps'}, gd.group);
   el('li', {html: '<a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>에서 프로젝트 생성 후 <b>Google Drive API</b> 사용 설정.'}, gdSteps);
   el('li', {html: '<b>OAuth 동의 화면</b>(외부)에서 본인 Google 계정을 테스트 사용자로 추가.'}, gdSteps);
-  el('li', {html: `<b>OAuth 클라이언트 ID → 웹 애플리케이션</b> 생성 시 승인된 리디렉션 URI에 <code>${redirectUri()}</code> 추가.`}, gdSteps);
+  el('li', {html: T('<b>OAuth 클라이언트 ID → 웹 애플리케이션</b> 생성 시 승인된 리디렉션 URI에 <code>{0}</code> 추가.', redirectUri())}, gdSteps);
   el('li', {html: '생성된 <b>Client ID</b>(선택: Client Secret)를 위에 붙여넣고 연결을 누릅니다.'}, gdSteps);
 
   /* The home-screen app has its own storage, and deleting the icon empties it. This puts the
      keys back into the address so adding the icon again carries them, however often that happens. */
-  const carry = setGroup(body, '홈 화면 앱');
+  const carry = setGroup(body, t('홈 화면 앱'));
   if (standalone()) {
-    setRow(carry.card, '지금', '홈 화면 앱');
-    setNote(carry.group, '키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.');
+    setRow(carry.card, t('지금'), t('홈 화면 앱'));
+    setNote(carry.group, t('키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.'));
   } else {
-    setRow(carry.card, '지금', 'Safari');
+    setRow(carry.card, t('지금'), 'Safari');
     const said = el('p', {class: 'msg', hidden: true}, carry.group);
     const shown = el('p', {class: 'set-note', hidden: true}, carry.group);
     setGo(carry.card, '키까지 함께 담기', () => {
@@ -7781,22 +7889,22 @@ function paintSettings() {
       const cloudTag = dropbox.linked && gdrive.linked ? t(' (Dropbox·Google Drive 연결까지)')
         : dropbox.linked ? t(' (Dropbox 연결까지)')
         : gdrive.linked ? t(' (Google Drive 연결까지)') : '';
-      said.innerHTML = `주소에 담았습니다${cloudTag}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.`;
+      said.innerHTML = T('주소에 담았습니다{0}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.', cloudTag);
     });
     // If the address will not carry it, one string will: copied here, pasted on the other side.
-    setGo(carry.card, '키 복사', async () => {
+    setGo(carry.card, t('키 복사'), async () => {
       const both = `${account.user}:${account.key}`;
       try {
         await navigator.clipboard.writeText(both);
         toast('복사했습니다. 홈 화면 앱 첫 화면에서 붙여넣기를 누르세요');
       } catch (_) {
         shown.hidden = false;
-        shown.innerHTML = `길게 눌러 복사하세요: <code>${both}</code>`;
+        shown.textContent = '';
+        shown.appendChild(document.createTextNode(t('길게 눌러 복사하세요: ')));
+        el('code', {text: both}, shown);
       }
     });
-    setNote(carry.group,
-      '홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 Dropbox 연결이 주소에 담기고, ' +
-      '그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.');
+    setNote(carry.group, t('홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 클라우드 연결이 주소에 담기고, 그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.'));
   }
 }
 const state_items = () => state.items.length.toLocaleString();
@@ -7808,18 +7916,18 @@ function restState() {
   const node = $('sync-state');
   if (!node || state.busy) return;
   const off = typeof navigator !== 'undefined' && navigator.onLine === false;
-  node.textContent = off ? '오프라인' : `마지막 업데이트 ${whenSynced()}`;
+  node.textContent = off ? t('오프라인') : T('마지막 업데이트 {0}', whenSynced());
 }
 
 function whenSynced() {
   const at = Number(localStorage.getItem(KEYS.synced)) || 0;
-  if (!at) return '아직 없음';
+  if (!at) return t('아직 없음');
   const minutes = Math.round((Date.now() - at) / 60000);
-  if (minutes < 1) return '방금';
-  if (minutes < 60) return `${minutes}분 전`;
+  if (minutes < 1) return t('방금');
+  if (minutes < 60) return T('{0}분 전', minutes);
   const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}시간 전`;
-  return new Date(at).toLocaleDateString('ko-KR');
+  if (hours < 24) return T('{0}시간 전', hours);
+  return new Date(at).toLocaleDateString(using() === 'en' ? 'en-US' : 'ko-KR');
 }
 
 /* ---------- collections ---------- */
@@ -8006,16 +8114,18 @@ function openCollections() {
 /* Everything the home-screen app cannot see for itself, put into the address so that adding the
    icon from here carries it: iOS gives that app its own storage, and deleting the icon empties
    it. The Dropbox connection travels the same way. */
+let carryingCleanupArmed = false;
 function carryKeys() {
   /* iOS opens a home-screen icon at the manifest's start_url when there is one, which would
      throw away everything the address is carrying. Dropping the manifest leaves the old iOS
      way — apple-touch-icon and apple-mobile-web-app-capable — which uses the address as it is. */
   try { document.querySelector('link[rel="manifest"]')?.remove(); } catch (_) {}
+  const nonce = writeTokenFor().slice(0, 12);
   const dbExtra = dropbox.linked
     ? `&a=${encodeURIComponent(dropbox.appKey)}&d=${encodeURIComponent(localStorage.getItem('np.db.refresh') || '')}&b=${encodeURIComponent(dropbox.base)}`
     : '';
   let gdExtra = '';
-  if (gdrive.clientId && (gdrive.linked || gdrive.hasRefresh)) {
+  if (gdrive.clientId && (gdrive.linked || gdrive.hasRefresh || gdrive.expired)) {
     const parts = [
       `gc=${encodeURIComponent(gdrive.clientId)}`,
       `gb=${encodeURIComponent(gdrive.base)}`
@@ -8023,17 +8133,28 @@ function carryKeys() {
     if (gdrive.clientSecret) parts.push(`gs=${encodeURIComponent(gdrive.clientSecret)}`);
     const gr = localStorage.getItem('np.gd.refresh') || '';
     if (gr) parts.push(`gr=${encodeURIComponent(gr)}`);
-    else {
-      const ga = localStorage.getItem('np.gd.access') || '';
-      const gu = localStorage.getItem('np.gd.until') || '';
-      if (ga) parts.push(`ga=${encodeURIComponent(ga)}`);
-      if (gu) parts.push(`gu=${encodeURIComponent(gu)}`);
-    }
     if (gdrive.hint) parts.push(`gh=${encodeURIComponent(gdrive.hint)}`);
     gdExtra = '&' + parts.join('&');
   }
-  location.hash = `k=${encodeURIComponent(account.key)}&u=${encodeURIComponent(account.user)}${dbExtra}${gdExtra}`;
-  return location.hash;
+  const payload = `k=${encodeURIComponent(account.key)}&u=${encodeURIComponent(account.user)}&n=${nonce}${dbExtra}${gdExtra}`;
+  try {
+    history.replaceState(null, '', `${location.pathname}${location.search}#${payload}`);
+    if (!String(location.hash || '').includes('k=')) location.hash = payload;
+  } catch (_) { location.hash = payload; }
+  // Wipe secrets back out of Safari's address bar when the reader returns after Share -> Add to Home Screen.
+  if (!carryingCleanupArmed && typeof document !== 'undefined') {
+    carryingCleanupArmed = true;
+    const clearCarried = () => {
+      if (document.visibilityState !== 'visible') return;
+      carryingCleanupArmed = false;
+      document.removeEventListener('visibilitychange', clearCarried);
+      if (String(location.hash || '').includes('k=')) {
+        try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
+      }
+    };
+    document.addEventListener('visibilitychange', clearCarried);
+  }
+  return location.hash || `#${payload}`;
 }
 
 /* The card that offers to carry the key: only in Safari, only once the library is there. */
@@ -8227,7 +8348,7 @@ function wire() {
     listen.scrubbing = true;
     const i = Math.max(0, Math.min(listen.list.length - 1, Math.round(Number(event.target.value) || 0)));
     const u = listen.list[i];
-    $('listen-where').textContent = `${i + 1} / ${listen.list.length}${u && u.page ? ` · ${u.page}쪽` : ''}`;
+    $('listen-where').textContent = `${i + 1} / ${listen.list.length}${u && u.page ? ` · ${T('{0}쪽', u.page)}` : ''}`;
     $('listen-left').textContent = (u && u.section) || '';
     const node = listen.nodes[i];
     if (node) centerOn(node, {soft: false});
@@ -8546,6 +8667,30 @@ function wire() {
   };
   $('paper-tr-grab').addEventListener('touchend', endTrResize, {passive: true});
   $('paper-tr-grab').addEventListener('touchcancel', endTrResize, {passive: true});
+  // Mouse / iPad trackpad dragging support for the split-view divider.
+  $('paper-tr-grab').addEventListener('mousedown', event => {
+    if (paper.trLayout !== 'stack' || event.button !== 0) return;
+    event.preventDefault();
+    const pane = $('paper-tr-pane'), stage = $('paper-stage');
+    const stageH = stage ? stage.clientHeight : (window.innerHeight || 700);
+    const startH = pane ? (pane.getBoundingClientRect().height || stageH * 0.48) : stageH * 0.48;
+    trResize = {startY: event.clientY, startH, stageH, lastH: startH, moved: false};
+    const onMove = mv => {
+      if (!trResize || paper.trLayout !== 'stack') return;
+      if (Math.abs(mv.clientY - trResize.startY) >= 4) trResize.moved = true;
+      const maxH = Math.round(trResize.stageH * 0.76);
+      const nextH = Math.max(96, Math.min(maxH, Math.round(trResize.startH - (mv.clientY - trResize.startY))));
+      trResize.lastH = nextH;
+      if (pane) pane.style.height = `${nextH}px`;
+    };
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      endTrResize();
+    };
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
   $('paper-font-down').addEventListener('click', () => stepArticleFont(-1));
   $('paper-font-up').addEventListener('click', () => stepArticleFont(1));
   $('paper-article').addEventListener('scroll', updateArticlePageFromScroll, {passive: true});
@@ -9026,6 +9171,7 @@ function wire() {
   addEventListener('resize', () => {
     for (const track of document.querySelectorAll('.seg')) slide(track);
     if (!$('paper-pin').hidden) applyPinRatio();
+    if (paper.trOpen) applyTrLayout();
     if (paper.viewer) paper.viewer.resize();
     syncActiveJumpUI();
   });
@@ -9033,17 +9179,19 @@ function wire() {
     let user = clean($('setup-user').value), key = clean($('setup-key').value);
     const msg = $('setup-msg');
     msg.hidden = false; msg.className = 'msg'; msg.textContent = t('확인 중…');
-    if (key.length < 12) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
-    if (!/^\d+$/.test(user)) {
-      const perm = await checkKeyAccess(key);
-      if (perm && !perm.valid) { msg.className = 'msg bad'; msg.textContent = t('유효하지 않은 키입니다.'); return; }
-      if (perm && perm.userID) { user = perm.userID; $('setup-user').value = user; }
-    }
+    if (!VALID_ZOTERO_KEY.test(key)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
+    const perm = await checkKeyAccess(key);
+    if (perm && !perm.valid) { msg.className = 'msg bad'; msg.textContent = t('유효하지 않은 키입니다.'); return; }
+    if (perm && perm.userID) { user = perm.userID; $('setup-user').value = user; }
     if (!/^\d+$/.test(user)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
-    account.save(user, key);
     try {
-      const response = await api('/items?limit=1');
-      await response.json();
+      const checkRes = await fetch(`${API}/users/${user}/items?limit=1`, {
+        headers: {'Zotero-API-Version': '3', 'Zotero-API-Key': key}
+      });
+      if (checkRes.status === 403) throw new Error(t('키가 거부되었습니다. 읽기·쓰기 권한을 확인하세요.'));
+      if (!checkRes.ok) throw new Error(`Zotero (${checkRes.status})`);
+      await checkRes.json();
+      account.save(user, key);
       msg.className = 'msg good'; msg.textContent = t('연결되었습니다.');
       $('setup').hidden = true; $('main').hidden = false;
       buildFilters(); await loadCache(); render(); sync({full: true});
@@ -9067,8 +9215,8 @@ async function takeCloudReturn() {
   const back = returningCode(location.search);
   if (!back.code && !back.error) return '';
   try { history.replaceState(null, '', location.pathname); } catch (_) {}
-  if (back.error) return `Dropbox 연결이 취소되었습니다 (${back.error})`;
-  try { await dropbox.finish(back.code, redirectUri()); return 'Dropbox에 연결되었습니다'; }
+  if (back.error) return `${t('Dropbox 연결이 취소되었습니다')} (${back.error})`;
+  try { await dropbox.finish(back.code, redirectUri()); return t('Dropbox에 연결되었습니다'); }
   catch (error) { return error.message; }
 }
 
@@ -9134,6 +9282,7 @@ function translatePage(root = document) {
 
 async function start() {
   speakLanguage();
+  try { document.documentElement.lang = using() === 'en' ? 'en' : 'ko'; } catch (_) {}
   applyTheme(localStorage.getItem(KEYS.theme));   // before anything is drawn, as the language is
   translatePage();
   setReadSize(readSize());            // the size chosen last time, before anything is drawn
