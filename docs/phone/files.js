@@ -98,6 +98,11 @@ export function gdrivePath(zoteroPath, base = '') {
 
 const tidy = path => path.replace(/\/{2,}/g, '/').normalize('NFC');
 
+const earliestMatchIndex = (str, re) => {
+  const m = re.exec(str);
+  return m ? m.index : Infinity;
+};
+
 /* What to do about one attachment, before anything is fetched. */
 export function fileSource(attachment, base = '', {gdriveBase = '', prefer = ''} = {}) {
   const data = (attachment && attachment.data) || attachment || {};
@@ -108,10 +113,18 @@ export function fileSource(attachment, base = '', {gdriveBase = '', prefer = ''}
   const raw = String(data.path || '').trim();
   const isFull = /^[\\/]|^[A-Za-z]:/.test(raw);
   if (isFull) {
-    // Check Google Drive markers first so a Drive path containing a subfolder named "Dropbox..." routes to Drive.
-    const gd = gdrivePath(raw, gdriveBase);
-    if (gd) return {kind: 'gdrive', path: gd, name};
+    // Compare earliest match index so whichever cloud root comes first wins
+    // (handles both "GoogleDrive/.../Dropbox backup/a.pdf" and "Dropbox/Google Drive backup/a.pdf").
+    const norm = raw.replace(/\\/g, '/');
+    const dbIdx = earliestMatchIndex(norm, /\/Dropbox[^/]*\//);
+    const gdIdx = Math.min(
+      earliestMatchIndex(norm, /\/Google\s*Drive[^/]*\//i),
+      earliestMatchIndex(norm, /\/(?:My Drive|내 드라이브)\//i),
+      earliestMatchIndex(norm, /\/(?:Shared drives|공유 드라이브)\//i)
+    );
     const db = dropboxPath(raw, base);
+    const gd = gdrivePath(raw, gdriveBase);
+    if (gd && (!db || gdIdx < dbIdx)) return {kind: 'gdrive', path: gd, name};
     if (db) return {kind: 'dropbox', path: db, name};
     return {kind: 'none', why: mode === 'linked_file' ? 'base' : 'unknown'};
   }
@@ -646,7 +659,14 @@ export function createGoogleDrive({
       });
       const answer = await response.json().catch(() => ({}));
       if (!response.ok || !answer.access_token) {
-        if (response.status === 400 || response.status === 401) self.forget();
+        if (response.status === 400 || response.status === 401) {
+          folderIds.clear();
+          set(GDRIVE_KEYS.refresh, '');
+          set(GDRIVE_KEYS.access, '');
+          set(GDRIVE_KEYS.until, '');
+          set(GDRIVE_KEYS.expired, '1');
+          throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive', expired: true});
+        }
         throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive'});
       }
       set(GDRIVE_KEYS.access, answer.access_token);

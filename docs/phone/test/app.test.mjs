@@ -182,7 +182,13 @@ async function boot({server = fakeServer(), stored = {'np.user': '16265664', 'np
   const {window, document} = parseHTML(read('index.html'));
   const storage = new Map(Object.entries(stored));
   Object.assign(window, {
-    localStorage: {getItem: k => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k)},
+    localStorage: {
+      getItem: k => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, v),
+      removeItem: k => storage.delete(k),
+      get length() { return storage.size; },
+      key: i => [...storage.keys()][i] ?? null
+    },
     indexedDB: fakeIndexedDB(),
     fetch: server.fetchImpl,
     requestAnimationFrame: fn => setTimeout(fn, 0),
@@ -5163,7 +5169,258 @@ test('다중 사용자 Zotero 키 단독 자동 연결 및 Google Drive OAuth·P
   assert.equal(kept.storage.get('np.user'), '16265664', 'existing user is not overwritten by link hash');
   assert.equal(kept.storage.get('np.key'), 'newkey123456789012345678', 'existing key is preserved across relaunch');
 
-  const xss = await boot({stored: {}, hash: '#k=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E&u=16265664'});
+  const xss = await boot({stored: {}, hash: '#k=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E&u=16265664&d=SECRET_DB&gr=SECRET_GD'});
   await xss.settle(5);
   assert.equal(xss.storage.has('np.key'), false, 'malformed/XSS key in link hash is rejected');
+  assert.equal(xss.location.hash, '', 'P2-5: malformed #k= link still wipes secrets from address bar');
+});
+
+test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused POST drop, 403 hold, and online write superseding queue', async () => {
+  const signal = {on: true};
+  const postTokens = [];
+  let postMode = 'ok';
+  const base = fakeServer({signal});
+  const server = {
+    sent: base.sent,
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if ((init.method || 'GET') === 'POST' && url.pathname === '/users/16265664/items') {
+        const tok = (init.headers && (init.headers['Zotero-Write-Token'] || init.headers['zotero-write-token'])) || '';
+        postTokens.push(tok);
+        if (!signal.on) throw new TypeError('Load failed');
+        if (postMode === '412') return new Response('', {status: 412});
+        if (postMode === 'failed_400') {
+          postMode = 'ok';
+          return new Response(JSON.stringify({successful: {}, failed: {'0': {code: 400, message: 'parent deleted'}}}), {status: 200});
+        }
+        if (postMode === '403') return new Response('Forbidden', {status: 403});
+      }
+      return base.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({server});
+  await open.settle(12);
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  // P1-1: Offline highlight records stable Zotero-Write-Token and reuses exact token on replay; 412 counts as already sent
+  signal.on = false;
+  const PICK = {text: 'retron defence', pageIndex: 0, pageLabel: '1', pageHeight: 800, offset: 5, rects: [[10, 700, 120, 712]]};
+  const held1 = await sendMark({attachment: 'PDF1', picked: PICK});
+  assert.equal(held1.held, true);
+  assert.ok(held1.queueId, 'P2-13: sendMark returns queueId for offline highlight');
+  const q1 = [...open.window.indexedDB._stores.get('queue').values()];
+  assert.equal(q1.length, 1);
+  assert.match(q1[0].token, /^[0-9a-f]{32}$/, 'stores 32-hex write token on queue row');
+  assert.equal(postTokens[0], q1[0].token, 'initial POST attempt used the exact same token stored in queue');
+
+  signal.on = true;
+  postMode = '412';
+  open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(postTokens[1], q1[0].token, 'replay reused identical Zotero-Write-Token');
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 0, '412 on POST treated as already accepted and removed from queue');
+
+  // P1-2: Refused POST (HTTP 200 with failed.0) drops bad item and flushes the next queued write instead of wedging
+  signal.on = false;
+  await sendMark({attachment: 'GONE_PDF', picked: PICK});
+  await sendMark({attachment: 'GOOD_PDF', picked: {...PICK, offset: 40, rects: [[10, 650, 120, 662]]}});
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 2);
+  signal.on = true;
+  postMode = 'failed_400';
+  open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 0, 'bad refused POST was dropped and subsequent write succeeded');
+
+  // 403 still pauses flush and preserves offline work
+  signal.on = false;
+  await sendMark({attachment: 'PDF1', picked: {...PICK, offset: 80, rects: [[10, 600, 120, 612]]}});
+  signal.on = true;
+  postMode = '403';
+  open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 1, '403 keeps queued write until write access is enabled');
+  open.window.indexedDB._stores.get('queue').clear();
+
+  // P2-14: Direct online status change drops older superseded queued status write of same queueKey
+  open.document.querySelector('#list .row').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(10);
+  signal.on = false;
+  const doneBtn = [...open.document.querySelectorAll('#detail .status-bar button, #detail .seg button')].find(b => b.textContent === '완료');
+  const readBtn = [...open.document.querySelectorAll('#detail .status-bar button, #detail .seg button')].find(b => b.textContent === '읽는 중');
+  assert.ok(doneBtn && readBtn, 'detail sheet exposes status buttons');
+  doneBtn.dispatchEvent(new open.window.Event('click'));
+  // PATCH retries once after 700-950ms backoff before queuing offline.
+  for (let i = 0; i < 30 && open.window.indexedDB._stores.get('queue').size === 0; i++) {
+    await new Promise(r => realAfter(r, 60));
+  }
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 1, 'offline status change queued');
+  signal.on = true;
+  readBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(15);
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 0, 'superseded queued status write removed after direct online PATCH');
+});
+
+test('v49 structural improvements: file_meta mirror, O(log N) scroll binary search, offline memo & reload restore, dual-cloud audio, carryKeys cleanup, account switch', async () => {
+  const signal = {on: true};
+  let dropboxAudioHits = 0, gdriveAudioHits = 0;
+  const markRow = {
+    key: 'M1', version: 5,
+    data: {
+      key: 'M1', version: 5, itemType: 'annotation', parentItem: 'PDF1',
+      annotationType: 'highlight', annotationColor: '#ffd400',
+      annotationText: 'retron defence', annotationComment: 'initial',
+      annotationSortIndex: '00000|000010|00000',
+      annotationPosition: JSON.stringify({pageIndex: 0, rects: [[10, 700, 120, 712]]})
+    }
+  };
+  const attRow = {
+    key: 'PDF1', version: 2,
+    data: {key: 'PDF1', itemType: 'attachment', parentItem: 'AAA', linkMode: 'imported_file', contentType: 'application/pdf', filename: 'paper.pdf'}
+  };
+  let releaseOldSync = null;
+  let holdOldSync = false;
+  const base = fakeServer({signal, children: k => (k === 'AAA' ? [attRow, markRow] : [])});
+  const server = {
+    sent: base.sent,
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.pathname === '/keys/current') {
+        const k = (init.headers && init.headers['Zotero-API-Key']) || '';
+        const uid = k.startsWith('acct2') ? 99999999 : 16265664;
+        return new Response(JSON.stringify({userID: uid, access: {user: {library: true, write: true, notes: true}}}), {status: 200});
+      }
+      if (url.hostname === 'api.dropboxapi.com') {
+        if (url.pathname.includes('list_folder')) dropboxAudioHits++;
+        return new Response(JSON.stringify({entries: [], has_more: false}), {status: 200});
+      }
+      if (url.hostname === 'www.googleapis.com') {
+        if (url.pathname.includes('/drive/v3/files')) gdriveAudioHits++;
+        return new Response(JSON.stringify({files: []}), {status: 200});
+      }
+      if (url.pathname.startsWith('/users/99999999/collections')) {
+        return new Response(JSON.stringify([]), {status: 200, headers: {'Total-Results': '0', 'Last-Modified-Version': '7'}});
+      }
+      if (url.pathname.startsWith('/users/99999999/items')) {
+        const row2 = {key: 'NEW1', version: 7, data: {key: 'NEW1', version: 7, itemType: 'journalArticle', title: 'Second Account Paper', date: '2026', creators: [], tags: [], collections: [], extra: ''}};
+        return new Response(JSON.stringify([row2]), {status: 200, headers: {'Total-Results': '1', 'Last-Modified-Version': '7'}});
+      }
+      if (holdOldSync && url.pathname === '/users/16265664/items') {
+        await new Promise(resolve => { releaseOldSync = resolve; });
+      }
+      return base.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({
+    server,
+    stored: {
+      'np.user': '16265664', 'np.key': 'k'.repeat(24),
+      'np.db.app': 'DBAPP', 'np.db.refresh': 'DBREF', 'np.db.access': 'DBACC', 'np.db.until': String(Date.now() + 1e7),
+      'np.gd.client': 'GDCLI', 'np.gd.access': 'GDACC', 'np.gd.until': String(Date.now() + 1e7),
+      'np.at.AAA': '12', 'np.page.AAA': '3', 'np.recent': '["retron"]'
+    }
+  });
+  await open.settle(20);
+  const {lastTopAtOrAbove, firstBottomAtOrBelow, saveMarkComment, applyPendingMarks, sendMark} =
+    await import(new URL(`../app.js?boot=${boots}`, here));
+
+  // #24: O(log N) binary search measures far fewer than N bounding rects on 1024 nodes
+  let reads = 0;
+  const nodes = Array.from({length: 1024}, (_, i) => ({
+    id: i,
+    getBoundingClientRect() { reads++; return {top: i * 40, bottom: i * 40 + 32}; }
+  }));
+  assert.equal(lastTopAtOrAbove(nodes, 40 * 733 + 5).id, 733);
+  assert.ok(reads <= 12, `expected <= 12 layout reads on 1024 nodes, got ${reads}`);
+  reads = 0;
+  assert.equal(firstBottomAtOrBelow(nodes, 40 * 512 + 10).id, 512);
+  assert.ok(reads <= 12, `expected <= 12 layout reads on 1024 nodes, got ${reads}`);
+
+  // #29: Offline annotation memo edit queues without reverting & flushes PATCH when online
+  open.document.querySelector('#list .row').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(15);
+  signal.on = false;
+  await saveMarkComment('M1', 'offline insight');
+  const qComment = [...open.window.indexedDB._stores.get('queue').values()];
+  assert.equal(qComment.length, 1);
+  assert.equal(qComment[0].kind, 'comment');
+  assert.equal(qComment[0].value.comment, 'offline insight');
+  // Also queue an offline highlight and verify applyPendingMarks restores it without crashing
+  const PICK = {text: 'queued highlight', pageIndex: 0, pageLabel: '1', pageHeight: 800, offset: 22, rects: [[10, 680, 120, 692]]};
+  await sendMark({attachment: 'PDF1', picked: PICK});
+  await applyPendingMarks('PDF1');
+
+  signal.on = true;
+  open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(open.window.indexedDB._stores.get('queue').size, 0, 'queued comment + mark flushed when online');
+  const commentPatch = base.sent.find(r => r.method === 'PATCH' && r.path === '/users/16265664/items/M1');
+  assert.ok(commentPatch && commentPatch.body.annotationComment === 'offline insight', 'flushed annotationComment PATCH');
+
+  // #17: Opening PDF populates lightweight file_meta (without blob bytes) and PDF 비우기 clears both
+  open.document.querySelector('#detail .paper-start').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  const metaRows = [...open.window.indexedDB._stores.get('file_meta').values()];
+  assert.equal(metaRows.length, 1, 'file_meta mirrored cached PDF');
+  assert.equal(metaRows[0].bytes, undefined, 'file_meta stores size/at without PDF blob bytes');
+  assert.equal(metaRows[0].size, 900);
+
+  // Settings: #27 dual-cloud audio switch, P2-6 cloudTag omits implicit Drive, P2-4 pagehide clears #k= & updates message
+  open.document.getElementById('paper-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(8);
+  open.document.querySelector('#detail button[aria-label="뒤로"]').dispatchEvent(new open.window.Event('click'));
+  await open.settle(8);
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  const settingsText = open.document.getElementById('settings-body').textContent;
+  assert.match(settingsText, /음성 클라우드/, '#27: dual-cloud audio selector shown when both clouds linked');
+
+  const beforeGd = gdriveAudioHits;
+  const gdAudioBtn = [...open.document.querySelectorAll('#settings-body nav[aria-label="음성 클라우드"] button')].find(b => b.textContent === 'Google Drive');
+  gdAudioBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.equal(open.storage.get('np.cloud.audio'), 'gdrive');
+  assert.ok(gdriveAudioHits > beforeGd, 'switching audio cloud queries Google Drive');
+
+  const carryBtn = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '키까지 함께 담기');
+  carryBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(5);
+  const saidMsg = open.document.querySelector('#settings-body .msg');
+  assert.ok(!/Google Drive 연결까지/.test(saidMsg.textContent), 'P2-6: implicit-only Drive token is not advertised as carried');
+  assert.match(open.location.hash, /k=/);
+  open.window.dispatchEvent(new open.window.Event('pagehide'));
+  await open.settle(5);
+  assert.equal(open.location.hash, '', 'P2-4: pagehide clears #k= secrets from address bar');
+  assert.match(saidMsg.textContent, /다시 눌러 주세요/, 'P2-4: status text informs user key was cleared');
+
+  // Clear PDFs empties both files and file_meta
+  const clearBtn = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === 'PDF 비우기');
+  clearBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(5);
+  const confirmClear = [...open.document.querySelectorAll('#settings-body .set-confirm-row .set-go')][0];
+  confirmClear.dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.equal(open.window.indexedDB._stores.get('files').size, 0);
+  assert.equal(open.window.indexedDB._stores.get('file_meta').size, 0, '#17: PDF 비우기 also clears file_meta');
+
+  // P1-3 & P2-9: Switching accounts mid-sync drops stale sync, wipes per-paper storage, and fetches full new library
+  open.window.indexedDB._stores.get('files').set('OLD_F', {key: 'OLD_F', bytes: new Uint8Array(10), size: 10, at: 1});
+  holdOldSync = true;
+  open.document.getElementById('btn-sync').dispatchEvent(new open.window.Event('click'));
+  await open.settle(8);
+  const keyBox = [...open.document.querySelectorAll('#settings-body input[type="password"]')][0];
+  keyBox.value = 'acct2key1234567890123456';
+  const saveKey = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === 'API 키 저장');
+  saveKey.dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  holdOldSync = false;
+  if (releaseOldSync) releaseOldSync();
+  await open.settle(25);
+  assert.equal(open.storage.get('np.user'), '99999999');
+  assert.equal(open.storage.has('np.at.AAA'), false, 'P2-9: cleared old per-paper listen progress');
+  assert.equal(open.storage.has('np.page.AAA'), false, 'P2-9: cleared old per-paper page number');
+  assert.equal(open.storage.has('np.recent'), false, 'P2-9: cleared old recent searches');
+  assert.equal(open.window.indexedDB._stores.get('files').size, 0, 'P2-9: cleared old cached PDFs');
+  const syncedKeys = [...open.window.indexedDB._stores.get('items').keys()];
+  assert.deepEqual(syncedKeys, ['NEW1'], 'P1-3: stale sync dropped and new account full sync populated clean library');
+  assert.equal(open.storage.get('np.version'), '7', 'P1-3: version reflects new account, not old in-flight sync');
 });

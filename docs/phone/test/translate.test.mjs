@@ -165,3 +165,58 @@ test('split view layouts cycle cleanly across Top/Bottom, Side-by-Side, and Inte
   assert.equal(normalizeSplitLayout('', {wide: true}), 'side', 'wide screen defaults to Side-by-Side');
   assert.equal(normalizeSplitLayout('inline', {wide: false, allowInline: false}), 'stack');
 });
+
+test('v49 critique regressions: uppercase PROTECT_RE labels, em-dash prose, Gemini 400 API_KEY_INVALID, Korean sentence chunking', async () => {
+  // P2-12: Uppercase labels are protected; "Fig. 2 — a striking result" leaves " — a" untouched.
+  const upper = 'See FIG. 1, FIGURE 3, TABLE 2, EXTENDED DATA FIG. 4B, and Fig. 2a–d (Fig. 2A–D).';
+  const rUp = protectTerms(upper);
+  assert.ok(!rUp.masked.includes('FIG. 1'), 'FIG. 1 protected');
+  assert.ok(!rUp.masked.includes('FIGURE 3'), 'FIGURE 3 protected');
+  assert.ok(!rUp.masked.includes('TABLE 2'), 'TABLE 2 protected');
+  assert.ok(!rUp.masked.includes('EXTENDED DATA FIG. 4B'), 'EXTENDED DATA FIG. 4B protected');
+  assert.ok(!rUp.masked.includes('Fig. 2a–d'), 'Fig. 2a–d kept whole');
+  assert.ok(!rUp.masked.includes('Fig. 2A–D'), 'Fig. 2A–D kept whole');
+  assert.equal(restoreTerms(rUp.masked, rUp.tokens), upper);
+
+  const dash = 'Shown in Fig. 2 — a striking result for phage immunity.';
+  const rDash = protectTerms(dash);
+  assert.ok(rDash.masked.includes('— a striking result'), `must not swallow "— a" (got: ${rDash.masked})`);
+  assert.equal(restoreTerms(rDash.masked, rDash.tokens), dash);
+
+  // P2-8: Gemini HTTP 400 API_KEY_INVALID sets keyAuthError = 'gemini' and falls back cleanly.
+  resetTranslatorCooldown();
+  const gemBadFetch = async url => {
+    const u = String(url);
+    if (u.includes('generativelanguage.googleapis.com')) {
+      return new Response(JSON.stringify({
+        error: {code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT',
+                details: [{reason: 'API_KEY_INVALID'}]}
+      }), {status: 400, headers: {'Content-Type': 'application/json'}});
+    }
+    return new Response(JSON.stringify([[['무료 번역 결과', 'Test text.']]]), {status: 200});
+  };
+  const rGem = await translateText('Test text.', {target: 'ko', apiKey: 'AIza' + 'z'.repeat(35), fetchImpl: gemBadFetch});
+  assert.equal(rGem.keyAuthError, 'gemini', 'flags Gemini HTTP 400 API_KEY_INVALID');
+  assert.equal(rGem.provider, 'google');
+  assert.equal(rGem.text, '무료 번역 결과');
+
+  // P2-11: Korean multi-sentence paragraph splits along sentence boundaries inside byte budget.
+  resetTranslatorCooldown();
+  const s1 = '박테리아의 방어 시스템은 파지 감염을 효과적으로 막는다.';
+  const s2 = '이 연구에서는 새로운 면역 경로의 분자 구조를 규명하였다.';
+  const s3 = '추가 실험을 통해 다양한 숙주 균주에서 동일한 활성이 확인되었다.';
+  const s4 = '결론적으로 이 메커니즘은 항균 내성 제어의 표적이 될 수 있다.';
+  const koPara = [s1, s2, s3, s4, s1, s2].join(' ');
+  const seenChunks = [];
+  const mmOnlyFetch = async url => {
+    const u = String(url);
+    if (u.includes('translate.googleapis.com')) return new Response('rate limit', {status: 429});
+    const q = new URL(u).searchParams.get('q') || '';
+    seenChunks.push(q);
+    return new Response(JSON.stringify({responseStatus: 200, responseData: {translatedText: 'EN.'}}), {status: 200});
+  };
+  await translateText(koPara, {target: 'en', fetchImpl: mmOnlyFetch});
+  assert.ok(seenChunks.length >= 2, 'split into multiple byte-safe chunks');
+  assert.ok(seenChunks.every(c => new TextEncoder().encode(c).length <= 460), 'every chunk fits <= 460 UTF-8 bytes');
+  assert.ok(seenChunks.every(c => c.trim().endsWith('.')), `every chunk ends cleanly at a sentence boundary (got: ${JSON.stringify(seenChunks)})`);
+});

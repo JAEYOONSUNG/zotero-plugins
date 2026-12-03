@@ -73,10 +73,11 @@ export function hashBlockText(text) {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-/* Protect scientific figure/table labels ("Fig. 2A", "Extended Data Fig. 1", "Table S2") and
-   bracketed citation runs ("[1–5]") from literal machine translation (e.g. "Fig." -> "무화과").
-   Case-sensitive on continuation panel letters so "Fig. 2, and" / "Fig. 2, a method" leave prose intact. */
-const PROTECT_RE = /\b(?:(?:Extended\s+Data|extended\s+data|Supplementary|supplementary|Supplemental|supplemental|Suppl?\.?|suppl?\.?)\s+)?(?:Figs?\.|figs?\.|Figures?|figures?|Tables?|tables?)\s*S?\d{1,3}[A-Za-z]?(?:\s*[-\u2013\u2014]\s*(?:S?\d{1,3}[A-Za-z]?|[A-Za-z]\b)|\s*,\s*(?:S?\d{1,3}[A-Za-z]?|[A-Z]\b))*|\[\s*\d{1,3}(?:\s*[-\u2013\u2014,]\s*\d{1,3})*\s*\]/g;
+/* Protect scientific figure/table labels ("Fig. 2A", "FIG. 1", "Extended Data Fig. 1", "Table S2")
+   and bracketed citation runs ("[1–5]") from literal machine translation (e.g. "Fig." -> "무화과").
+   Case-sensitive on continuation panel letters so "Fig. 2, and", "Fig. 2, a method", and
+   "Fig. 2 — a striking result" leave prose intact. */
+const PROTECT_RE = /\b(?:(?:Extended\s+Data|EXTENDED\s+DATA|extended\s+data|Supplementary|SUPPLEMENTARY|supplementary|Supplemental|SUPPLEMENTAL|supplemental|Suppl?\.?|SUPPL?\.?|suppl?\.?)\s+)?(?:Figs?\.|FIGS?\.|figs?\.|Figures?|FIGURES?|figures?|Tables?|TABLES?|tables?)\s*S?\d{1,3}[A-Za-z]?(?:\s*[-\u2013\u2014]\s*(?:S?\d{1,3}[A-Za-z]?|[A-Z]\b)|[-\u2013\u2014][a-z]\b|\s*,\s*(?:S?\d{1,3}[A-Za-z]?|[A-Z]\b))*|\[\s*\d{1,3}(?:\s*[-\u2013\u2014,]\s*\d{1,3})*\s*\]/g;
 
 export function protectTerms(text) {
   const tokens = [];
@@ -229,7 +230,15 @@ export function resetTranslatorCooldown() { googleCoolUntil = 0; }
 
 const utf8Bytes = s => (typeof TextEncoder === 'function' ? new TextEncoder().encode(s).length : encodeURIComponent(s).replace(/%[0-9A-F]{2}/gi, 'x').length);
 function chunkByBytes(text, maxBytes = 460) {
-  const initial = chunkForTranslate(text, maxBytes);
+  const source = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!source) return [];
+  const totalBytes = utf8Bytes(source);
+  if (totalBytes <= maxBytes) return [source];
+  // Scale char budget by UTF-8 density so Korean/CJK text splits at sentence boundaries first.
+  const estChars = /[^\x00-\x7f]/.test(source)
+    ? Math.max(40, Math.floor(maxBytes * (source.length / totalBytes) * 0.92))
+    : maxBytes;
+  const initial = chunkForTranslate(source, estChars);
   const out = [];
   for (const piece of initial) {
     if (utf8Bytes(piece) <= maxBytes) { out.push(piece); continue; }
@@ -262,7 +271,12 @@ async function viaGemini(text, {target, apiKey, fetchImpl, signal}) {
     }),
     signal
   });
-  if (!res.ok) throw Object.assign(new Error(`Gemini 오류 (${res.status})`), {status: res.status, provider: 'gemini'});
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    const authError = res.status === 401 || res.status === 403
+      || (res.status === 400 && /API_KEY_INVALID|API key not valid/i.test(bodyText));
+    throw Object.assign(new Error(`Gemini 오류 (${res.status})`), {status: res.status, provider: 'gemini', authError});
+  }
   const json = await res.json();
   const parts = json?.candidates?.[0]?.content?.parts || [];
   const out = parts.map(p => p.text || '').join('').trim();
@@ -343,7 +357,7 @@ export async function translateText(rawText, {target = '', apiKey = '', fetchImp
       return {text: await viaGemini(cleanText, {target: tl, apiKey: apiKey.trim(), fetchImpl, signal}), provider: 'gemini'};
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
-      if (err && (err.status === 401 || err.status === 403)) keyAuthError = 'gemini';
+      if (err && (err.authError || err.status === 401 || err.status === 403)) keyAuthError = 'gemini';
     }
   } else if (keyProvider === 'openai') {
     try {

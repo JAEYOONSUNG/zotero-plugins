@@ -28,14 +28,14 @@ import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabe
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words} from './list.js';
-import {withRetry, isOffline, mergeQueue} from './net.js';
+import {withRetry, isOffline, mergeQueue, queueKey} from './net.js';
 import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText,
         providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v48';
+export const BUILD = 'nonmun-v49';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -45,7 +45,7 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.', meta: 'np.meta.',
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold', pinRatio: 'np.pin.ratio', colOpen: 'np.col.open',
-              trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key',
+              trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key', audioCloud: 'np.cloud.audio',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip'};
 const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽음'], ['done', '완료']];
@@ -95,7 +95,7 @@ function toast(text, {undo = null} = {}) {
 const DB = (() => {
   let open = null;
   const ready = () => open || (open = new Promise((resolve, reject) => {
-    const req = indexedDB.open('nonmun', 5);
+    const req = indexedDB.open('nonmun', 6);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', {keyPath: 'key'});
@@ -104,6 +104,8 @@ const DB = (() => {
       if (!db.objectStoreNames.contains('text')) db.createObjectStore('text', {keyPath: 'key'});
       // The PDFs themselves, so a paper opened once opens again with no signal.
       if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', {keyPath: 'key'});
+      // Lightweight {key, size, at} mirror so totals & LRU never read 250 MB of PDF blobs into RAM.
+      if (!db.objectStoreNames.contains('file_meta')) db.createObjectStore('file_meta', {keyPath: 'key'});
       // Changes made with no signal, waiting for some.
       if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', {keyPath: 'id'});
       // Paragraph translations cached per paper so reopening works offline with zero extra calls.
@@ -148,7 +150,7 @@ function takeKeyFromLink() {
   const wipe = () => {
     try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
   };
-  if (!/^\d+$/.test(user) || !VALID_ZOTERO_KEY.test(key)) return false;
+  if (!/^\d+$/.test(user) || !VALID_ZOTERO_KEY.test(key)) { wipe(); return false; }
   // Never silently overwrite an already-configured account or replay a previously imported Home Screen link.
   if (localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key)) { wipe(); return false; }
   if (nonce && localStorage.getItem('np.paired.n') === nonce) { wipe(); return false; }
@@ -180,13 +182,15 @@ const account = {
 /* A read is tried again when the server is busy or the request dies on the way out. A change is
    tried again only for the answers that mean it was not taken (429, 503); anything that may have
    been applied is left to the caller, which knows whether sending it twice would be harmless. */
-async function api(path, {method = 'GET', body = null, headers = {}, tries = null} = {}) {
-  const url = `${API}/users/${account.user}${path}`;
+async function api(path, {method = 'GET', body = null, headers = {}, tries = null, auth = null} = {}) {
+  const user = auth ? auth.user : account.user;
+  const key = auth ? auth.key : account.key;
+  const url = `${API}/users/${user}${path}`;
   const send = {
     method,
     headers: {
       'Zotero-API-Version': '3',
-      'Zotero-API-Key': account.key,
+      'Zotero-API-Key': key,
       ...(body ? {'Content-Type': 'application/json'} : {}),
       ...headers
     },
@@ -215,16 +219,18 @@ async function api(path, {method = 'GET', body = null, headers = {}, tries = nul
 }
 
 /* Every page of a listing, following Total-Results rather than guessing. */
-async function fetchAll(path, onPage) {
+async function fetchAll(path, onPage, {auth = null, isStale = null} = {}) {
   const limit = 100;
   let start = 0, total = Infinity, version = 0;
   while (start < total) {
+    if (isStale && isStale()) return version;
     const sep = path.includes('?') ? '&' : '?';
-    const response = await api(`${path}${sep}limit=${limit}&start=${start}`);
+    const response = await api(`${path}${sep}limit=${limit}&start=${start}`, {auth});
     total = Number(response.headers.get('Total-Results') || 0);
     version = Math.max(version, Number(response.headers.get('Last-Modified-Version') || 0));
     const rows = await response.json();
-    if (onPage) onPage(rows, start + rows.length, total);
+    if (isStale && isStale()) return version;
+    if (onPage) await onPage(rows, start + rows.length, total);
     start += rows.length;
     if (!rows.length) break;
   }
@@ -292,50 +298,73 @@ function spinSync(on) {
   button.setAttribute('aria-busy', String(!!on));
 }
 
+let syncGen = 0;
+let pendingFullSync = false;
 async function sync({full = false} = {}) {
-  if (state.busy) return;
+  if (state.busy) {
+    if (full) pendingFullSync = true;
+    return;
+  }
   state.busy = true;
   spinSync(true);
+  const gen = syncGen;
+  const auth = {user: account.user, key: account.key};
+  const stale = () => gen !== syncGen || account.user !== auth.user || account.key !== auth.key;
   const since = full ? 0 : account.version;
   $('sync-state').textContent = since ? '확인 중…' : '처음 받는 중…';
   if (!state.items.length) render();
   try {
-    if (full) { await DB.clear('items'); await DB.clear('collections'); account.version = 0; }
+    if (full) {
+      if (stale()) return;
+      await DB.clear('items'); await DB.clear('collections');
+      if (stale()) return;
+      account.version = 0;
+    }
 
     // Collections first: the list can group by them as soon as the items land.
     const colls = [];
-    await fetchAll(`/collections${since ? `?since=${since}` : ''}`, rows => colls.push(...rows));
+    await fetchAll(`/collections${since ? `?since=${since}` : ''}`, rows => colls.push(...rows), {auth, isStale: stale});
+    if (stale()) return;
     if (colls.length) await DB.put('collections', colls);
+    if (stale()) return;
 
     // Items. Without a version this is the whole library; with one, only what changed.
     let seen = 0;
     const version = await fetchAll(`/items${since ? `?since=${since}` : ''}`, async (rows, done, total) => {
+      if (stale()) return;
       seen = done;
       await DB.put('items', rows);
+      if (stale()) return;
       $('sync-state').textContent = `${done.toLocaleString()} / ${total.toLocaleString()}`;
       showSyncBar(done, total);
-    });
+    }, {auth, isStale: stale});
+    if (stale()) return;
 
     // What was deleted elsewhere goes too, so the phone does not keep ghosts.
     if (since) {
-      const response = await api(`/deleted?since=${since}`);
+      const response = await api(`/deleted?since=${since}`, {auth});
       const gone = await response.json();
+      if (stale()) return;
       const keys = [...(gone.items || []), ...(gone.collections || [])];
       if (gone.items?.length) await DB.remove('items', gone.items);
       if (gone.collections?.length) await DB.remove('collections', gone.collections);
       if (keys.length) toast(T('{0}건이 삭제되어 함께 지웠습니다', keys.length));
     }
 
+    if (stale()) return;
     if (version) account.version = version;
     await loadCache();
+    if (stale()) return;
     pruneStaleScope();
     render();
     await flushWrites();
+    if (stale()) return;
     localStorage.setItem(KEYS.synced, String(Date.now()));
     $('sync-state').textContent = seen ? T('{0}건 갱신', seen.toLocaleString()) : t('최신');
     // The Mac bakes while the phone is in a pocket: a refresh asks the folder again, not just Zotero.
     loadBaked({refresh: true}).catch(() => {});
   } catch (error) {
+    if (stale()) return;
     if (error.status === 403) { $('sync-state').textContent = ''; showKeyTrouble(); }
     else if (error.offline) $('sync-state').textContent = '오프라인';   // the usual state on a phone, not news
     else { $('sync-state').textContent = ''; toast(error.message || '가져오지 못했습니다'); }
@@ -343,7 +372,13 @@ async function sync({full = false} = {}) {
     state.busy = false;
     spinSync(false);
     showSyncBar(0, 0);
-    setTimeout(restState, 4000);
+    if (pendingFullSync && account.ready) {
+      pendingFullSync = false;
+      sync({full: true});
+    } else {
+      const restTimer = setTimeout(restState, 4000);
+      if (restTimer && typeof restTimer.unref === 'function') restTimer.unref();
+    }
   }
 }
 
@@ -419,13 +454,18 @@ function applyLocally(key, kind, value) {
 async function writeIntent(key, kind, value) {
   const item = liveItem(key);
   if (!item) throw new Error('이 논문을 찾을 수 없습니다.');
+  const targetKey = queueKey({kind, key});
   try {
-    return await patchItem(item, INTENT[kind](item, value));
+    const saved = await patchItem(item, INTENT[kind](item, value));
+    await dropQueued(row => queueKey(row) === targetKey);
+    return saved;
   } catch (error) {
     if (error.status === 412) {
       // Changed elsewhere since this phone last looked: take what is there now and mean the same thing.
       const fresh = await freshItem(key);
-      return await patchItem(fresh, INTENT[kind](fresh, value));
+      const saved = await patchItem(fresh, INTENT[kind](fresh, value));
+      await dropQueued(row => queueKey(row) === targetKey);
+      return saved;
     }
     if (error.offline || error.busy) {
       applyLocally(key, kind, value);
@@ -462,20 +502,47 @@ const writeTokenFor = () => {
   }
   return (Date.now().toString(16) + Math.random().toString(16).slice(2)).padEnd(32, '0').slice(0, 32);
 };
+function fallbackWriteToken(id) {
+  const s = String(id || 'w');
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9, h3 = 0x85ebca6b, h4 = 0xc2b2ae35;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (c * 31), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ (c + i * 17), 0x27d4eb2f) >>> 0;
+  }
+  return [h1, h2, h3, h4].map(n => n.toString(16).padStart(8, '0')).join('');
+}
 let holding = Promise.resolve();
 function holdWrite(write) {
-  holding = holding.then(async () => {
+  const id = write.id || newWriteId(write.kind, write.key);
+  const next = holding.then(async () => {
     const before = await heldWrites();
-    const incoming = {...write, at: Date.now(), id: write.id || newWriteId(write.kind, write.key)};
+    const incoming = {...write, at: Date.now(), id};
     const queue = mergeQueue(before, incoming).map(row => (row.id ? row : {...row, id: newWriteId(row.kind, row.key)}));
     const keepIds = new Set(queue.map(r => r.id));
-    const droppedIds = before.map(r => r.id).filter(id => id && !keepIds.has(id));
+    const droppedIds = before.map(r => r.id).filter(rowId => rowId && !keepIds.has(rowId));
     // Put updated/new rows first, then remove superseded ids — never clear the entire store.
     await DB.put('queue', queue);
     if (droppedIds.length) await DB.remove('queue', droppedIds).catch(() => {});
     paintHeld(queue.length);
-  }).catch(() => {});
-  return holding;
+    return id;
+  });
+  holding = next.catch(() => {});
+  return next.catch(() => id);
+}
+function dropQueued(predicate) {
+  const next = holding.then(async () => {
+    const before = await heldWrites();
+    const drop = before.filter(predicate).map(r => r.id).filter(Boolean);
+    if (!drop.length) return 0;
+    await DB.remove('queue', drop).catch(() => {});
+    paintHeld(Math.max(0, before.length - drop.length));
+    return drop.length;
+  });
+  holding = next.catch(() => {});
+  return next.catch(() => 0);
 }
 function paintHeld(n, {sending = false, retry = false} = {}) {
   const mark = $('held');
@@ -500,15 +567,24 @@ async function flushWrites({quiet = true} = {}) {
   paintHeld(queue.length, {sending: true});
   try {
     for (const write of queue) {
+      const isPost = write.kind === 'note' || write.kind === 'mark';
+      const token = isPost ? (write.token || fallbackWriteToken(write.id)) : '';
       try {
-        if (write.kind === 'note') await postNote(write.key, write.value);
+        if (write.kind === 'note') await postNote(write.key, write.value, {token});
         /* The marks a reader drew with no signal. A mark is posted as it was drawn; one taken off
            is taken off by its key — and one the server no longer has (404, or a version that has
            moved on) is already gone, which is what was wanted. */
-        else if (write.kind === 'mark') await postMark(write.value);
+        else if (write.kind === 'mark') {
+          const saved = await postMark(write.value, {token});
+          if (saved && paper.attachment && write.value && write.value.parentItem === paper.attachment.key) {
+            paper.localMarks = paper.localMarks.filter(row => row._queueId !== write.id);
+            keepMark(saved);
+          }
+        }
         else if (write.kind === 'unmark') await forgetMark(write.value);
         else if (write.kind === 'recolour') await repaintMark(write.value);
-        else {
+        else if (write.kind === 'comment') await patchMarkComment(write.value);
+        else if (INTENT[write.kind]) {
           const item = liveItem(write.key) || await freshItem(write.key);
           try { await patchItem(item, INTENT[write.kind](item, write.value)); }
           catch (error) {
@@ -516,15 +592,24 @@ async function flushWrites({quiet = true} = {}) {
             const fresh = await freshItem(write.key);
             await patchItem(fresh, INTENT[write.kind](fresh, write.value));
           }
+        } else {
+          throw Object.assign(new Error(String(write.kind || 'unknown')), {status: 400});
         }
         await DB.remove('queue', [write.id]);
         sent++;
       } catch (error) {
+        // Zotero replies 412 when a POST carries a Zotero-Write-Token it already accepted.
+        if (isPost && error.status === 412) {
+          await DB.remove('queue', [write.id]);
+          sent++;
+          continue;
+        }
         if (error.status === 403) { showKeyTrouble(); break; }   // keep offline work until write access is enabled
-        const permanent = error.status === 400 || error.status === 404 || error.status === 409 || error.status === 413;
-        if (!permanent || error.offline || error.busy) break;    // transient 5xx / 412 / offline: keep waiting
-        await DB.remove('queue', [write.id]);                    // permanently invalid item: drop so rest can flush
-        toast(T('보내지 못한 변경 하나를 버렸습니다 — {0}', error.message));
+        const status = Number(error.status) || 0;
+        const keepWaiting = Boolean(error.offline || error.busy || status === 412 || status >= 500);
+        if (keepWaiting) break;                                   // transient 5xx / 412 / offline: keep waiting
+        await DB.remove('queue', [write.id]);                     // permanently refused or malformed: drop so rest can flush
+        toast(T('보내지 못한 변경 하나를 버렸습니다 — {0}', error.message || ''));
       }
     }
   } finally {
@@ -572,27 +657,45 @@ async function repaintMark({key, version, colour} = {}) {
   return at(Number(row.version || 0));
 }
 
-async function postNote(key, text) {
+async function patchMarkComment({key, version, comment} = {}) {
+  if (!key) return null;
+  const at = async held => api(`/items/${key}`, {
+    method: 'PATCH', body: {annotationComment: String(comment ?? '')},
+    headers: {'If-Unmodified-Since-Version': String(Number(held) || 0)}
+  });
+  try { return await at(version); }
+  catch (error) {
+    if (error.status === 404) return null;
+    if (error.status !== 412) throw error;
+  }
+  const response = await api(`/items/${key}`);
+  const row = await response.json();
+  return at(Number(row.version || 0));
+}
+
+async function postNote(key, text, {token = ''} = {}) {
   // Trimmed, but the line breaks are the writer's: clean() would run the paragraphs together.
   const body = String(text ?? '').replace(/[ \t]+/g, ' ').replace(/[ \t]*\n/g, '\n').trim();
   if (!body) return null;
   const html = body.split(/\n{2,}/).map(p => `<p>${p.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]).replace(/\n/g, '<br>')}</p>`).join('');
   const response = await api('/items', {
     method: 'POST',
-    headers: {'Zotero-Write-Token': writeTokenFor()},
+    headers: {'Zotero-Write-Token': token || writeTokenFor()},
     body: [{itemType: 'note', parentItem: key, note: html, tags: []}]
   });
   const result = await response.json();
-  if (result.failed && Object.keys(result.failed).length) throw new Error('메모를 저장하지 못했습니다');
+  const failed = result.failed && Object.values(result.failed)[0];
+  if (failed) throw Object.assign(new Error('메모를 저장하지 못했습니다'), {status: Number(failed.code) || 400});
   return result;
 }
 
 async function addNote(item, text) {
+  const token = writeTokenFor();
   try {
-    return await postNote(item.key, text);
+    return await postNote(item.key, text, {token});
   } catch (error) {
     if (!error.offline && !error.busy) throw error;
-    await holdWrite({kind: 'note', key: item.key, value: text});
+    await holdWrite({kind: 'note', key: item.key, value: text, token});
     toast('신호가 없어 메모를 저장해 두었습니다. 연결되면 보냅니다');
     return null;
   }
@@ -4287,9 +4390,26 @@ const FILE_CAP = 250 * 1024 * 1024;   // what this phone keeps of other people's
 
 const dropbox = createDropbox({store: localStorage});
 const gdrive = createGoogleDrive({store: localStorage});
-const activeCloud = () => (dropbox.linked ? dropbox : gdrive.linked ? gdrive : null);
+const activeCloud = () => {
+  if (dropbox.linked && gdrive.linked) {
+    return localStorage.getItem(KEYS.audioCloud) === 'gdrive' ? gdrive : dropbox;
+  }
+  return dropbox.linked ? dropbox : gdrive.linked ? gdrive : null;
+};
 const cloudLinked = () => !!(dropbox.linked || gdrive.linked);
 const redirectUri = () => location.origin + location.pathname;
+
+const FILE_META_FLAG = 'np.files.meta.v1';
+async function allFileMeta() {
+  const meta = await DB.all('file_meta').catch(() => []);
+  if (meta.length || localStorage.getItem(FILE_META_FLAG) === '1') return meta;
+  // One-time migration from DB v5 ('files' without 'file_meta').
+  const legacy = await DB.all('files').catch(() => []);
+  const rows = legacy.map(r => ({key: r.key, size: r.size || (r.bytes && r.bytes.byteLength) || 0, at: r.at || 0}));
+  if (rows.length) await DB.put('file_meta', rows).catch(() => {});
+  try { localStorage.setItem(FILE_META_FLAG, '1'); } catch (_) {}
+  return rows;
+}
 
 let pdfjsPromise = null;
 function loadPdfjs() {
@@ -4306,26 +4426,38 @@ const PDF_ASSETS = {
 
 async function keepFile(key, bytes) {
   try {
-    await DB.put('files', [{key, bytes, size: bytes.byteLength, at: Date.now()}]);
-    const rows = await DB.all('files');
+    const now = Date.now(), size = bytes.byteLength;
+    const before = await allFileMeta();
+    await DB.put('files', [{key, bytes, size, at: now}]);
+    await DB.put('file_meta', [{key, size, at: now}]);
+    const rows = [...before.filter(row => row.key !== key), {key, size, at: now}];
     let total = rows.reduce((sum, row) => sum + (row.size || 0), 0);
     if (total <= FILE_CAP) return;
     // The oldest ones go first, and the one just fetched is never the one thrown away.
+    const drop = [];
     for (const row of rows.sort((a, b) => (a.at || 0) - (b.at || 0))) {
       if (total <= FILE_CAP || row.key === key) continue;
-      await DB.remove('files', [row.key]);
+      drop.push(row.key);
       total -= row.size || 0;
+    }
+    if (drop.length) {
+      await DB.remove('files', drop);
+      await DB.remove('file_meta', drop).catch(() => {});
     }
   } catch (_) {}
 }
 
-/* The file for a paper: from this phone, from Zotero, or from Dropbox — in that order. */
+/* The file for a paper: from this phone, from Zotero, or from cloud storage — in that order. */
 const fileCache = {
   async get(key) {
     const held = await DB.get('files', key);
     return held && held.bytes && held.bytes.byteLength ? held.bytes : null;
   },
-  touch(key) { DB.get('files', key).then(held => held && DB.put('files', [{...held, at: Date.now()}])).catch(() => {}); },
+  touch(key) {
+    DB.get('file_meta', key).then(m => {
+      if (m) return DB.put('file_meta', [{...m, at: Date.now()}]);
+    }).catch(() => {});
+  },
   put: keepFile
 };
 const fileBytes = (attachment, onStep) => paperFile({
@@ -4596,7 +4728,14 @@ async function openPaper(item, {at = 0} = {}) {
       /* Words held: the bar comes up under them. Nothing held: it goes away again. */
       onSelect: picked => { if (picked) drawMarkBar('picked', picked); else if (paper.mode === 'picked') hideMarkBar(); },
       /* A tap on a mark already made is about that mark. */
-      onMarkTap: (mark, hit) => { markTapped = Date.now(); drawMarkBar('made', {...hit, mark}); },
+      onMarkTap: (mark, hit) => {
+        markTapped = Date.now();
+        const localRow = !mark.key ? paper.localMarks.find(r => {
+          const p = markPlace(r);
+          return p && p.page === mark.page && p.text === mark.text && JSON.stringify(p.rects) === JSON.stringify(mark.rects);
+        }) : null;
+        drawMarkBar('made', {...hit, mark: localRow ? {...mark, localRow} : mark});
+      },
       /* A tap on an in-text Fig. / Table / Reference citation link opens the pinned figure or citation popover. */
       onLinkTap: (link) => { markTapped = Date.now(); handlePaperLinkTap(link); }
     });
@@ -4845,16 +4984,82 @@ function sayNoVoice(unindexed) {
   for (const id of ['paper-prev', 'paper-play', 'paper-next']) $(id).hidden = true;
 }
 
+/* Overlay unsent offline annotation writes (adds, deletes, recolours, memo edits) so reloading a
+   paper while still offline preserves every pending change. */
+export async function applyPendingMarks(attachmentKey = (paper.attachment && paper.attachment.key) || '') {
+  const queue = await heldWrites().catch(() => []);
+  if (!queue.length) return;
+  const unmarks = new Set();
+  const recolours = new Map();
+  const comments = new Map();
+  const queuedMarks = [];
+  for (const row of queue) {
+    if (row.kind === 'unmark' && row.value && row.value.key) unmarks.add(row.value.key);
+    else if (row.kind === 'recolour' && row.value && row.value.key && row.value.colour) recolours.set(row.value.key, row.value.colour);
+    else if (row.kind === 'comment' && row.value && row.value.key) comments.set(row.value.key, String(row.value.comment ?? ''));
+    else if (row.kind === 'mark' && row.value && attachmentKey && row.value.parentItem === attachmentKey) queuedMarks.push(row);
+  }
+  let changed = false;
+  if (paper.marks.length && (unmarks.size || recolours.size || comments.size)) {
+    const nextMarks = [];
+    for (const m of paper.marks) {
+      if (unmarks.has(m.key)) { changed = true; continue; }
+      let cur = m;
+      if (recolours.has(m.key) && cur.data?.annotationColor !== recolours.get(m.key)) {
+        cur = {...cur, data: {...cur.data, annotationColor: recolours.get(m.key)}};
+        changed = true;
+      }
+      if (comments.has(m.key) && (cur.data?.annotationComment ?? '') !== comments.get(m.key)) {
+        cur = {...cur, data: {...cur.data, annotationComment: comments.get(m.key)}};
+        changed = true;
+      }
+      nextMarks.push(cur);
+    }
+    paper.marks = nextMarks;
+  }
+  if (attachmentKey && queuedMarks.length) {
+    const haveIds = new Set(paper.localMarks.map(m => m._queueId).filter(Boolean));
+    const haveSorts = new Set([
+      ...paper.marks.map(m => m.data && m.data.annotationSortIndex),
+      ...paper.localMarks.map(m => m.data && m.data.annotationSortIndex)
+    ].filter(Boolean));
+    const added = [];
+    for (const row of queuedMarks) {
+      if (row.id && haveIds.has(row.id)) continue;
+      const si = row.value.annotationSortIndex;
+      if (si && haveSorts.has(si)) continue;
+      added.push(Object.assign(asItem(row.value), {_queueId: row.id}));
+      if (row.id) haveIds.add(row.id);
+      if (si) haveSorts.add(si);
+    }
+    if (added.length) {
+      paper.localMarks = [...paper.localMarks, ...added];
+      changed = true;
+    }
+  }
+  if (changed) syncPaperMarks();
+}
+
 /* The marks made in Zotero, laid over the page. Fetched only when the PDF screen did not come
    from the paper's own screen, which has them already. */
 async function loadMarks(item) {
-  if (paper.marks.length) return;
-  const response = await api(`/items/${item.key}/children?limit=100`);
-  const rows = await response.json();
-  const marks = rows.filter(row => row.data.itemType === 'annotation');
-  if (!marks.length || paper.item !== item) return;
-  paper.marks = marks;
-  syncPaperMarks();
+  const attKey = (paper.attachment && paper.attachment.key) || '';
+  if (paper.marks.length) {
+    await applyPendingMarks(attKey);
+    return;
+  }
+  try {
+    const response = await api(`/items/${item.key}/children?limit=100`);
+    const rows = await response.json();
+    const marks = rows.filter(row => row.data.itemType === 'annotation');
+    if (paper.item !== item) return;
+    if (marks.length) {
+      paper.marks = marks;
+      syncPaperMarks();
+    }
+  } finally {
+    if (paper.item === item) await applyPendingMarks((paper.attachment && paper.attachment.key) || attKey);
+  }
 }
 
 
@@ -5236,7 +5441,7 @@ function listenFromParagraph(page, text) {
   listen.player.play(idx);
 }
 
-async function saveMarkComment(key, comment) {
+export async function saveMarkComment(key, comment) {
   const held = paper.marks.find(row => row.key === key);
   if (!held) return;
   const next = {...held, data: {...held.data, annotationComment: comment}};
@@ -5249,8 +5454,14 @@ async function saveMarkComment(key, comment) {
     });
     const version = Number(response.headers.get('Last-Modified-Version') || held.version || 0);
     paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
+    await dropQueued(row => queueKey(row) === queueKey({kind: 'comment', key}));
     toast('메모를 저장했습니다');
   } catch (error) {
+    if (error.offline || error.busy) {
+      await holdWrite({kind: 'comment', key, value: {key, comment, version: held.version || 0}});
+      toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+      return;
+    }
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
     syncPaperMarks();
     toast(error.message);
@@ -5351,6 +5562,9 @@ function drawMarkBar(mode, info) {
       });
       const gone = el('button', {class: 'pill quiet bad', type: 'button', text: '지우기'}, tools);
       gone.addEventListener('click', () => dropMark());
+    } else if (info.mark.localRow && info.mark.localRow._queueId) {
+      const gone = el('button', {class: 'pill quiet bad', type: 'button', text: '지우기'}, tools);
+      gone.addEventListener('click', () => dropMark());
     }
   }
   /* The eight colours as dots, and a tap on one is the mark itself: on a phone, choosing a colour
@@ -5406,13 +5620,14 @@ export async function sendMark({attachment, picked, kind = 'highlight', colour =
     text: picked.text, pageIndex: picked.pageIndex, pageLabel: picked.pageLabel,
     rects: picked.rects, pageHeight: picked.pageHeight, offset: picked.offset
   });
-  try { return {body, saved: await postMark(body), held: false}; }
+  const token = writeTokenFor();
+  try { return {body, saved: await postMark(body, {token}), held: false, queueId: null}; }
   catch (error) {
     if (!error.offline && !error.busy) throw error;
     /* Held under its own name: two highlights on one paper are two highlights, and one must not
        write over the other while they wait. */
-    await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body});
-    return {body, saved: null, held: true};
+    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token});
+    return {body, saved: null, held: true, queueId};
   }
 }
 
@@ -5476,7 +5691,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
   syncPaperMarks();
   if (picked.spans) toast('이 쪽에 걸친 부분만 표시했습니다');
   try {
-    const {saved, held} = await sendMark({
+    const {saved, held, queueId} = await sendMark({
       attachment: (paper.attachment || {}).key,
       picked,
       kind: cleanKind,
@@ -5491,7 +5706,10 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
       keepMark(saved);
       if (clean(comment)) toast('메모를 저장했습니다');
     }
-    if (held) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+    if (held) {
+      if (queueId) tempItem._queueId = queueId;
+      toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+    }
   } catch (error) {
     paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
     unpaintMark();
@@ -5502,11 +5720,11 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
 
 /* Posted, and the item the server made out of it. A post is never sent twice: the server may have
    taken it even though the answer never arrived, and a second one would be a second highlight. */
-async function postMark(body) {
-  const response = await api('/items', {method: 'POST', headers: {'Zotero-Write-Token': writeTokenFor()}, body: [body]});
+async function postMark(body, {token = ''} = {}) {
+  const response = await api('/items', {method: 'POST', headers: {'Zotero-Write-Token': token || writeTokenFor()}, body: [body]});
   const result = await response.json();
   const failed = result.failed && Object.values(result.failed)[0];
-  if (failed) throw new Error(T('표시를 저장하지 못했습니다 — {0}', failed.message || ''));
+  if (failed) throw Object.assign(new Error(T('표시를 저장하지 못했습니다 — {0}', failed.message || '')), {status: Number(failed.code) || 400});
   const made = result.successful && Object.values(result.successful)[0];
   if (!made) return null;
   const version = Number(response.headers.get('Last-Modified-Version') || 0);
@@ -5806,6 +6024,46 @@ function updateArticleProgress(host) {
     }, 350);
   }
 }
+/* O(log N) binary search over vertically ordered article DOM nodes to avoid O(N) layout reads per frame. */
+export function lastTopAtOrAbove(nodes, eye) {
+  const n = nodes ? nodes.length : 0;
+  if (!n) return null;
+  let lo = 0, hi = n - 1, best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const node = nodes[mid];
+    const r = node && node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+    if (!r || !Number.isFinite(r.top)) return null;
+    if (r.top <= eye) { best = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return best >= 0 ? nodes[best] : null;
+}
+export function firstBottomAtOrBelow(nodes, edge) {
+  const n = nodes ? nodes.length : 0;
+  if (!n) return null;
+  let lo = 0, hi = n - 1, best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const node = nodes[mid];
+    const r = node && node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+    if (!r || !Number.isFinite(r.bottom)) return null;
+    if (r.bottom >= edge) { best = mid; hi = mid - 1; }
+    else lo = mid + 1;
+  }
+  return best >= 0 ? nodes[best] : null;
+}
+function visibleArticleNodes(nodes, hasCollapsed) {
+  if (!hasCollapsed) return nodes;
+  const out = [];
+  for (const node of nodes) {
+    const parent = node.parentElement;
+    const sec = parent && parent.classList && parent.classList.contains('art-sec-body') ? parent.parentElement : null;
+    if (sec && sec.classList && sec.classList.contains('art-collapsed')) continue;
+    out.push(node);
+  }
+  return out;
+}
 function updateArticlePageFromScroll() {
   if (artScrollWait || paper.viewMode !== 'read') return;
   artScrollWait = true;
@@ -5830,42 +6088,31 @@ function updateArticlePageFromScroll() {
     updateArticleProgress(host);
     const topEdge = host.getBoundingClientRect ? host.getBoundingClientRect().top : 0;
     const eye = topEdge + (host.clientHeight || 600) * 0.25;
-    let found = 1;
-    for (const node of host.querySelectorAll('[data-page]')) {
-      const r = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-      if (r && r.top <= eye) found = Number(node.dataset.page) || found;
-    }
+    const hasCollapsed = !!host.querySelector('.art-collapsed');
+    const pageHit = lastTopAtOrAbove(visibleArticleNodes(host.querySelectorAll('[data-page]'), hasCollapsed), eye);
+    const found = (pageHit && Number(pageHit.dataset.page)) || 1;
     if (found !== paper.articlePage) {
       paper.articlePage = found;
       reportPaperPage(found, paper.pages || (paper.article && paper.article.meta.pages) || 0);
       highlightNearStripFigures();
     }
-    let curSec = '';
-    for (const sec of host.querySelectorAll('.art-sec[data-sec-title]')) {
-      const r = sec.getBoundingClientRect ? sec.getBoundingClientRect() : null;
-      if (r && r.top <= eye) curSec = sec.dataset.secTitle || curSec;
-    }
+    const secHit = lastTopAtOrAbove(host.querySelectorAll('.art-sec[data-sec-title]'), eye);
+    const curSec = (secHit && secHit.dataset.secTitle) || '';
     if (curSec !== paper.activeSection) {
       paper.activeSection = curSec;
       const secBtn = $('paper-strip') && $('paper-strip').querySelector('.strip-sec');
       if (secBtn) secBtn.textContent = curSec || t('목차');
       syncOutlineCurrent();
     }
-    let curJump = '';
-    for (const anchor of host.querySelectorAll('[data-jump-anchor]')) {
-      const r = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
-      if (r && r.top <= eye) curJump = anchor.dataset.jumpAnchor || curJump;
-    }
+    const jumpHit = lastTopAtOrAbove(host.querySelectorAll('[data-jump-anchor]'), eye);
+    const curJump = (jumpHit && jumpHit.dataset.jumpAnchor) || '';
     if (curJump !== paper.activeJumpId) {
       paper.activeJumpId = curJump;
       syncActiveJumpUI();
     }
     if (paper.trOpen && Date.now() > paper.trSyncLock) {
-      let curTr = '';
-      for (const pNode of host.querySelectorAll('.art-p[data-tr-id]')) {
-        const r = pNode.getBoundingClientRect ? pNode.getBoundingClientRect() : null;
-        if (r && r.bottom >= topEdge + 12) { curTr = pNode.dataset.trId || ''; break; }
-      }
+      const trHit = firstBottomAtOrBelow(visibleArticleNodes(host.querySelectorAll('.art-p[data-tr-id]'), hasCollapsed), topEdge + 12);
+      const curTr = (trHit && trHit.dataset.trId) || '';
       if (curTr) {
         if (paper.trLayout === 'inline') translateAround(curTr, 3);
         else syncTrToBlock(curTr, {scrollPane: true});
@@ -6422,9 +6669,9 @@ function updateTrBlockUI(block) {
 
 async function translateBlockById(id, {force = false, signal = undefined} = {}) {
   const block = paper.trBlocks.find(b => b.id === id);
-  if (!block) return false;
-  if (!force && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return true; }
-  if (paper.trPending.has(block.hash)) return false;
+  if (!block) return 'skipped';
+  if (!force && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return 'skipped'; }
+  if (paper.trPending.has(block.hash)) return 'skipped';
   const ownerKey = paper.item && paper.item.key;
   paper.trPending.add(block.hash);
   paper.trFailed.delete(block.hash);
@@ -6435,7 +6682,7 @@ async function translateBlockById(id, {force = false, signal = undefined} = {}) 
       apiKey: localStorage.getItem(KEYS.trKey) || '',
       signal
     });
-    if (!paper.item || paper.item.key !== ownerKey) return false;
+    if (!paper.item || paper.item.key !== ownerKey) return 'skipped';
     paper.trPending.delete(block.hash);
     if (res && res.keyAuthError && !paper.trKeyWarned) {
       paper.trKeyWarned = true;
@@ -6453,8 +6700,8 @@ async function translateBlockById(id, {force = false, signal = undefined} = {}) 
     return false;
   } catch (err) {
     paper.trPending.delete(block.hash);
-    if (err && err.name === 'AbortError') { updateTrBlockUI(block); return false; }
-    if (!paper.item || paper.item.key !== ownerKey) return false;
+    if (err && err.name === 'AbortError') { updateTrBlockUI(block); return 'skipped'; }
+    if (!paper.item || paper.item.key !== ownerKey) return 'skipped';
     paper.trFailed.add(block.hash);
     updateTrBlockUI(block);
     if (err && err.status === 429) return 'rate_limited';
@@ -6500,6 +6747,7 @@ async function translateAllBlocks() {
         if (ctrl) { try { ctrl.abort(); } catch (_) {} }
         break;
       }
+      if (outcome === 'skipped') continue;
       failStreak = outcome === true ? 0 : failStreak + 1;
       if (failStreak >= 4) { hitLimit = true; break; }
       if (cursor < todo.length && paper.trAllBusy && (!ctrl || !ctrl.signal.aborted)) await pace(240);
@@ -7314,7 +7562,11 @@ function renderLightbox() {
 /* Taken off, and kept for later if there is no signal to take it off with. */
 export async function clearMark({key, version = 0} = {}) {
   if (!key) return {held: false, gone: false};
-  try { await deleteMark(key, version); return {held: false, gone: true}; }
+  try {
+    await deleteMark(key, version);
+    await dropQueued(row => (row.kind === 'unmark' || row.kind === 'recolour' || row.kind === 'comment') && row.key === key);
+    return {held: false, gone: true};
+  }
   catch (error) {
     if (!error.offline && !error.busy) throw error;
     await holdWrite({kind: 'unmark', key, value: {key, version}});
@@ -7322,14 +7574,21 @@ export async function clearMark({key, version = 0} = {}) {
   }
 }
 
-/* A mark this phone drew but never managed to send has no key; it is simply unpainted. */
+/* A mark this phone drew but never managed to send has no key; it is unpainted and, if queued, removed. */
 async function dropMark() {
   const hit = paper.tapped;
   if (!hit) return;
   const key = String(hit.mark.key || '');
   hideMarkBar();
   if (!key) {
-    if (hit.mark.localRow) paper.localMarks = paper.localMarks.filter(row => row !== hit.mark.localRow);
+    const local = hit.mark.localRow;
+    if (local) {
+      paper.localMarks = paper.localMarks.filter(row => row !== local);
+      if (local._queueId) {
+        await dropQueued(row => row.id === local._queueId);
+        toast('표시를 지웠습니다');
+      }
+    }
     unpaintMark();
     return;
   }
@@ -7371,6 +7630,7 @@ async function recolourMark(hex) {
     });
     const version = Number(response.headers.get('Last-Modified-Version') || held.version || 0);
     paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
+    await dropQueued(row => queueKey(row) === queueKey({kind: 'recolour', key}));
   } catch (error) {
     if (error.offline || error.busy) {
       await holdWrite({kind: 'recolour', key, value: {key, version: held.version || 0, colour: hex}});
@@ -7638,15 +7898,48 @@ function paintSettings() {
       keyInput.value = '';
       userRow.said.textContent = nextUser;
       if (switched) {
+        syncGen++;
+        if (listen.player) { try { listen.player.stop(); } catch (_) {} }
+        for (const sid of ['paper', 'listen', 'detail']) {
+          const sheet = $(sid);
+          if (sheet && !sheet.hidden) closeSheet(sid);
+        }
         account.version = 0;
         state.items = []; state.collections = [];
+        state.collection = ''; state.tag = ''; state.minRating = 0; state.bakedOnly = false;
+        state.q = ''; state.picking = false; state.picked = new Set();
+        bakedList = null; bakedNames = null; facts = null;
+        paper.marks = []; paper.localMarks = []; paper.item = null; paper.attachment = null;
+        listen.item = null;
+        const prefixes = [
+          KEYS.at, KEYS.bakedAt, KEYS.page, KEYS.of, KEYS.pct,
+          KEYS.seen, KEYS.draft, KEYS.meta, KEYS.artScroll
+        ];
+        const exactKeys = new Set([
+          KEYS.bakedKeys, KEYS.bakedOnly, KEYS.synced, KEYS.recent,
+          KEYS.last, KEYS.kind, KEYS.lastRead, KEYS.lastReadAt,
+          KEYS.lastListen, KEYS.lastListenAt, KEYS.colOpen, FILE_META_FLAG
+        ]);
+        try {
+          const lsKeys = typeof localStorage.length === 'number' && typeof localStorage.key === 'function'
+            ? Array.from({length: localStorage.length}, (_, i) => localStorage.key(i)).filter(Boolean)
+            : Object.keys(localStorage);
+          for (const k of lsKeys) {
+            if (exactKeys.has(k) || prefixes.some(p => k.startsWith(p))) localStorage.removeItem(k);
+          }
+        } catch (_) {}
         await Promise.all([
           DB.clear('items').catch(() => {}),
           DB.clear('collections').catch(() => {}),
           DB.clear('queue').catch(() => {}),
-          DB.clear('translations').catch(() => {})
+          DB.clear('translations').catch(() => {}),
+          DB.clear('files').catch(() => {}),
+          DB.clear('file_meta').catch(() => {}),
+          DB.clear('text').catch(() => {})
         ]);
+        try { localStorage.setItem(FILE_META_FLAG, '1'); } catch (_) {}
         paintHeld(0);
+        paintBakedBtn();
         render();
         sync({full: true});
       }
@@ -7756,6 +8049,28 @@ function paintSettings() {
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
   if (cloudLinked()) {
     setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
+    if (dropbox.linked && gdrive.linked) {
+      const curCloud = localStorage.getItem(KEYS.audioCloud) === 'gdrive' ? 'gdrive' : 'dropbox';
+      const acRow = setRow(store.card, t('음성 클라우드'), '').row;
+      const acSeg = el('nav', {class: 'seg small-seg', role: 'group', 'aria-label': t('음성 클라우드')}, acRow);
+      el('span', {class: 'ind', 'aria-hidden': 'true'}, acSeg);
+      for (const [id, label] of [['dropbox', 'Dropbox'], ['gdrive', 'Google Drive']]) {
+        const btn = el('button', {type: 'button', 'aria-pressed': String(id === curCloud), text: label}, acSeg);
+        btn.addEventListener('click', () => {
+          const now = localStorage.getItem(KEYS.audioCloud) === 'gdrive' ? 'gdrive' : 'dropbox';
+          if (id === now) return;
+          localStorage.setItem(KEYS.audioCloud, id);
+          for (const other of acSeg.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === btn));
+          slide(acSeg);
+          bakedList = null; bakedNames = null; facts = null;
+          paintBakedBtn();
+          toast('저장했습니다');
+          loadFacts().catch(() => {});
+          loadBaked({refresh: true}).catch(() => {});
+        });
+      }
+      requestAnimationFrame(() => slide(acSeg));
+    }
     const folderRow = setRow(store.card, t('음성 폴더'), audioFolder());
     folderRow.row.addEventListener('click', () => {
       if (folderRow.row.querySelector('input')) return;
@@ -7781,7 +8096,8 @@ function paintSettings() {
   }
   setRow(store.card, t('마지막 동기화'), whenSynced());
   setConfirmGo(store.card, t('PDF 비우기'), t('정말 비울까요? · 확인'), async () => {
-    await DB.clear('files').catch(() => {});
+    await Promise.all([DB.clear('files').catch(() => {}), DB.clear('file_meta').catch(() => {})]);
+    try { localStorage.setItem(FILE_META_FLAG, '1'); } catch (_) {}
     toast('받아 둔 PDF를 지웠습니다');
     paintSettings();
   });
@@ -7790,7 +8106,7 @@ function paintSettings() {
     closeSheet('settings');
     await sync({full: true});
   });
-  DB.all('files').then(rows => {
+  allFileMeta().then(rows => {
     const size = rows.reduce((sum, row) => sum + (row.size || 0), 0);
     files.said.textContent = `${T('{0}개', rows.length)} · ${(size / 1048576).toFixed(1)} MB`;
   }).catch(() => { files.said.textContent = t('알 수 없음'); });
@@ -7882,13 +8198,20 @@ function paintSettings() {
     const said = el('p', {class: 'msg', hidden: true}, carry.group);
     const shown = el('p', {class: 'set-note', hidden: true}, carry.group);
     setGo(carry.card, '키까지 함께 담기', () => {
-      carryKeys();
+      carryKeys({
+        onCleared: () => {
+          if (!said.isConnected || said.hidden) return;
+          said.className = 'msg';
+          said.textContent = t('보안을 위해 주소에서 키를 지웠습니다. 아직 추가하지 않았다면 다시 눌러 주세요.');
+        }
+      });
       localStorage.setItem(KEYS.scope, 'paired');
       said.hidden = false;
       said.className = 'msg good';
-      const cloudTag = dropbox.linked && gdrive.linked ? t(' (Dropbox·Google Drive 연결까지)')
+      const gdCarried = gdrive.hasRefresh;
+      const cloudTag = dropbox.linked && gdCarried ? t(' (Dropbox·Google Drive 연결까지)')
         : dropbox.linked ? t(' (Dropbox 연결까지)')
-        : gdrive.linked ? t(' (Google Drive 연결까지)') : '';
+        : gdCarried ? t(' (Google Drive 연결까지)') : '';
       said.innerHTML = T('주소에 담았습니다{0}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.', cloudTag);
     });
     // If the address will not carry it, one string will: copied here, pasted on the other side.
@@ -8114,12 +8437,14 @@ function openCollections() {
 /* Everything the home-screen app cannot see for itself, put into the address so that adding the
    icon from here carries it: iOS gives that app its own storage, and deleting the icon empties
    it. The Dropbox connection travels the same way. */
-let carryingCleanupArmed = false;
-function carryKeys() {
+let stopCarryCleanup = null;
+const CARRY_TTL_MS = 180000;
+function carryKeys({onCleared = null} = {}) {
   /* iOS opens a home-screen icon at the manifest's start_url when there is one, which would
      throw away everything the address is carrying. Dropping the manifest leaves the old iOS
      way — apple-touch-icon and apple-mobile-web-app-capable — which uses the address as it is. */
   try { document.querySelector('link[rel="manifest"]')?.remove(); } catch (_) {}
+  if (stopCarryCleanup) { stopCarryCleanup(); stopCarryCleanup = null; }
   const nonce = writeTokenFor().slice(0, 12);
   const dbExtra = dropbox.linked
     ? `&a=${encodeURIComponent(dropbox.appKey)}&d=${encodeURIComponent(localStorage.getItem('np.db.refresh') || '')}&b=${encodeURIComponent(dropbox.base)}`
@@ -8141,36 +8466,57 @@ function carryKeys() {
     history.replaceState(null, '', `${location.pathname}${location.search}#${payload}`);
     if (!String(location.hash || '').includes('k=')) location.hash = payload;
   } catch (_) { location.hash = payload; }
-  // Wipe secrets back out of Safari's address bar when the reader returns after Share -> Add to Home Screen.
-  if (!carryingCleanupArmed && typeof document !== 'undefined') {
-    carryingCleanupArmed = true;
-    const clearCarried = () => {
-      if (document.visibilityState !== 'visible') return;
-      carryingCleanupArmed = false;
-      document.removeEventListener('visibilitychange', clearCarried);
-      if (String(location.hash || '').includes('k=')) {
-        try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
-      }
-    };
-    document.addEventListener('visibilitychange', clearCarried);
-  }
+  // Wipe secrets back out of Safari's address bar on return, pagehide, or after 3 minutes.
+  let timer = null;
+  const disarm = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('pagehide', clearNow);
+  };
+  const clearNow = () => {
+    disarm();
+    stopCarryCleanup = null;
+    const had = String(location.hash || '').includes('k=');
+    if (had) {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
+      if (typeof onCleared === 'function') { try { onCleared(); } catch (_) {} }
+    }
+  };
+  const onVis = () => { if (document.visibilityState === 'visible') clearNow(); };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', clearNow);
+  timer = setTimeout(clearNow, CARRY_TTL_MS);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  stopCarryCleanup = disarm;
   return location.hash || `#${payload}`;
 }
 
 /* The card that offers to carry the key: only in Safari, only once the library is there. */
 function offerPairing() {
   if (!$('pair') || standalone() || !account.ready || localStorage.getItem(KEYS.scope) === 'paired') return;
+  const startCarry = () => {
+    carryKeys({
+      onCleared: () => {
+        const card = $('pair');
+        if (!card || card.hidden) return;
+        showCard({
+          html: '보안을 위해 주소에서 키를 지웠습니다. 아직 추가하지 않았다면 다시 눌러 주세요.',
+          label: '키까지 함께 담기',
+          run: startCarry,
+          dismiss: '닫기'
+        });
+      }
+    });
+    localStorage.setItem(KEYS.scope, 'paired');
+    showCard({
+      html: '주소에 키를 담았습니다. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 홈 화면 앱이 열릴 때 키가 자동으로 들어갑니다.',
+      label: '', run: null, dismiss: '닫기'
+    });
+  };
   showCard({
     html: '홈 화면에 추가하면 키를 다시 넣어야 합니다. <b>키까지 함께 담기</b>를 누른 뒤 공유 → 홈 화면에 추가를 하세요.',
     label: '키까지 함께 담기',
-    run: () => {
-      carryKeys();
-      localStorage.setItem(KEYS.scope, 'paired');
-      showCard({
-        html: '주소에 키를 담았습니다. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 홈 화면 앱이 열릴 때 키가 자동으로 들어갑니다.',
-        label: '', run: null, dismiss: '닫기'
-      });
-    }
+    run: startCarry
   });
 }
 

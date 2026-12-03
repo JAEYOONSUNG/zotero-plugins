@@ -670,4 +670,30 @@ test('Google Drive 보안·엣지케이스: state 없는 토큰 주입 거부, �
   // 5) Google Drive path containing a subfolder named "Dropbox" routes to gdrive, not dropbox
   const nested = linked('/Users/alice/Library/CloudStorage/GoogleDrive-a@b.com/My Drive/Dropbox backup/x.pdf');
   assert.equal(fileSource(nested, BASE).kind, 'gdrive');
+
+  // 6) Mirror case (P2-7): Dropbox path containing "Google Drive" / "My Drive" subfolder routes to dropbox
+  const dbWithGd = linked('/Users/alice/Dropbox/Google Drive backup/My Drive/a.pdf');
+  assert.equal(fileSource(dbWithGd, BASE).kind, 'dropbox');
+  const dbCloud = linked('/Users/alice/Library/CloudStorage/Dropbox/My Drive archive/b.pdf');
+  assert.equal(fileSource(dbCloud, BASE).kind, 'dropbox');
+
+  // 7) Refresh-token 400 invalid_grant marks Drive expired instead of silently forgetting (P2-6)
+  const rfStore = fakeStore({
+    'np.gd.client': 'CID',
+    'np.gd.secret': 'CSEC',
+    'np.gd.refresh': 'DEAD_REFRESH',
+    'np.gd.access': 'OLD_ACCESS',
+    'np.gd.until': '0'
+  });
+  const rfGd = F.createGoogleDrive({
+    store: rfStore,
+    fetchImpl: async url => {
+      assert.match(String(url), /oauth2\.googleapis\.com\/token/);
+      return new Response(JSON.stringify({error: 'invalid_grant'}), {status: 400});
+    }
+  });
+  await assert.rejects(() => rfGd.list('/Zotero'), err => err.need === 'gdrive' && err.expired === true);
+  assert.equal(rfGd.linked, false);
+  assert.equal(rfGd.hasRefresh, false);
+  assert.equal(rfGd.expired, true, 'revoked refresh token preserves expired=true for reconnect CTA');
 });

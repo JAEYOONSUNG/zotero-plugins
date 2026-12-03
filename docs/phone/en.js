@@ -531,5 +531,8 @@ export default {
   'Dropbox 연결이 취소되었습니다': 'Dropbox sign-in was cancelled',
   'Dropbox에 연결되었습니다': 'Connected to Dropbox',
   'AI 번역 키가 거부되어 무료 자동 번역으로 전환했습니다': 'AI translation key was refused; switched to free auto-translate',
-  '번역 요청 한도에 도달해 전체 번역을 잠시 멈췄습니다': 'Translation rate limit reached; paused batch translate'
+  '번역 요청 한도에 도달해 전체 번역을 잠시 멈췄습니다': 'Translation rate limit reached; paused batch translate',
+  '음성 클라우드': 'Audio cloud',
+  '보안을 위해 주소에서 키를 지웠습니다. 아직 추가하지 않았다면 다시 눌러 주세요.':
+    'Cleared the key from the address bar for safety. Tap again if you haven’t added the icon yet.'
 };

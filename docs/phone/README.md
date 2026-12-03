@@ -46,9 +46,9 @@ On iOS, a Home Screen web app has its own storage separate from Safari. To carry
 
 1. In Safari, open **Settings** (bottom-right gear) → **Home Screen app** → tap **Carry the key too**.
 2. Tap Safari's **Share** button → **Add to Home Screen** (appears as **Zotero Link**).
-3. On first launch (when the Home Screen app has no saved account yet), it imports your Zotero key (plus Dropbox / offline Google Drive credentials) once using a one-time nonce and immediately strips them from the address bar — later key changes in Settings are never overwritten by the saved icon URL. Returning to Safari after adding the icon also clears the `#k=...` fragment automatically.
+3. On first launch (when the Home Screen app has no saved account yet), it imports your Zotero key (plus Dropbox and offline refresh-enabled Google Drive credentials) and immediately strips `#k=...` from the address bar — once an account is stored, a saved icon URL never overwrites it (and malformed `#k=...` hashes are stripped too). In Safari, `#k=...` is automatically cleared when you return to the tab, leave the page (`pagehide`), or after **3 minutes**, updating the card to tell you if you need to tap again.
 
-> **Important when sharing the link:** **Carry the key too** embeds `#k=...` (your private key and long-lived tokens; short-lived 1-hour Drive access tokens are omitted) in Safari's address bar until you return or reload. When sharing Zotero Link with colleagues, **always copy only the clean base URL** (`https://jaeyoonsung.github.io/zotero-plugins/phone/`) with nothing after `#`.
+> **Important when sharing the link:** **Carry the key too** temporarily embeds `#k=...` (your private key and long-lived refresh tokens; short-lived 1-hour Drive access tokens are omitted) in Safari's address bar until you return, leave the page, or 3 minutes pass. When sharing Zotero Link with colleagues, **always copy only the clean base URL** (`https://jaeyoonsung.github.io/zotero-plugins/phone/`) with nothing after `#`.
 
 ---
 
@@ -61,7 +61,7 @@ Where your PDFs live determines whether you need a cloud connection:
 | **Zotero Cloud storage** (`imported_file` / `imported_url`) | **None.** PDFs download directly through your Zotero API key. |
 | **Linked files in Dropbox** (ZotMoov, Attanger, ZotFile) | Connect **Dropbox** in **Settings → Dropbox — original PDFs**. |
 | **Linked files in Google Drive** (ZotMoov, Attanger, ZotFile) | Connect **Google Drive** in **Settings → Google Drive — original PDFs**. |
-| **Both Dropbox and Google Drive** | Connect both — full paths route automatically, and missing relative files fall back to the other cloud. |
+| **Both Dropbox and Google Drive** | Connect both — full paths route by whichever root marker appears first, missing relative files fall back to the other cloud, and **Settings → Library → Audio cloud** chooses which cloud serves pre-baked audio & library facts. |
 
 | Zotero & Translation settings | Dropbox & Google Drive settings |
 | :---: | :---: |
