@@ -1,11 +1,12 @@
-# Zotero plugins: ZotPoP and Style Custom
+# Zotero plugins: ZotPoP, Style Custom & Zotero Link
 
-Two plugins kept in one repository and installed separately. ZotPoP: Zotero 7–9. Style Custom: Zotero 9 (9.0–9.*).
+Two desktop plugins and one companion mobile web app kept in one repository and used independently. ZotPoP: Zotero 7–9. Style Custom: Zotero 9 (9.0–9.*). Zotero Link: any modern phone, tablet, or desktop browser (zero server, add to Home Screen).
 
-| Plugin | What it does | Latest |
+| Tool | What it does | Latest / Link |
 |---|---|---|
 | **ZotPoP** | Search and import. Find papers by author, journal, title, keywords and years across several indexes, read citation counts and h-index-style metrics while you choose, and add the papers to your library. | [zotpop-0.58.1.xpi](https://github.com/JAEYOONSUNG/zotero-plugins/releases/download/zotpop-v0.58.1/zotpop-0.58.1.xpi) |
 | **Style Custom** | A research workbench inside Zotero: your library, related papers, author tracking, journal metrics, annotations and notes, a citation graph and reading progress in one panel, plus journal-metric, citation, reading-time and journal-mark columns in the item list. | [style-custom-0.59.51.xpi](https://github.com/JAEYOONSUNG/zotero-plugins/releases/download/style-custom-v0.59.51/style-custom-0.59.51.xpi) |
+| **Zotero Link** | Companion mobile web app (PWA). Browse your Zotero library, read reflowed articles or original PDFs (Zotero Cloud, Dropbox, or Google Drive), highlight/underline in 8 Zotero colours, view split-screen bilingual translations, and listen aloud with driving mode or Mac-baked audiobooks. | [Open Zotero Link](https://jaeyoonsung.github.io/zotero-plugins/phone/) · [Guide](docs/phone/README.md) |
 
 ![The Zotero item list with Style Custom's columns: impact factor, citation count with a bar, reading status, the journal in its own colour, rating, reading time, file kinds, and the corresponding institution with its tier and flag](docs/images/library-columns.png)
 
@@ -141,6 +142,31 @@ Runs only when `extensions.style-custom.selfCheck` is set (it then clears itself
 
 ---
 
+## Zotero Link (Mobile Web App)
+
+An installable web app (**<https://jaeyoonsung.github.io/zotero-plugins/phone/>**) for reading, highlighting, translating, and listening to your Zotero library on iPhone, iPad, Android, or desktop — **with no app store and no backend server**. Full documentation is in **[docs/phone/README.md](docs/phone/README.md)**.
+
+**Anyone can use the same link independently.** GitHub Pages serves only the empty static app; every API key, OAuth token, paper record, PDF, and translation stays strictly in each user's own phone storage (`localStorage` / `IndexedDB`) and talks directly to `api.zotero.org` (and, for linked files, your own Dropbox or Google Drive).
+
+| Library | Article reader & highlights | Split-view translation |
+| :---: | :---: | :---: |
+| <img src="docs/images/zoterolink-library.png" alt="Zotero Link library screen" width="240"> | <img src="docs/images/zoterolink-read-marks.png" alt="Mobile article reader with highlight and 8-colour Zotero annotation bar" width="240"> | <img src="docs/images/zoterolink-translate-stack.png" alt="Top/Bottom split-view translation on a phone" width="240"> |
+
+![Side-by-side split-view translation on an iPad](docs/images/zoterolink-translate-ipad.png)
+
+### Key features
+
+- **One-step Zotero setup**: create a private key at [zotero.org/settings/keys/new](https://www.zotero.org/settings/keys/new) with **Allow library access**, **Allow notes access**, and **Allow write access** enabled (leave Group permissions as `None`). Paste the key alone — your numeric User ID is detected automatically. Live **Read & write** status and inline key editing live in **Settings → Zotero**.
+- **Zotero Cloud, Dropbox & Google Drive**: PDFs stored in Zotero Cloud open immediately with no extra setup. Linked-file libraries (ZotMoov / Attanger / ZotFile) connect directly from the phone to **Dropbox** (PKCE) and/or **Google Drive** (zero-secret token flow or optional Client Secret for automatic offline refresh), with automatic fallback if both are connected.
+- **Mobile article reader & original PDF**: toggle between reflowed single-column reading (`Read`) and full `pdf.js` pages (`PDF`), complete with figure/table/reference/outline navigation, Light/Dark/Night/Sepia themes, and offline PDF caching.
+- **Native Zotero highlights & underlines**: draw highlights, underlines, and memos in all 8 Zotero colours in **both** `Read` and `PDF` modes. Annotations sync back to desktop Zotero automatically in standard PDF coordinates and queue safely when offline.
+- **Split-view bilingual translation**: switch between **Top / Bottom** (draggable divider with snap detents, default on phones), **Side by side** (default on iPads), and **By paragraph** interleaved cards. Automatically reuses saved Zotero desktop translation notes offline, includes zero-setup free auto-translation with scientific term protection (`Fig. 2A`, `Table S1`, `[1–5]`), and supports optional **Gemini** (`AIza…`) or **OpenAI** (`sk-…`) API keys.
+- **Read aloud, driving mode & Mac-baked audiobooks**: strips boilerplate, running heads, captions, references, and inline citation numbers before speaking; includes Driving Mode (`mediaSession` car/lock-screen controls) and streams pre-rendered Supertonic `.m4b` audiobooks (+ `library.json` journal metrics) from Dropbox or Google Drive.
+- **English & Korean UI**: matches your device language automatically or switches in **Settings → App → Language**.
+- **Add to iOS Home Screen**: in Safari open **Settings → Home Screen app → Carry the key too**, then **Share → Add to Home Screen** (installs as **Zotero Link**). *Never share a URL with `#k=...` appended — always share the clean base address `https://jaeyoonsung.github.io/zotero-plugins/phone/`.*
+
+---
+
 ## Data sources
 
 | Source | Used for |
@@ -158,6 +184,9 @@ Runs only when `extensions.style-custom.selfCheck` is set (it then clears itself
 | Bluesky, Hacker News, Wikipedia (public search) | A paper's reception, asked only when you open it |
 | Altmetric | Attention counts (your own key, optional) |
 | Translate for Zotero (if installed) | Abstract translation in ZotPoP, through the service you set up there |
+| Zotero Web API v3 (`api.zotero.org`) | Zotero Link mobile library sync, PDF downloads (Zotero Cloud), annotations, notes, and key-permission check |
+| Dropbox API / Google Drive API v3 | Optional direct-from-phone access to linked-file PDFs, Mac-baked `.m4b` audiobooks, and `library.json` in Zotero Link |
+| Google Translate / MyMemory / optional Gemini or OpenAI API | Split-view paper translation in Zotero Link (all called directly from the browser; saved Zotero translation notes are reused offline first) |
 
 API keys are sent only to the service they belong to. The contact email goes only to the services named in the table at the top (Crossref, OpenAlex, PubMed, Unpaywall). Both are sent only if you entered them yourself.
 
@@ -167,13 +196,14 @@ API keys are sent only to the service they belong to. The contact email goes onl
 # tests, in each directory
 node --test --test-force-exit test/*.test.mjs
 cd zotero-style-custom && node --test --test-force-exit test/*.test.mjs
+node --test docs/phone/test/*.test.mjs
 
 # build
 sh scripts/build.sh                                   # build/zotpop-<version>.xpi
 cd zotero-style-custom && python3 scripts/build.py    # build/style-custom-<version>.xpi
 ```
 
-Style Custom's reference is [zotero-style-custom/README.md](zotero-style-custom/README.md). Every improvement round of Style Custom is recorded in [zotero-style-custom/docs/improvement-rounds.json](zotero-style-custom/docs/improvement-rounds.json).
+Style Custom's reference is [zotero-style-custom/README.md](zotero-style-custom/README.md), and Zotero Link's full mobile guide is [docs/phone/README.md](docs/phone/README.md). Every improvement round of Style Custom is recorded in [zotero-style-custom/docs/improvement-rounds.json](zotero-style-custom/docs/improvement-rounds.json).
 
 ## Licence
 
