@@ -5424,3 +5424,78 @@ test('v49 structural improvements: file_meta mirror, O(log N) scroll binary sear
   assert.deepEqual(syncedKeys, ['NEW1'], 'P1-3: stale sync dropped and new account full sync populated clean library');
   assert.equal(open.storage.get('np.version'), '7', 'P1-3: version reflects new account, not old in-flight sync');
 });
+
+test('v50 auth durability: IndexedDB backup/restore, storage.persist, Keychain form attributes, standalone key copy, and non-premature carryKeys wipe', async () => {
+  let persistCalls = 0;
+  let copied = '';
+  const open = await boot({
+    stored: {
+      'np.user': '16265664',
+      'np.key': 'zotkey123456789012345678',
+      'np.db.app': 'DBAPP',
+      'np.db.refresh': 'DBREF',
+      'np.db.base': '/Zotero'
+    },
+    nav: {
+      standalone: true,
+      storage: {persist: async () => { persistCalls++; return true; }},
+      clipboard: {writeText: async text => { copied = text; }}
+    }
+  });
+  await open.settle(15);
+  assert.ok(persistCalls >= 1, 'requests navigator.storage.persist() when signed in');
+  const authRow = open.window.indexedDB._stores.get('auth').get('session');
+  assert.equal(authRow.data['np.user'], '16265664');
+  assert.equal(authRow.data['np.key'], 'zotkey123456789012345678');
+  assert.equal(authRow.data['np.db.refresh'], 'DBREF');
+
+  // If iOS clears localStorage while IndexedDB survives, restoreAuth recovers session transparently
+  open.storage.clear();
+  const {restoreAuth} = await import(new URL(`../app.js?boot=${boots}`, here));
+  assert.equal(await restoreAuth(), true);
+  assert.equal(open.storage.get('np.user'), '16265664');
+  assert.equal(open.storage.get('np.key'), 'zotkey123456789012345678');
+  assert.equal(open.storage.get('np.db.refresh'), 'DBREF');
+
+  // Standalone Home Screen app exposes 키 복사 so keys can always be backed up
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  const copyBtn = [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '키 복사');
+  assert.ok(copyBtn, 'standalone Home Screen settings provides Copy key button');
+  copyBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(5);
+  assert.equal(copied, '16265664:zotkey123456789012345678');
+
+  // Setup screen exposes standard password-manager / iCloud Keychain form fields
+  const form = open.document.getElementById('setup-form');
+  assert.equal(form.tagName, 'FORM');
+  assert.equal(open.document.getElementById('setup-user').getAttribute('autocomplete'), 'username');
+  assert.equal(open.document.getElementById('setup-key').getAttribute('autocomplete'), 'current-password');
+
+  // Safari carryKeys keeps #k= across visibilitychange and wipes via manual button
+  const safari = await boot({stored: {'np.user': '16265664', 'np.key': 'zotkey123456789012345678'}});
+  await safari.settle(10);
+  safari.document.getElementById('btn-settings-main').dispatchEvent(new safari.window.Event('click'));
+  await safari.settle(10);
+  const carryBtn = [...safari.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === '키까지 함께 담기');
+  carryBtn.dispatchEvent(new safari.window.Event('click'));
+  await safari.settle(5);
+  assert.match(safari.location.hash, /k=zotkey123456789012345678/);
+  Object.defineProperty(safari.document, 'visibilityState', {value: 'visible', configurable: true});
+  safari.document.dispatchEvent(new safari.window.Event('visibilitychange'));
+  await safari.settle(5);
+  assert.match(safari.location.hash, /k=zotkey123456789012345678/, 'does not wipe carried key prematurely on visibilitychange');
+  const wipeBtn = [...safari.document.querySelectorAll('#settings-body button')].find(b => b.textContent === '주소에서 키 지우기');
+  assert.ok(wipeBtn, 'provides explicit Clear key from address button');
+  wipeBtn.dispatchEvent(new safari.window.Event('click'));
+  await safari.settle(5);
+  assert.equal(safari.location.hash, '', 'manual button clears #k= immediately');
+
+  // Saved Home Screen icon with same nonce can still self-heal when np.key was wiped
+  const healed = await boot({
+    stored: {'np.paired.n': 'abcdef123456'},
+    hash: '#k=zotkey123456789012345678&u=16265664&n=abcdef123456'
+  });
+  await healed.settle(10);
+  assert.equal(healed.storage.get('np.key'), 'zotkey123456789012345678', 'self-heals when localStorage lost np.key');
+});

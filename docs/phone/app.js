@@ -35,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v49';
+export const BUILD = 'nonmun-v50';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -95,7 +95,7 @@ function toast(text, {undo = null} = {}) {
 const DB = (() => {
   let open = null;
   const ready = () => open || (open = new Promise((resolve, reject) => {
-    const req = indexedDB.open('nonmun', 6);
+    const req = indexedDB.open('nonmun', 7);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', {keyPath: 'key'});
@@ -110,6 +110,8 @@ const DB = (() => {
       if (!db.objectStoreNames.contains('queue')) db.createObjectStore('queue', {keyPath: 'id'});
       // Paragraph translations cached per paper so reopening works offline with zero extra calls.
       if (!db.objectStoreNames.contains('translations')) db.createObjectStore('translations', {keyPath: 'key'});
+      // Redundant credential mirror so localStorage-only eviction on iOS silently recovers the session.
+      if (!db.objectStoreNames.contains('auth')) db.createObjectStore('auth', {keyPath: 'key'});
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -151,9 +153,8 @@ function takeKeyFromLink() {
     try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
   };
   if (!/^\d+$/.test(user) || !VALID_ZOTERO_KEY.test(key)) { wipe(); return false; }
-  // Never silently overwrite an already-configured account or replay a previously imported Home Screen link.
+  // Never silently overwrite an already-configured account; if localStorage was wiped, allow the saved Home Screen icon to self-heal.
   if (localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key)) { wipe(); return false; }
-  if (nonce && localStorage.getItem('np.paired.n') === nonce) { wipe(); return false; }
   localStorage.setItem(KEYS.user, user);
   localStorage.setItem(KEYS.key, key);
   if (nonce) localStorage.setItem('np.paired.n', nonce);
@@ -166,8 +167,56 @@ function takeKeyFromLink() {
     const value = clean(params.get(from));
     if (value) localStorage.setItem(to, value);
   }
+  backupAuth();
   wipe();
   return true;
+}
+
+const AUTH_BACKUP_KEYS = [
+  KEYS.user, KEYS.key, KEYS.trKey, KEYS.audioCloud,
+  'np.db.app', 'np.db.refresh', 'np.db.base',
+  'np.gd.client', 'np.gd.secret', 'np.gd.refresh', 'np.gd.base', 'np.gd.hint'
+];
+function backupAuth() {
+  try {
+    const user = localStorage.getItem(KEYS.user) || '';
+    const key = localStorage.getItem(KEYS.key) || '';
+    if (!user || !key) return Promise.resolve();
+    const data = {};
+    for (const name of AUTH_BACKUP_KEYS) {
+      const value = localStorage.getItem(name);
+      if (value) data[name] = value;
+    }
+    return DB.put('auth', [{key: 'session', data, at: Date.now()}]).catch(() => {});
+  } catch (_) { return Promise.resolve(); }
+}
+export async function restoreAuth() {
+  try {
+    let guard = null;
+    const row = await Promise.race([
+      DB.get('auth', 'session').catch(() => null),
+      new Promise(resolve => {
+        guard = setTimeout(() => resolve(null), 1200);
+        if (guard && typeof guard.unref === 'function') guard.unref();
+      })
+    ]);
+    if (guard) clearTimeout(guard);
+    const data = row && row.data;
+    if (!data || !/^\d+$/.test(String(data[KEYS.user] || '')) || !VALID_ZOTERO_KEY.test(String(data[KEYS.key] || ''))) {
+      return false;
+    }
+    for (const name of AUTH_BACKUP_KEYS) {
+      if (data[name] && !localStorage.getItem(name)) localStorage.setItem(name, String(data[name]));
+    }
+    return !!(localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key));
+  } catch (_) { return false; }
+}
+function requestPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch (_) {}
 }
 
 const account = {
@@ -175,7 +224,12 @@ const account = {
   get key() { return localStorage.getItem(KEYS.key) || ''; },
   get version() { return Number(localStorage.getItem(KEYS.ver) || 0); },
   set version(v) { localStorage.setItem(KEYS.ver, String(v)); },
-  save(user, key) { localStorage.setItem(KEYS.user, user); localStorage.setItem(KEYS.key, key); },
+  save(user, key) {
+    localStorage.setItem(KEYS.user, user);
+    localStorage.setItem(KEYS.key, key);
+    backupAuth();
+    requestPersistentStorage();
+  },
   get ready() { return !!(this.user && this.key); }
 };
 
@@ -7967,6 +8021,7 @@ function paintSettings() {
     const val = clean(trInput.value);
     if (!val) {
       localStorage.removeItem(KEYS.trKey);
+      backupAuth();
       toast('번역 키를 비웠습니다');
       paintSettings();
       return;
@@ -7976,6 +8031,7 @@ function paintSettings() {
       return;
     }
     localStorage.setItem(KEYS.trKey, val);
+    backupAuth();
     toast('번역 키를 저장했습니다');
     paintSettings();
   });
@@ -8129,10 +8185,12 @@ function paintSettings() {
   setGo(drop.card, t('폴더만 저장'), () => {
     dropbox.appKey = appInput.value;
     dropbox.base = baseInput.value || DEFAULT_BASE;
+    backupAuth();
     toast('저장했습니다');
   });
   if (dropbox.linked) setConfirmGo(drop.card, t('연결 끊기'), t('Dropbox 연결을 끊을까요? · 확인'), () => {
     dropbox.forget();
+    backupAuth();
     bakedList = null; bakedNames = null; facts = null;
     paintBakedBtn();
     toast('Dropbox 연결을 끊었습니다');
@@ -8170,10 +8228,12 @@ function paintSettings() {
     gdrive.clientId = gdClientInput.value;
     gdrive.clientSecret = gdSecretInput.value;
     gdrive.base = gdBaseInput.value || DEFAULT_GDRIVE_BASE;
+    backupAuth();
     toast('저장했습니다');
   });
   if (gdrive.linked || gdrive.expired) setConfirmGo(gd.card, t('Google Drive 연결 끊기'), t('Google Drive 연결을 끊을까요? · 확인'), () => {
     gdrive.forget();
+    backupAuth();
     bakedList = null; bakedNames = null; facts = null;
     paintBakedBtn();
     toast('Google Drive 연결을 끊었습니다');
@@ -8190,13 +8250,28 @@ function paintSettings() {
   /* The home-screen app has its own storage, and deleting the icon empties it. This puts the
      keys back into the address so adding the icon again carries them, however often that happens. */
   const carry = setGroup(body, t('홈 화면 앱'));
+  const shown = el('p', {class: 'set-note', hidden: true});
+  const addCopyKey = () => setGo(carry.card, t('키 복사'), async () => {
+    const both = `${account.user}:${account.key}`;
+    try {
+      await navigator.clipboard.writeText(both);
+      toast('복사했습니다. 홈 화면 앱 첫 화면에서 붙여넣기를 누르세요');
+    } catch (_) {
+      shown.hidden = false;
+      shown.textContent = '';
+      shown.appendChild(document.createTextNode(t('길게 눌러 복사하세요: ')));
+      el('code', {text: both}, shown);
+    }
+  });
   if (standalone()) {
     setRow(carry.card, t('지금'), t('홈 화면 앱'));
+    addCopyKey();
+    carry.group.appendChild(shown);
     setNote(carry.group, t('키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.'));
   } else {
     setRow(carry.card, t('지금'), 'Safari');
     const said = el('p', {class: 'msg', hidden: true}, carry.group);
-    const shown = el('p', {class: 'set-note', hidden: true}, carry.group);
+    carry.group.appendChild(shown);
     setGo(carry.card, '키까지 함께 담기', () => {
       carryKeys({
         onCleared: () => {
@@ -8213,20 +8288,12 @@ function paintSettings() {
         : dropbox.linked ? t(' (Dropbox 연결까지)')
         : gdCarried ? t(' (Google Drive 연결까지)') : '';
       said.innerHTML = T('주소에 담았습니다{0}. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 먼저 홈 화면의 옛 아이콘은 지워 주세요.', cloudTag);
+      said.appendChild(document.createTextNode(' '));
+      const wipeBtn = el('button', {class: 'pill quiet', type: 'button', text: '주소에서 키 지우기'}, said);
+      wipeBtn.addEventListener('click', () => { if (clearCarriedNow) clearCarriedNow(); });
     });
     // If the address will not carry it, one string will: copied here, pasted on the other side.
-    setGo(carry.card, t('키 복사'), async () => {
-      const both = `${account.user}:${account.key}`;
-      try {
-        await navigator.clipboard.writeText(both);
-        toast('복사했습니다. 홈 화면 앱 첫 화면에서 붙여넣기를 누르세요');
-      } catch (_) {
-        shown.hidden = false;
-        shown.textContent = '';
-        shown.appendChild(document.createTextNode(t('길게 눌러 복사하세요: ')));
-        el('code', {text: both}, shown);
-      }
-    });
+    addCopyKey();
     setNote(carry.group, t('홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 클라우드 연결이 주소에 담기고, 그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.'));
   }
 }
@@ -8438,7 +8505,8 @@ function openCollections() {
    icon from here carries it: iOS gives that app its own storage, and deleting the icon empties
    it. The Dropbox connection travels the same way. */
 let stopCarryCleanup = null;
-const CARRY_TTL_MS = 180000;
+let clearCarriedNow = null;
+const CARRY_TTL_MS = 600000;
 function carryKeys({onCleared = null} = {}) {
   /* iOS opens a home-screen icon at the manifest's start_url when there is one, which would
      throw away everything the address is carrying. Dropping the manifest leaves the old iOS
@@ -8466,12 +8534,13 @@ function carryKeys({onCleared = null} = {}) {
     history.replaceState(null, '', `${location.pathname}${location.search}#${payload}`);
     if (!String(location.hash || '').includes('k=')) location.hash = payload;
   } catch (_) { location.hash = payload; }
-  // Wipe secrets back out of Safari's address bar on return, pagehide, or after 3 minutes.
+  // Avoid wiping on visibilitychange (briefly switching apps or locking screen mid-share strips #k= too early).
+  // Wipe on explicit button press, pagehide, or after 10 minutes.
   let timer = null;
   const disarm = () => {
     if (timer) { clearTimeout(timer); timer = null; }
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('pagehide', clearNow);
+    if (clearCarriedNow === clearNow) clearCarriedNow = null;
   };
   const clearNow = () => {
     disarm();
@@ -8482,8 +8551,7 @@ function carryKeys({onCleared = null} = {}) {
       if (typeof onCleared === 'function') { try { onCleared(); } catch (_) {} }
     }
   };
-  const onVis = () => { if (document.visibilityState === 'visible') clearNow(); };
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+  clearCarriedNow = clearNow;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('pagehide', clearNow);
   timer = setTimeout(clearNow, CARRY_TTL_MS);
   if (timer && typeof timer.unref === 'function') timer.unref();
@@ -9521,16 +9589,20 @@ function wire() {
     if (paper.viewer) paper.viewer.resize();
     syncActiveJumpUI();
   });
-  $('setup-go').addEventListener('click', async () => {
-    let user = clean($('setup-user').value), key = clean($('setup-key').value);
-    const msg = $('setup-msg');
-    msg.hidden = false; msg.className = 'msg'; msg.textContent = t('확인 중…');
-    if (!VALID_ZOTERO_KEY.test(key)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
-    const perm = await checkKeyAccess(key);
-    if (perm && !perm.valid) { msg.className = 'msg bad'; msg.textContent = t('유효하지 않은 키입니다.'); return; }
-    if (perm && perm.userID) { user = perm.userID; $('setup-user').value = user; }
-    if (!/^\d+$/.test(user)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
+  let setupBusy = false;
+  const runSetup = async event => {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    if (setupBusy) return;
+    setupBusy = true;
     try {
+      let user = clean($('setup-user').value), key = clean($('setup-key').value);
+      const msg = $('setup-msg');
+      msg.hidden = false; msg.className = 'msg'; msg.textContent = t('확인 중…');
+      if (!VALID_ZOTERO_KEY.test(key)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
+      const perm = await checkKeyAccess(key);
+      if (perm && !perm.valid) { msg.className = 'msg bad'; msg.textContent = t('유효하지 않은 키입니다.'); return; }
+      if (perm && perm.userID) { user = perm.userID; $('setup-user').value = user; }
+      if (!/^\d+$/.test(user)) { msg.className = 'msg bad'; msg.textContent = t('사용자 번호와 키를 확인하세요.'); return; }
       const checkRes = await fetch(`${API}/users/${user}/items?limit=1`, {
         headers: {'Zotero-API-Version': '3', 'Zotero-API-Key': key}
       });
@@ -9543,9 +9615,15 @@ function wire() {
       buildFilters(); await loadCache(); render(); sync({full: true});
       offerPairing();
     } catch (error) {
+      const msg = $('setup-msg');
       msg.className = 'msg bad'; msg.textContent = error.message;
+    } finally {
+      setupBusy = false;
     }
-  });
+  };
+  const setupForm = $('setup-form');
+  if (setupForm) setupForm.addEventListener('submit', runSetup);
+  $('setup-go').addEventListener('click', runSetup);
 }
 
 /* Cloud OAuth sends the phone back here (Google Drive with state=gdrive:... or #access_token,
@@ -9635,6 +9713,8 @@ async function start() {
   try { history.replaceState({depth: 0}, ''); } catch (_) {}
   const paired = takeKeyFromLink();
   const fromCloud = await takeCloudReturn();
+  if (fromCloud) backupAuth();
+  if (!account.ready) await restoreAuth();
   wire();
   if (fromCloud) setTimeout(() => toast(fromCloud), 300);
   if (!account.ready) {
@@ -9643,6 +9723,8 @@ async function start() {
     $('setup').hidden = false;
     return;
   }
+  backupAuth();
+  requestPersistentStorage();
   $('main').hidden = false;
   buildFilters();
   paintSortBtn();

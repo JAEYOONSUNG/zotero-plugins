@@ -534,5 +534,6 @@ export default {
   '번역 요청 한도에 도달해 전체 번역을 잠시 멈췄습니다': 'Translation rate limit reached; paused batch translate',
   '음성 클라우드': 'Audio cloud',
   '보안을 위해 주소에서 키를 지웠습니다. 아직 추가하지 않았다면 다시 눌러 주세요.':
-    'Cleared the key from the address bar for safety. Tap again if you haven’t added the icon yet.'
+    'Cleared the key from the address bar for safety. Tap again if you haven’t added the icon yet.',
+  '주소에서 키 지우기': 'Clear key from address'
 };
