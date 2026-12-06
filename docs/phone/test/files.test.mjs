@@ -697,3 +697,97 @@ test('Google Drive 보안·엣지케이스: state 없는 토큰 주입 거부, �
   assert.equal(rfGd.hasRefresh, false);
   assert.equal(rfGd.expired, true, 'revoked refresh token preserves expired=true for reconnect CTA');
 });
+
+test('v51 token resilience: Dropbox retries 401 via refresh without forgetting, coalesces concurrent refreshes, and ignores non-revocation 400', async () => {
+  // 1) Dropbox download/list/link getting 401 due to clock skew refreshes access_token once instead of wiping refresh_token
+  let tokenPosts = 0, dlCalls = 0, listCalls = 0, linkCalls = 0;
+  const dbStore = fakeStore({
+    'np.db.app': 'APP1',
+    'np.db.refresh': 'PERM_REFRESH',
+    'np.db.access': 'STALE_ACCESS',
+    'np.db.until': String(Date.now() + 1e7)
+  });
+  const db = createDropbox({
+    store: dbStore,
+    fetchImpl: async (url, init) => {
+      if (url === 'https://api.dropboxapi.com/oauth2/token') {
+        tokenPosts++;
+        return new Response(JSON.stringify({access_token: `FRESH_${tokenPosts}`, expires_in: 14400}), {status: 200});
+      }
+      const auth = init.headers.Authorization;
+      if (url === 'https://content.dropboxapi.com/2/files/download') {
+        dlCalls++;
+        if (auth === 'Bearer STALE_ACCESS') return new Response('expired_access_token', {status: 401});
+        return new Response(bytes(512), {status: 200});
+      }
+      if (url === 'https://api.dropboxapi.com/2/files/list_folder') {
+        listCalls++;
+        if (listCalls === 1) return new Response('expired_access_token', {status: 401});
+        return new Response(JSON.stringify({entries: [{'.tag': 'file', name: 'a.m4b', path_display: '/a.m4b', size: 10}], has_more: false}), {status: 200});
+      }
+      if (url === 'https://api.dropboxapi.com/2/files/get_temporary_link') {
+        linkCalls++;
+        if (linkCalls === 1) return new Response('expired_access_token', {status: 401});
+        return new Response(JSON.stringify({link: 'https://dl.test/a.m4b'}), {status: 200});
+      }
+      return new Response('', {status: 404});
+    }
+  });
+  const pdf = await db.download('/Zotero/a.pdf');
+  assert.equal(pdf.byteLength, 512);
+  assert.equal(dlCalls, 2, 'retried download after 401');
+  assert.equal(db.linked, true, 'kept permanent refresh_token after 401 recovery');
+  assert.equal(dbStore.getItem('np.db.refresh'), 'PERM_REFRESH');
+
+  const files = await db.list('/논문 음성');
+  assert.equal(files.length, 1);
+  assert.equal(listCalls, 2, 'retried list_folder after 401');
+
+  const tmp = await db.link('/논문 음성/a.m4b');
+  assert.equal(tmp, 'https://dl.test/a.m4b');
+  assert.equal(linkCalls, 2, 'retried temporary link after 401');
+
+  // 2) Concurrent access() calls coalesce into ONE token POST (Dropbox + Google Drive)
+  let dbConc = 0;
+  const db2 = createDropbox({
+    store: fakeStore({'np.db.app': 'APP1', 'np.db.refresh': 'RT'}),
+    fetchImpl: async () => {
+      dbConc++;
+      await new Promise(r => setTimeout(r, 15));
+      return new Response(JSON.stringify({access_token: 'SHARED_AT', expires_in: 14400}), {status: 200});
+    }
+  });
+  const [a1, a2, a3] = await Promise.all([db2.access(), db2.access(), db2.access()]);
+  assert.equal(dbConc, 1, 'Dropbox coalesces concurrent refresh calls');
+  assert.deepEqual([a1, a2, a3], ['SHARED_AT', 'SHARED_AT', 'SHARED_AT']);
+
+  let gdConc = 0;
+  const gd2 = F.createGoogleDrive({
+    store: fakeStore({'np.gd.client': 'CID', 'np.gd.secret': 'SEC', 'np.gd.refresh': 'GRT'}),
+    fetchImpl: async () => {
+      gdConc++;
+      await new Promise(r => setTimeout(r, 15));
+      return new Response(JSON.stringify({access_token: 'GD_SHARED', expires_in: 3600}), {status: 200});
+    }
+  });
+  const [g1, g2] = await Promise.all([gd2.access(), gd2.access()]);
+  assert.equal(gdConc, 1, 'Google Drive coalesces concurrent refresh calls');
+  assert.deepEqual([g1, g2], ['GD_SHARED', 'GD_SHARED']);
+
+  // 3) Non-revocation HTTP 400 (e.g. transient client mismatch) does NOT destroy stored refresh_token
+  const dbKeep = fakeStore({'np.db.app': 'TYPO', 'np.db.refresh': 'KEEP_RT'});
+  const db3 = createDropbox({
+    store: dbKeep,
+    fetchImpl: async () => new Response(JSON.stringify({error: 'invalid_client'}), {status: 400})
+  });
+  await assert.rejects(() => db3.access());
+  assert.equal(dbKeep.getItem('np.db.refresh'), 'KEEP_RT', 'keeps Dropbox refresh_token on non-revocation 400');
+
+  const gdKeep = fakeStore({'np.gd.client': 'TYPO', 'np.gd.refresh': 'KEEP_GRT'});
+  const gd3 = F.createGoogleDrive({
+    store: gdKeep,
+    fetchImpl: async () => new Response(JSON.stringify({error: 'invalid_client'}), {status: 400})
+  });
+  await assert.rejects(() => gd3.access());
+  assert.equal(gdKeep.getItem('np.gd.refresh'), 'KEEP_GRT', 'keeps Google Drive refresh_token on non-revocation 400');
+});

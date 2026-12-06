@@ -166,6 +166,25 @@ export function createDropbox({
 } = {}) {
   const get = key => store.getItem(key) || '';
   const set = (key, value) => (value ? store.setItem(key, value) : store.removeItem(key));
+  const isRevoked = (status, answer) => {
+    if (status === 401) return true;
+    if (status !== 400) return false;
+    const code = String((answer && (answer.error || answer.error_description || answer.error_summary)) || '');
+    return /invalid_grant|expired|revoked|invalid_token/i.test(code);
+  };
+  let refreshing = null;
+  // Retry once with a freshly refreshed access token on 401 so clock skew or early token expiry
+  // never wipes a permanent refresh_token.
+  async function authedPost(url, buildInit, {retry = true} = {}) {
+    const token = await self.access();
+    const response = await fetchImpl(url, buildInit(token));
+    if (response.status === 401 && retry && get(DROPBOX_KEYS.refresh)) {
+      set(DROPBOX_KEYS.access, '');
+      set(DROPBOX_KEYS.until, '');
+      return authedPost(url, buildInit, {retry: false});
+    }
+    return response;
+  }
 
   const self = {
     get appKey() { return get(DROPBOX_KEYS.app); },
@@ -211,34 +230,40 @@ export function createDropbox({
       return true;
     },
 
-    /* A token good for the next minute at least; Dropbox's own last four hours. */
+    /* A token good for the next minute at least; Dropbox's own last four hours.
+       Coalesces concurrent refresh calls so startup list/facts never race two token POSTs. */
     async access() {
       const until = Number(get(DROPBOX_KEYS.until) || 0);
       const held = get(DROPBOX_KEYS.access);
       if (held && until - now() > 60000) return held;
+      if (refreshing) return refreshing;
       const refresh = get(DROPBOX_KEYS.refresh);
       if (!refresh) throw Object.assign(new Error('Dropbox가 연결되어 있지 않습니다.'), {need: 'dropbox'});
-      const body = new URLSearchParams({grant_type: 'refresh_token', refresh_token: refresh, client_id: self.appKey});
-      const response = await fetchImpl(DROPBOX.token, {
-        method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: String(body)
-      });
-      const answer = await response.json().catch(() => ({}));
-      if (!response.ok || !answer.access_token) {
-        if (response.status === 400 || response.status === 401) self.forget();
-        throw Object.assign(new Error(dropboxWhy(answer, response.status)), {need: 'dropbox'});
-      }
-      set(DROPBOX_KEYS.access, answer.access_token);
-      set(DROPBOX_KEYS.until, String(now() + Number(answer.expires_in || 14400) * 1000));
-      return answer.access_token;
+      refreshing = (async () => {
+        const body = new URLSearchParams({grant_type: 'refresh_token', refresh_token: refresh, client_id: self.appKey});
+        const response = await fetchImpl(DROPBOX.token, {
+          method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: String(body)
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok || !answer.access_token) {
+          if (isRevoked(response.status, answer)) self.forget();
+          else { set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, ''); }
+          throw Object.assign(new Error(dropboxWhy(answer, response.status)), {need: 'dropbox'});
+        }
+        set(DROPBOX_KEYS.access, answer.access_token);
+        set(DROPBOX_KEYS.until, String(now() + Number(answer.expires_in || 14400) * 1000));
+        return answer.access_token;
+      })();
+      try { return await refreshing; }
+      finally { refreshing = null; }
     },
 
     /* The bytes. A path that is not found is looked for by name once: a file renamed or moved
        inside the folder is still the one the paper means. */
     async download(path) {
-      const token = await self.access();
-      const response = await fetchImpl(DROPBOX.download, {
+      const response = await authedPost(DROPBOX.download, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Dropbox-API-Arg': headerArg({path})}
-      });
+      }));
       if (response.ok) return await response.arrayBuffer();
       const text = await response.text().catch(() => '');
       if (response.status === 409 && /not_found/.test(text)) {
@@ -246,7 +271,10 @@ export function createDropbox({
         if (found && found !== path) return await self.download(found);
         throw Object.assign(new Error('Dropbox에 이 파일이 없습니다. 맥에서 Dropbox 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
-      if (response.status === 401) { self.forget(); throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'}); }
+      if (response.status === 401) {
+        set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
+        throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'});
+      }
       throw new Error(`Dropbox 오류 (${response.status})`);
     },
 
@@ -258,15 +286,18 @@ export function createDropbox({
        481 files, so the rest is asked for rather than assumed away. Without this the papers baked
        last were simply invisible on the phone, which is indistinguishable from never baked. */
     async list(folder) {
-      const token = await self.access();
-      const head = {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'};
       const out = [];
       let where = DROPBOX.list;
       let body = JSON.stringify({path: String(folder || ''), recursive: false, limit: 500});
       for (let page = 0; page < 40; page++) {
-        const response = await fetchImpl(where, {method: 'POST', headers: head, body});
+        const response = await authedPost(where, token => ({
+          method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'}, body
+        }));
         if (response.status === 409) return out;
-        if (response.status === 401) { self.forget(); throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'}); }
+        if (response.status === 401) {
+          set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
+          throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'});
+        }
         if (!response.ok) throw new Error(`Dropbox 오류 (${response.status})`);
         const answer = await response.json().catch(() => ({}));
         for (const e of answer.entries || []) {
@@ -285,12 +316,14 @@ export function createDropbox({
        Dropbox serves it with byte ranges, so it starts at once and seeks; it is good for four
        hours, which is longer than any paper. */
     async link(path) {
-      const token = await self.access();
-      const response = await fetchImpl(DROPBOX.link, {
+      const response = await authedPost(DROPBOX.link, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
         body: JSON.stringify({path: String(path || '')})
-      });
-      if (response.status === 401) { self.forget(); throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'}); }
+      }));
+      if (response.status === 401) {
+        set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
+        throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'});
+      }
       if (!response.ok) return '';
       const answer = await response.json().catch(() => ({}));
       return String(answer.link || '');
@@ -300,11 +333,10 @@ export function createDropbox({
     async find(path) {
       const name = String(path).split('/').pop();
       if (!name) return '';
-      const token = await self.access();
-      const response = await fetchImpl(DROPBOX.search, {
+      const response = await authedPost(DROPBOX.search, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
         body: JSON.stringify({query: name, options: {path: self.base, max_results: 20, filename_only: true}})
-      });
+      }));
       if (!response.ok) return '';
       const answer = await response.json().catch(() => ({}));
       const hits = (answer.matches || []).map(m => m.metadata?.metadata).filter(m => m && m.path_display);
@@ -403,6 +435,13 @@ export function createGoogleDrive({
   const get = key => store.getItem(key) || '';
   const set = (key, value) => (value ? store.setItem(key, value) : store.removeItem(key));
   const folderIds = new Map();
+  let refreshing = null;
+  const isRevoked = (status, answer) => {
+    if (status === 401) return true;
+    if (status !== 400) return false;
+    const code = String((answer && (answer.error || answer.error_description)) || '');
+    return /invalid_grant|expired|revoked|invalid_token/i.test(code);
+  };
 
   async function apiGet(url, params, {retry = true, binary = false} = {}) {
     const token = await self.access();
@@ -419,7 +458,6 @@ export function createGoogleDrive({
       }
       set(GDRIVE_KEYS.access, '');
       set(GDRIVE_KEYS.until, '');
-      if (self.hasRefresh) set(GDRIVE_KEYS.refresh, '');
       set(GDRIVE_KEYS.expired, '1');
       throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
     }
@@ -642,36 +680,44 @@ export function createGoogleDrive({
       const until = Number(get(GDRIVE_KEYS.until) || 0);
       const held = get(GDRIVE_KEYS.access);
       if (held && until - now() > 60000) return held;
+      if (refreshing) return refreshing;
       const refresh = get(GDRIVE_KEYS.refresh);
       if (!refresh) {
         throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
       }
-      const body = new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: refresh,
-        client_id: self.clientId,
-        ...(self.clientSecret ? {client_secret: self.clientSecret} : {})
-      });
-      const response = await fetchImpl(GDRIVE.token, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: String(body)
-      });
-      const answer = await response.json().catch(() => ({}));
-      if (!response.ok || !answer.access_token) {
-        if (response.status === 400 || response.status === 401) {
-          folderIds.clear();
-          set(GDRIVE_KEYS.refresh, '');
+      refreshing = (async () => {
+        const body = new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: refresh,
+          client_id: self.clientId,
+          ...(self.clientSecret ? {client_secret: self.clientSecret} : {})
+        });
+        const response = await fetchImpl(GDRIVE.token, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+          body: String(body)
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok || !answer.access_token) {
+          if (isRevoked(response.status, answer)) {
+            folderIds.clear();
+            set(GDRIVE_KEYS.refresh, '');
+            set(GDRIVE_KEYS.access, '');
+            set(GDRIVE_KEYS.until, '');
+            set(GDRIVE_KEYS.expired, '1');
+            throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive', expired: true});
+          }
           set(GDRIVE_KEYS.access, '');
           set(GDRIVE_KEYS.until, '');
-          set(GDRIVE_KEYS.expired, '1');
-          throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive', expired: true});
+          throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive'});
         }
-        throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive'});
-      }
-      set(GDRIVE_KEYS.access, answer.access_token);
-      set(GDRIVE_KEYS.until, String(now() + Number(answer.expires_in || 3600) * 1000));
-      return answer.access_token;
+        set(GDRIVE_KEYS.expired, '');
+        set(GDRIVE_KEYS.access, answer.access_token);
+        set(GDRIVE_KEYS.until, String(now() + Number(answer.expires_in || 3600) * 1000));
+        return answer.access_token;
+      })();
+      try { return await refreshing; }
+      finally { refreshing = null; }
     },
 
     async download(path) {

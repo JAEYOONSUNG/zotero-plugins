@@ -441,8 +441,8 @@ export default {
     '. Writing has to be on for this phone to change a mark, a rating or a memo.',
 
   /* ---- the cards that explain a setup step, markup and all ---- */
-  'Zotero가 이 키를 거부했습니다. <b>Allow library access</b>와 <b>Allow write access</b>가 켜져 있는지 확인하고 새 키를 넣어 주세요.':
-    'Zotero refused this key. Check that <b>Allow library access</b> and <b>Allow write access</b> are on, and put a new key in.',
+  'Zotero가 이 키를 거부했습니다. <b>Allow library access</b>와 <b>Allow write access</b>를 켜고 저장하면 새로 발급받지 않아도 바로 쓸 수 있습니다.':
+    'Zotero refused this key. Turn on <b>Allow library access</b> and <b>Allow write access</b> and save — no need to issue a new key.',
   '주소에 키를 담았습니다. 이제 아래 <b>공유 버튼 → 홈 화면에 추가</b>를 누르세요. 홈 화면 앱이 열릴 때 키가 자동으로 들어갑니다.':
     'The key is in the address now. Press <b>Share → Add to Home Screen</b> below, and the key goes in by itself when the Home Screen app opens.',
   '<a href="https://www.dropbox.com/developers/apps" target="_blank" rel="noopener">dropbox.com/developers/apps</a>에서 <b>Create app</b> → Scoped access → <b>Full Dropbox</b>.':
@@ -505,8 +505,8 @@ export default {
     'Connect this if your Zotero linked PDFs live in a Dropbox folder. Your phone talks directly to Dropbox using your own PKCE app, and tokens stay only on this device.',
   '홈 화면 앱': 'Home Screen app',
   '지금': 'Running in',
-  '키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.':
-    'To carry keys again, open the same address in Safari and return to this screen.',
+  '백업 파일을 iCloud 파일에 한 번 보관해 두면 iOS가 저장소를 지워도 키를 다시 발급받지 않고 바로 복구할 수 있습니다.':
+    'Save a backup file once (e.g. in iCloud Drive) so even if iOS clears web storage you can restore immediately without creating a new API key.',
   '키 복사': 'Copy key',
   '홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 클라우드 연결이 주소에 담기고, 그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.':
     'A Home Screen app has separate storage from Safari. Carrying the key embeds your Zotero key and saved cloud connections in the URL so adding the icon transfers them once.',
@@ -535,5 +535,13 @@ export default {
   '음성 클라우드': 'Audio cloud',
   '보안을 위해 주소에서 키를 지웠습니다. 아직 추가하지 않았다면 다시 눌러 주세요.':
     'Cleared the key from the address bar for safety. Tap again if you haven’t added the icon yet.',
-  '주소에서 키 지우기': 'Clear key from address'
+  '주소에서 키 지우기': 'Clear key from address',
+  '백업 파일 저장': 'Save backup file',
+  '백업 파일 불러오기': 'Restore from backup file',
+  '저장할 키가 없습니다': 'No key to save',
+  '백업 파일을 저장했습니다. 안전한 곳(iCloud 파일 등)에 보관하세요': 'Saved backup file. Keep it somewhere safe (e.g. iCloud Drive).',
+  '백업 내용을 복사했습니다. 메모나 암호 앱에 보관하세요': 'Copied backup JSON. Keep it in Notes or your password manager.',
+  '올바른 Zotero Link 백업 파일이 아닙니다': 'Not a valid Zotero Link backup file',
+  '백업을 불러왔습니다. 연결을 확인하는 중…': 'Loaded backup. Verifying connection…',
+  '백업 파일을 읽지 못했습니다': 'Could not read backup file'
 };

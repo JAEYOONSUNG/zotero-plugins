@@ -36,7 +36,7 @@ A lightweight, installable web app (PWA) for reading, annotating, translating, a
    - *Leave **Default Group Permissions** as `None` — Zotero Link connects only to your personal library.*
 3. Open **<https://jaeyoonsung.github.io/zotero-plugins/phone/>** in Safari (or Chrome), **paste your API key**, and tap **Connect**.
    - You can leave **User number** blank: Zotero Link detects your numeric Zotero User ID automatically via `GET /keys/current` (pasting `userID:apiKey` works too).
-4. You can verify or replace your key anytime under **Settings → Zotero** — a live status indicator shows **Read & write** (green) vs **Read only** / **Key refused** (red).
+4. You can verify, copy, or replace your key anytime under **Settings → Zotero** — and under **Settings → Home Screen app**, tap **Save backup file** once to save `zoterolink-backup.json` (Zotero + Dropbox + Google Drive + optional AI key) to iCloud Drive or your password manager. If iOS ever clears web storage, tap **Restore from backup file** on the setup screen (no need to create a new Zotero API key).
 
 > **Already have a key that gets refused when highlighting?** Open **<https://www.zotero.org/settings/keys>**, edit the key stored on your phone, turn on **Allow write access**, and click **Save Key** (or paste a new key in **Settings → Zotero → API key**).
 

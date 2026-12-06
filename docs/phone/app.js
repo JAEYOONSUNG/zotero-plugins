@@ -35,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v50';
+export const BUILD = 'nonmun-v51';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -114,7 +114,8 @@ const DB = (() => {
       if (!db.objectStoreNames.contains('auth')) db.createObjectStore('auth', {keyPath: 'key'});
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => { open = null; reject(req.error); };
+    req.onblocked = () => { open = null; reject(new Error('IDB blocked')); };
   }));
   const run = async (store, mode, fn) => {
     const db = await ready();
@@ -177,38 +178,119 @@ const AUTH_BACKUP_KEYS = [
   'np.db.app', 'np.db.refresh', 'np.db.base',
   'np.gd.client', 'np.gd.secret', 'np.gd.refresh', 'np.gd.base', 'np.gd.hint'
 ];
+const AUTH_BACKUP_SET = new Set(AUTH_BACKUP_KEYS);
+const OPFS_AUTH_FILE = 'zoterolink-auth.json';
+function collectAuthSnapshot() {
+  const user = localStorage.getItem(KEYS.user) || '';
+  const key = localStorage.getItem(KEYS.key) || '';
+  if (!user || !key) return null;
+  const data = {};
+  for (const name of AUTH_BACKUP_KEYS) {
+    const value = localStorage.getItem(name);
+    if (value) data[name] = value;
+  }
+  return data;
+}
+export function exportAuthBackup() {
+  const data = collectAuthSnapshot();
+  if (!data) return '';
+  return JSON.stringify({app: 'Zotero Link', v: 1, savedAt: new Date().toISOString(), data}, null, 2);
+}
+export function parseAuthBackup(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  // 1) JSON backup file exported from Settings -> 백업 파일 저장
+  if (text.startsWith('{')) {
+    try {
+      const obj = JSON.parse(text);
+      const src = (obj && typeof obj.data === 'object' && obj.data) || obj;
+      const user = clean(src && (src[KEYS.user] || src.user));
+      const key = clean(src && (src[KEYS.key] || src.key));
+      if (!/^\d+$/.test(user) || !VALID_ZOTERO_KEY.test(key)) return null;
+      const data = {[KEYS.user]: user, [KEYS.key]: key};
+      for (const [k, v] of Object.entries(src)) {
+        if (AUTH_BACKUP_SET.has(k) && typeof v === 'string' && v.trim()) data[k] = v.trim();
+      }
+      return data;
+    } catch (_) { return null; }
+  }
+  // 2) Carried Home Screen URL or fragment (#k=...&u=...)
+  const hashAt = text.indexOf('#');
+  const frag = hashAt >= 0 ? text.slice(hashAt + 1) : (/(?:^|&)k=/.test(text) ? text : '');
+  if (frag && /(?:^|&)k=/.test(frag) && !frag.includes('access_token=')) {
+    const params = new URLSearchParams(frag);
+    const user = clean(params.get('u')), key = clean(params.get('k'));
+    if (/^\d+$/.test(user) && VALID_ZOTERO_KEY.test(key)) {
+      const data = {[KEYS.user]: user, [KEYS.key]: key};
+      for (const [from, to] of [
+        ['a', 'np.db.app'], ['d', 'np.db.refresh'], ['b', 'np.db.base'],
+        ['gc', 'np.gd.client'], ['gs', 'np.gd.secret'], ['gr', 'np.gd.refresh'],
+        ['gb', 'np.gd.base'], ['gh', 'np.gd.hint']
+      ]) {
+        const value = clean(params.get(from));
+        if (value) data[to] = value;
+      }
+      return data;
+    }
+  }
+  return null;
+}
+function applyAuthSnapshot(data, {overwrite = false} = {}) {
+  if (!data || !/^\d+$/.test(String(data[KEYS.user] || '')) || !VALID_ZOTERO_KEY.test(String(data[KEYS.key] || ''))) {
+    return false;
+  }
+  for (const name of AUTH_BACKUP_KEYS) {
+    if (data[name] && (overwrite || !localStorage.getItem(name))) localStorage.setItem(name, String(data[name]));
+  }
+  return !!(localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key));
+}
+async function writeOpfsAuth(payload) {
+  try {
+    if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return;
+    const dir = await navigator.storage.getDirectory();
+    const fh = await dir.getFileHandle(OPFS_AUTH_FILE, {create: true});
+    if (typeof fh.createWritable !== 'function') return;
+    const writable = await fh.createWritable();
+    await writable.write(JSON.stringify(payload));
+    await writable.close();
+  } catch (_) {}
+}
+async function readOpfsAuth() {
+  try {
+    if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return null;
+    const dir = await navigator.storage.getDirectory();
+    const fh = await dir.getFileHandle(OPFS_AUTH_FILE);
+    const file = await fh.getFile();
+    return JSON.parse(await file.text());
+  } catch (_) { return null; }
+}
 function backupAuth() {
   try {
-    const user = localStorage.getItem(KEYS.user) || '';
-    const key = localStorage.getItem(KEYS.key) || '';
-    if (!user || !key) return Promise.resolve();
-    const data = {};
-    for (const name of AUTH_BACKUP_KEYS) {
-      const value = localStorage.getItem(name);
-      if (value) data[name] = value;
-    }
-    return DB.put('auth', [{key: 'session', data, at: Date.now()}]).catch(() => {});
+    const data = collectAuthSnapshot();
+    if (!data) return Promise.resolve();
+    const record = {key: 'session', data, at: Date.now()};
+    return Promise.all([
+      DB.put('auth', [record]).catch(() => {}),
+      writeOpfsAuth(record)
+    ]).then(() => {});
   } catch (_) { return Promise.resolve(); }
 }
 export async function restoreAuth() {
   try {
     let guard = null;
-    const row = await Promise.race([
-      DB.get('auth', 'session').catch(() => null),
-      new Promise(resolve => {
-        guard = setTimeout(() => resolve(null), 1200);
-        if (guard && typeof guard.unref === 'function') guard.unref();
-      })
-    ]);
+    const timeout = new Promise(resolve => {
+      guard = setTimeout(() => resolve(null), 1200);
+      if (guard && typeof guard.unref === 'function') guard.unref();
+    });
+    const load = (async () => {
+      const idbRow = await DB.get('auth', 'session').catch(() => null);
+      if (idbRow && idbRow.data && idbRow.data[KEYS.key]) return idbRow.data;
+      const opfsRow = await readOpfsAuth();
+      return (opfsRow && opfsRow.data) || null;
+    })();
+    const data = await Promise.race([load, timeout]);
     if (guard) clearTimeout(guard);
-    const data = row && row.data;
-    if (!data || !/^\d+$/.test(String(data[KEYS.user] || '')) || !VALID_ZOTERO_KEY.test(String(data[KEYS.key] || ''))) {
-      return false;
-    }
-    for (const name of AUTH_BACKUP_KEYS) {
-      if (data[name] && !localStorage.getItem(name)) localStorage.setItem(name, String(data[name]));
-    }
-    return !!(localStorage.getItem(KEYS.user) && localStorage.getItem(KEYS.key));
+    return applyAuthSnapshot(data, {overwrite: false});
   } catch (_) { return false; }
 }
 function requestPersistentStorage() {
@@ -775,7 +857,7 @@ function showCard({html, label, run, dismiss = '나중에'}) {
    so it is said once, where it can be put right. */
 function showKeyTrouble() {
   showCard({
-    html: 'Zotero가 이 키를 거부했습니다. <b>Allow library access</b>와 <b>Allow write access</b>가 켜져 있는지 확인하고 새 키를 넣어 주세요.',
+    html: 'Zotero가 이 키를 거부했습니다. <b>Allow library access</b>와 <b>Allow write access</b>를 켜고 저장하면 새로 발급받지 않아도 바로 쓸 수 있습니다.',
     label: '설정 열기',
     run: () => { $('pair').hidden = true; openSettings(); },
     dismiss: '닫기'
@@ -8263,11 +8345,44 @@ function paintSettings() {
       el('code', {text: both}, shown);
     }
   });
+  const addBackupFile = () => setGo(carry.card, t('백업 파일 저장'), async () => {
+    const json = exportAuthBackup();
+    if (!json) { toast('저장할 키가 없습니다'); return; }
+    const name = 'zoterolink-backup.json';
+    try {
+      const file = new File([json], name, {type: 'application/json'});
+      if (navigator.canShare && navigator.canShare({files: [file]})) {
+        await navigator.share({files: [file], title: name});
+        return;
+      }
+    } catch (error) { if (error && error.name === 'AbortError') return; }
+    try {
+      const url = URL.createObjectURL(new Blob([json], {type: 'application/json'}));
+      const link = el('a', {href: url, download: name});
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      const revokeTimer = setTimeout(() => URL.revokeObjectURL(url), 10000);
+      if (revokeTimer && typeof revokeTimer.unref === 'function') revokeTimer.unref();
+      toast('백업 파일을 저장했습니다. 안전한 곳(iCloud 파일 등)에 보관하세요');
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(json);
+        toast('백업 내용을 복사했습니다. 메모나 암호 앱에 보관하세요');
+      } catch (__) {
+        shown.hidden = false;
+        shown.textContent = '';
+        shown.appendChild(document.createTextNode(t('길게 눌러 복사하세요: ')));
+        el('code', {text: `${account.user}:${account.key}`}, shown);
+      }
+    }
+  });
   if (standalone()) {
     setRow(carry.card, t('지금'), t('홈 화면 앱'));
     addCopyKey();
+    addBackupFile();
     carry.group.appendChild(shown);
-    setNote(carry.group, t('키를 다시 담으려면 Safari에서 같은 주소를 열고 이 화면으로 오세요.'));
+    setNote(carry.group, t('백업 파일을 iCloud 파일에 한 번 보관해 두면 iOS가 저장소를 지워도 키를 다시 발급받지 않고 바로 복구할 수 있습니다.'));
   } else {
     setRow(carry.card, t('지금'), 'Safari');
     const said = el('p', {class: 'msg', hidden: true}, carry.group);
@@ -8294,6 +8409,7 @@ function paintSettings() {
     });
     // If the address will not carry it, one string will: copied here, pasted on the other side.
     addCopyKey();
+    addBackupFile();
     setNote(carry.group, t('홈 화면 앱은 Safari와 저장 공간이 따로입니다. 키까지 함께 담으면 Zotero 키와 클라우드 연결이 주소에 담기고, 그 상태로 공유 → 홈 화면에 추가를 하면 새 아이콘이 열릴 때 전부 자동으로 들어갑니다.'));
   }
 }
@@ -8588,11 +8704,29 @@ function offerPairing() {
   });
 }
 
-/* One pasted string, whether it is the key alone or "number:key" as 설정 hands it over. */
+/* One pasted string: full JSON backup, carried #k= link, "number:key", or a bare API key. */
+let pendingSetupBackup = null;
 function takePasted(text) {
+  const backup = parseAuthBackup(text);
+  if (backup) {
+    pendingSetupBackup = backup;
+    $('setup-user').value = backup[KEYS.user] || '';
+    $('setup-key').value = backup[KEYS.key] || '';
+    return true;
+  }
+  pendingSetupBackup = null;
   const both = /^(\d{3,})\s*[:|,\s]\s*(\S{12,})$/.exec(clean(text));
   if (both) { $('setup-user').value = both[1]; $('setup-key').value = both[2]; return true; }
-  $('setup-key').value = clean(text);
+  const bare = clean(text);
+  $('setup-key').value = bare;
+  // Pre-fill user ID before form submit so iOS Passwords / iCloud Keychain sees both username & password.
+  if (!$('setup-user').value && VALID_ZOTERO_KEY.test(bare)) {
+    checkKeyAccess(bare).then(perm => {
+      if (perm && perm.valid && perm.userID && !$('setup-user').value && clean($('setup-key').value) === bare) {
+        $('setup-user').value = perm.userID;
+      }
+    }).catch(() => {});
+  }
   return false;
 }
 
@@ -8642,6 +8776,24 @@ function wire() {
   });
   // 설정's 키 복사 puts the number and the key in one string, so one paste fills both boxes.
   $('setup-key').addEventListener('paste', () => setTimeout(() => takePasted($('setup-key').value), 0));
+  const restoreBtn = $('setup-restore'), restoreFile = $('setup-file');
+  if (restoreBtn && restoreFile) {
+    restoreBtn.addEventListener('click', () => { restoreFile.value = ''; restoreFile.click(); });
+    restoreFile.addEventListener('change', async () => {
+      const file = restoreFile.files && restoreFile.files[0];
+      if (!file) return;
+      try {
+        const raw = await file.text();
+        const backup = parseAuthBackup(raw);
+        if (!backup) { toast('올바른 Zotero Link 백업 파일이 아닙니다'); return; }
+        pendingSetupBackup = backup;
+        $('setup-user').value = backup[KEYS.user] || '';
+        $('setup-key').value = backup[KEYS.key] || '';
+        toast('백업을 불러왔습니다. 연결을 확인하는 중…');
+        $('setup-go').click();
+      } catch (_) { toast('백업 파일을 읽지 못했습니다'); }
+    });
+  }
   let typing = null;
   $('q').addEventListener('input', event => {
     state.q = event.target.value;
@@ -9609,6 +9761,10 @@ function wire() {
       if (checkRes.status === 403) throw new Error(t('키가 거부되었습니다. 읽기·쓰기 권한을 확인하세요.'));
       if (!checkRes.ok) throw new Error(`Zotero (${checkRes.status})`);
       await checkRes.json();
+      if (pendingSetupBackup && pendingSetupBackup[KEYS.key] === key) {
+        applyAuthSnapshot(pendingSetupBackup, {overwrite: true});
+        pendingSetupBackup = null;
+      }
       account.save(user, key);
       msg.className = 'msg good'; msg.textContent = t('연결되었습니다.');
       $('setup').hidden = true; $('main').hidden = false;

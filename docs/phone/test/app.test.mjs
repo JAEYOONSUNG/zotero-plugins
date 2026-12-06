@@ -1940,7 +1940,7 @@ test('the settings screen is groups of rows, not a form', async () => {
   const go = [...body.querySelectorAll('.set-go')].map(b => b.textContent);
   assert.deepEqual(go, ['API 키 저장', '번역 키 저장', '업데이트 확인', '앱 새로 받기', 'PDF 비우기',
     '라이브러리 다시 받기', '연결', '폴더만 저장', 'Google Drive 연결', 'Google Drive 폴더 저장',
-    '키까지 함께 담기', '키 복사']);
+    '키까지 함께 담기', '키 복사', '백업 파일 저장']);
 });
 
 test('a paper comes out as BibTeX a reference manager will take', async () => {
@@ -5498,4 +5498,99 @@ test('v50 auth durability: IndexedDB backup/restore, storage.persist, Keychain f
   });
   await healed.settle(10);
   assert.equal(healed.storage.get('np.key'), 'zotkey123456789012345678', 'self-heals when localStorage lost np.key');
+});
+
+test('v51 guards: backup JSON export/parse, OPFS fallback restore, manifest stability, and zero Zotero key deletion in source', async () => {
+  // 1) Static invariant: nothing in the phone app may wipe np.user, np.key, localStorage, or IDB auth store
+  for (const name of ['app.js', 'files.js', 'sw.js', 'translate.js']) {
+    const src = read(name);
+    assert.ok(!/localStorage\.clear\s*\(/.test(src), `${name} must never call localStorage.clear()`);
+    assert.ok(!/removeItem\s*\(\s*(?:KEYS\.(?:user|key)|['"]np\.(?:user|key)['"])/.test(src), `${name} must never delete Zotero user/key`);
+    assert.ok(!/DB\.clear\s*\(\s*['"]auth['"]\s*\)/.test(src), `${name} must never clear IndexedDB auth mirror`);
+  }
+
+  // 2) Static invariant: freeze manifest identity fields so future changes do not trigger iOS PWA storage resets
+  const manifest = JSON.parse(read('manifest.webmanifest'));
+  assert.equal(manifest.name, 'Zotero Link');
+  assert.equal(manifest.short_name, 'Zotero Link');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.lang, 'en');
+
+  // 3) Full backup JSON export & parse (also accepts carried #k= URLs and rejects invalid payloads)
+  const opfsFiles = new Map();
+  const fakeDir = {
+    async getFileHandle(name, opts = {}) {
+      if (!opfsFiles.has(name) && !opts.create) throw new Error('NotFound');
+      return {
+        async createWritable() {
+          let buf = '';
+          return {async write(s) { buf += s; }, async close() { opfsFiles.set(name, buf); }};
+        },
+        async getFile() { return {async text() { return opfsFiles.get(name) || ''; }}; }
+      };
+    }
+  };
+  const open = await boot({
+    stored: {
+      'np.user': '16265664',
+      'np.key': 'zotkey123456789012345678',
+      'np.db.app': 'DBAPP',
+      'np.db.refresh': 'DBREF',
+      'np.gd.client': 'GDC',
+      'np.gd.refresh': 'GDR',
+      'np.tr.key': 'AIza' + 'a'.repeat(35)
+    },
+    nav: {storage: {persist: async () => true, getDirectory: async () => fakeDir}}
+  });
+  await open.settle(15);
+  const {exportAuthBackup, parseAuthBackup, restoreAuth} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const json = exportAuthBackup();
+  const parsed = parseAuthBackup(json);
+  assert.equal(parsed['np.user'], '16265664');
+  assert.equal(parsed['np.key'], 'zotkey123456789012345678');
+  assert.equal(parsed['np.db.refresh'], 'DBREF');
+  assert.equal(parsed['np.gd.refresh'], 'GDR');
+  assert.equal(parsed['np.tr.key'], 'AIza' + 'a'.repeat(35));
+
+  const fromUrl = parseAuthBackup('https://jaeyoonsung.github.io/zotero-plugins/phone/#k=zotkey123456789012345678&u=16265664&d=DBREF2');
+  assert.equal(fromUrl['np.db.refresh'], 'DBREF2');
+  assert.equal(parseAuthBackup('not-a-backup'), null);
+  assert.equal(parseAuthBackup('{"data":{"np.user":"abc","np.key":"short"}}'), null);
+
+  // 4) Even if BOTH localStorage AND IndexedDB auth are wiped, OPFS mirror restores session
+  assert.ok(opfsFiles.has('zoterolink-auth.json'), 'wrote OPFS auth mirror');
+  open.storage.clear();
+  open.window.indexedDB._stores.get('auth').clear();
+  assert.equal(await restoreAuth(), true, 'recovered session from OPFS when localStorage + IDB were empty');
+  assert.equal(open.storage.get('np.key'), 'zotkey123456789012345678');
+  assert.equal(open.storage.get('np.db.refresh'), 'DBREF');
+
+  // 5) Pasting backup JSON into #setup restores Zotero + Dropbox + Google Drive on connect
+  const base = fakeServer();
+  const setup = await boot({
+    stored: {},
+    server: {
+      sent: base.sent,
+      fetchImpl: async (input, init = {}) => {
+        const u = new URL(typeof input === 'string' ? input : input.url);
+        if (u.pathname === '/keys/current') {
+          return new Response(JSON.stringify({userID: 16265664, access: {user: {library: true, write: true, notes: true}}}), {status: 200});
+        }
+        return base.fetchImpl(input, init);
+      }
+    },
+    nav: {clipboard: {readText: async () => json}}
+  });
+  await setup.settle(10);
+  setup.document.getElementById('setup-paste').dispatchEvent(new setup.window.Event('click'));
+  await setup.settle(8);
+  assert.equal(setup.document.getElementById('setup-user').value, '16265664');
+  assert.equal(setup.document.getElementById('setup-key').value, 'zotkey123456789012345678');
+  setup.document.getElementById('setup-go').dispatchEvent(new setup.window.Event('click'));
+  await setup.settle(15);
+  assert.equal(setup.storage.get('np.db.refresh'), 'DBREF', 'restored Dropbox refresh token from backup JSON');
+  assert.equal(setup.storage.get('np.gd.refresh'), 'GDR', 'restored Google Drive refresh token from backup JSON');
+  assert.equal(setup.storage.get('np.tr.key'), 'AIza' + 'a'.repeat(35), 'restored AI translation key from backup JSON');
+  assert.equal(setup.document.getElementById('setup').hidden, true);
+  assert.equal(setup.document.getElementById('main').hidden, false);
 });
