@@ -818,3 +818,97 @@ test('v51 token resilience: Dropbox retries 401 via refresh without forgetting, 
   assert.equal((await rootDb.download('/Zotero/unique.pdf')).byteLength, 777, 'resolves unique PDF outside default /Zotero base');
   await assert.rejects(() => rootDb.download('/Zotero/dup.pdf'), err => err.missing === true, 'refuses ambiguous duplicate in root fallback');
 });
+
+test('v53 cloud probe(): reports ok, empty, missing (+ suggestions), scope, auth, and offline for Dropbox & Google Drive', async () => {
+  // 1) Dropbox ok, empty, missing with candidate folder suggestion, scope, offline, unlinked
+  const unlinked = createDropbox({store: fakeStore({})});
+  assert.equal((await unlinked.probe('/Zotero')).state, 'unlinked');
+
+  let mode = 'ok';
+  const dbStore = fakeStore({'np.db.app': 'A', 'np.db.refresh': 'RT', 'np.db.access': 'AT', 'np.db.until': String(Date.now() + 1e7)});
+  const db = createDropbox({
+    store: dbStore,
+    fetchImpl: async (url, init) => {
+      if (mode === 'offline') throw new TypeError('Load failed');
+      if (url === DROPBOX.list) {
+        if (mode === 'ok') {
+          return new Response(JSON.stringify({
+            entries: [
+              {'.tag': 'file', name: 'paper1.pdf'},
+              {'.tag': 'file', name: 'paper2.pdf'},
+              {'.tag': 'folder', name: 'Sub'}
+            ],
+            has_more: true
+          }), {status: 200});
+        }
+        if (mode === 'empty') return new Response(JSON.stringify({entries: [], has_more: false}), {status: 200});
+        if (mode === 'missing') return new Response('{"error_summary":"path/not_found/"}', {status: 409});
+        if (mode === 'scope') return new Response('{"error_summary":"missing_scope/files.metadata.read"}', {status: 400});
+        if (mode === 'auth') return new Response('expired', {status: 401});
+      }
+      if (url === DROPBOX.search) {
+        const req = JSON.parse(init.body);
+        assert.equal(req.query, 'Zotero');
+        return new Response(JSON.stringify({
+          matches: [
+            {metadata: {metadata: {'.tag': 'folder', name: '0. Zotero', path_display: '/0.Personal folder/0. Zotero'}}},
+            {metadata: {metadata: {'.tag': 'file', name: 'Zotero.pdf', path_display: '/Zotero.pdf'}}}
+          ]
+        }), {status: 200});
+      }
+      if (url === DROPBOX.token) return new Response(JSON.stringify({error: 'invalid_grant'}), {status: 400});
+      return new Response('', {status: 500});
+    }
+  });
+  const ok = await db.probe('/0.Personal folder/0. Zotero');
+  assert.equal(ok.state, 'ok');
+  assert.equal(ok.pdfs, 2);
+  assert.equal(ok.folders, 1);
+  assert.equal(ok.hasMore, true);
+
+  mode = 'empty';
+  assert.equal((await db.probe('/Empty')).state, 'empty');
+
+  mode = 'missing';
+  const miss = await db.probe('/Zotero');
+  assert.equal(miss.state, 'missing');
+  assert.deepEqual(miss.suggestions, ['/0.Personal folder/0. Zotero'], 'suggests matching folder only, ignoring files');
+
+  mode = 'scope';
+  assert.equal((await db.probe('/Zotero')).state, 'scope');
+
+  mode = 'offline';
+  assert.equal((await db.probe('/Zotero')).state, 'offline');
+
+  mode = 'auth';
+  assert.equal((await db.probe('/Zotero')).state, 'auth');
+
+  // 2) Google Drive probe(): ok and missing with top-level suggestion
+  const gd = F.createGoogleDrive({
+    store: fakeStore({'np.gd.client': 'C', 'np.gd.access': 'AT', 'np.gd.until': String(Date.now() + 1e7)}),
+    fetchImpl: async url => {
+      const q = new URL(String(url)).searchParams.get('q') || '';
+      if (q.includes("name = 'Good'") || q.includes("name contains 'Good'")) {
+        return new Response(JSON.stringify({files: [{id: 'D1', name: 'Good'}]}), {status: 200});
+      }
+      if (q.includes("'D1' in parents")) {
+        return new Response(JSON.stringify({files: [{id: 'F1', name: 'x.pdf', mimeType: 'application/pdf'}]}), {status: 200});
+      }
+      if (q.includes("name contains 'Zotero'")) {
+        return new Response(JSON.stringify({files: [{id: 'D2', name: 'My Zotero'}]}), {status: 200});
+      }
+      return new Response(JSON.stringify({files: []}), {status: 200});
+    }
+  });
+  const gdOk = await gd.probe('/Good');
+  assert.equal(gdOk.state, 'ok');
+  assert.equal(gdOk.pdfs, 1);
+  const gdMiss = await gd.probe('/Zotero');
+  assert.equal(gdMiss.state, 'missing');
+  assert.deepEqual(gdMiss.suggestions, ['/My Zotero']);
+
+  // 3) bakedIndex surfaces last error without breaking empty-array fallback
+  const badIdx = F.bakedIndex({dropbox: {linked: true, async list() { throw Object.assign(new Error('expired'), {need: 'dropbox'}); }}});
+  assert.deepEqual(await badIdx.names(), []);
+  assert.equal(badIdx.error.need, 'dropbox');
+});

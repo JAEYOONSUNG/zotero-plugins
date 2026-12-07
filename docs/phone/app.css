@@ -645,7 +645,9 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .set-note code { background:var(--track); border-radius:6px; padding:1px 5px; }
 .set-row .dot { width:9px; height:9px; border-radius:999px; background:var(--muted); flex:none; }
 .set-row .dot.on { background:var(--good); }
+.set-row .dot.warn { background:var(--warm); }
 .set-row .dot.off { background:var(--bad); }
+.set-picks { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px var(--pad) 0; font-size:12px; color:var(--faint); }
 .set-row .seg { flex:none; }
 .set-row .seg button { flex:0 0 auto; padding:0 11px; }
 

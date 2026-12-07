@@ -35,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v52';
+export const BUILD = 'nonmun-v53';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -1125,6 +1125,11 @@ function paintBakedBtn() {
   const loading = cloudLinked() && bakedState === 'loading';
   btn.disabled = loading;
   btn.classList.toggle('loading', loading);
+  btn.setAttribute('aria-busy', String(loading));
+  if (loading) btn.setAttribute('title', t('맥 음성 목록 확인 중…'));
+  else if (bakedState === 'auth') btn.setAttribute('title', t('클라우드 인증 만료 · 설정에서 다시 연결'));
+  else if (bakedState === 'error') btn.setAttribute('title', t('클라우드 목록 오류 · 설정에서 확인'));
+  else btn.removeAttribute('title');
 }
 
 const SORT_ICON_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 20V5M4 8l3-3 3 3"/><path d="M17 4v15M14 16l3 3 3-3"/></svg>';
@@ -3956,24 +3961,68 @@ let bakedList = null;
    was done. One file, read once, and the list shows it from then on. Absent is not an error — it
    means the plugin has not written it, and the rows simply carry what Zotero gave them. */
 let facts = null;
-async function loadFacts() {
+let factsState = 'idle';   // 'idle' | 'loading' | 'ready' | 'missing' | 'auth' | 'offline' | 'error'
+const cloudErrorState = err => {
+  if (!err) return 'error';
+  if (err.need || err.expired) return 'auth';
+  if (isOffline(err)) return 'offline';
+  return 'error';
+};
+async function loadFacts({refresh = false} = {}) {
   const cloud = activeCloud();
-  if (facts || !cloud) return facts;
+  if (!cloud) { factsState = 'idle'; return null; }
+  if (facts && !refresh) { factsState = 'ready'; return facts; }
+  if (refresh) facts = null;
   if (!bakedList) bakedList = bakedIndex({dropbox: cloud, folder: audioFolder()});
+  factsState = 'loading';
+  restState();
   try {
     facts = await libraryFacts({folder: audioFolder(), dropbox: cloud, index: bakedList});
-    if (facts) render({keep: true});
-  } catch (_) { facts = null; }
+    if (facts) {
+      factsState = 'ready';
+      render({keep: true});
+    } else if (bakedList.error) {
+      factsState = cloudErrorState(bakedList.error);
+    } else {
+      factsState = 'missing';
+    }
+  } catch (err) {
+    facts = null;
+    factsState = cloudErrorState(err);
+  }
+  restState();
   return facts;
 }
 export const factsFor = key => (facts && facts.papers && facts.papers[key]) || null;
+
+/* Pure status formatter for Dropbox / Google Drive folder health probes (used in Settings). */
+export function probeSummary(res, {kind = 'pdf'} = {}) {
+  if (!res || res.state === 'checking') return {dot: '', text: t('확인 중…')};
+  if (res.state === 'unlinked') return {dot: 'off', text: t('안 됨')};
+  if (res.state === 'auth') return {dot: 'off', text: t('인증 만료 · 다시 연결')};
+  if (res.state === 'scope') return {dot: 'off', text: t('권한 부족 (metadata.read)')};
+  if (res.state === 'offline') return {dot: '', text: t('오프라인 · 확인 보류')};
+  if (res.state === 'missing') return {dot: 'off', text: t('폴더 없음 · 경로 확인')};
+  if (res.state === 'empty') return {dot: 'warn', text: t('비어 있음')};
+  if (res.state === 'ok') {
+    const plus = res.hasMore ? '+' : '';
+    if (kind === 'audio') {
+      if (res.audio > 0) return {dot: 'on', text: T('정상 · 음성 {0}편', `${res.audio}${plus}`)};
+      return {dot: 'warn', text: t('폴더 있음 · 음성 없음')};
+    }
+    if (res.pdfs > 0) return {dot: 'on', text: T('정상 · PDF {0}개', `${res.pdfs}${plus}`)};
+    if (res.folders > 0) return {dot: 'on', text: T('정상 · 하위 폴더 {0}개', `${res.folders}${plus}`)};
+    return {dot: 'on', text: T('정상 · 항목 {0}개', `${res.items || 0}${plus}`)};
+  }
+  return {dot: 'off', text: res.status ? T('목록 오류 ({0})', res.status) : t('목록 오류')};
+}
 
 /* Which papers the Mac has a voice for, so the library can say so before one is opened. The same
    listing the facts came from, so this costs no request of its own, and it is taken again whenever
    the library is refreshed — the Mac bakes all day and a paper finished at noon should not have to
    wait for the app to be restarted. */
 let bakedNames = null;
-let bakedState = 'idle';   // 'idle' | 'loading' | 'ready' | 'error'
+let bakedState = 'idle';   // 'idle' | 'loading' | 'ready' | 'auth' | 'offline' | 'error'
 const bakedKeys = (() => {
   try {
     const held = JSON.parse(localStorage.getItem(KEYS.bakedKeys) || '[]');
@@ -3987,23 +4036,26 @@ function rememberBakedKey(key) {
 }
 async function loadBaked({refresh = false} = {}) {
   const cloud = activeCloud();
-  if (!cloud) { bakedState = 'idle'; paintBakedBtn(); return null; }
+  if (!cloud) { bakedState = 'idle'; paintBakedBtn(); restState(); return null; }
   if (!bakedList) bakedList = bakedIndex({dropbox: cloud, folder: audioFolder()});
   if (refresh) bakedList.forget();
   if (!bakedNames) {
     bakedState = 'loading';
     paintBakedBtn();
+    restState();
     if (state.bakedOnly) render({keep: true});
   }
   let list = null;
-  try { list = await bakedList.names({refresh}); } catch (_) {
-    bakedState = bakedNames ? 'ready' : 'error';
+  try { list = await bakedList.names({refresh}); } catch (err) {
+    bakedState = bakedNames ? 'ready' : cloudErrorState(err);
     paintBakedBtn();
+    restState();
     return bakedNames;
   }
-  if (!list) {
-    bakedState = bakedNames ? 'ready' : 'error';
+  if (!list || (bakedList.error && !bakedNames)) {
+    bakedState = bakedNames ? 'ready' : cloudErrorState(bakedList.error);
     paintBakedBtn();
+    restState();
     return bakedNames;
   }
   const next = new Set(list.filter(entry => /\.m4b$/i.test(entry.name)).map(entry => String(entry.name).normalize('NFC')));
@@ -4011,6 +4063,7 @@ async function loadBaked({refresh = false} = {}) {
   bakedNames = next;
   bakedState = 'ready';
   paintBakedBtn();
+  restState();
   if (next.size !== was || state.bakedOnly) render({keep: true});
   return bakedNames;
 }
@@ -4622,9 +4675,19 @@ function paperTrouble(error) {
   const card = el('section', {class: 'card'}, msg);
   el('h3', {text: 'PDF를 열지 못했습니다'}, card);
   el('p', {class: 'muted small', text: error.message}, card);
+  if (error.missing) {
+    const checkedPath = (error.source && error.source.path)
+      || (dropbox.linked ? dropbox.base : gdrive.linked ? gdrive.base : '');
+    if (checkedPath) {
+      el('p', {class: 'muted small', text: T('확인한 경로: {0}', checkedPath)}, card);
+    }
+  }
   if (error.need === 'gdrive' || (error.source && error.source.kind === 'gdrive')) {
     const row = el('div', {class: 'actions'}, card);
-    if (gdrive.clientId) {
+    if (error.missing && gdrive.linked) {
+      const go = el('button', {class: 'primary', type: 'button', text: t('폴더 경로 확인')}, row);
+      go.addEventListener('click', () => openSettings());
+    } else if (gdrive.clientId) {
       const quick = el('button', {class: 'primary', type: 'button', text: t('Google Drive 다시 연결')}, row);
       quick.addEventListener('click', async () => {
         try { location.assign(await gdrive.begin(redirectUri())); }
@@ -4638,7 +4701,8 @@ function paperTrouble(error) {
     }
   } else if (error.need === 'dropbox' || (error.source && error.source.kind === 'dropbox') || error.missing) {
     const row = el('div', {class: 'actions'}, card);
-    const label = dropbox.linked ? t('Dropbox 다시 연결')
+    const label = (error.missing && cloudLinked()) ? t('폴더 경로 확인')
+      : dropbox.linked ? t('Dropbox 다시 연결')
       : gdrive.linked ? t('클라우드 설정')
       : t('Dropbox · Google Drive 연결');
     const go = el('button', {class: 'primary', type: 'button', text: label}, row);
@@ -8186,14 +8250,87 @@ function paintSettings() {
   setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
   if (cloudLinked()) {
-    const bakedRow = setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
-    if (!bakedNames) {
-      loadBaked().then(() => {
-        if (!$('settings').hidden && bakedRow.said.isConnected && bakedNames) {
-          bakedRow.said.textContent = T('{0}편', bakedCount().toLocaleString());
+    const bakedRow = setRow(store.card, '맥 음성', t('확인 중…'));
+    const bakedDot = el('span', {class: 'dot', 'aria-hidden': 'true'});
+    bakedRow.row.insertBefore(bakedDot, bakedRow.said);
+    const metaRow = setRow(store.card, t('메타 정보'), t('확인 중…'));
+    const metaDot = el('span', {class: 'dot', 'aria-hidden': 'true'});
+    metaRow.row.insertBefore(metaDot, metaRow.said);
+    const paintCloudRows = () => {
+      if ($('settings').hidden || !bakedRow.row.isConnected) return;
+      if (bakedState === 'loading' || bakedState === 'idle') {
+        bakedDot.className = 'dot warn';
+        bakedRow.said.textContent = t('동기화 중…');
+      } else if (bakedState === 'auth') {
+        bakedDot.className = 'dot off';
+        bakedRow.said.textContent = t('인증 만료 · 다시 연결');
+      } else if (bakedState === 'offline') {
+        bakedDot.className = 'dot';
+        bakedRow.said.textContent = t('오프라인');
+      } else if (bakedState === 'error') {
+        bakedDot.className = 'dot off';
+        bakedRow.said.textContent = t('목록 오류');
+      } else if (bakedNames && bakedNames.size > 0) {
+        bakedDot.className = 'dot on';
+        bakedRow.said.textContent = T('{0}편', bakedCount().toLocaleString());
+      } else {
+        bakedDot.className = 'dot warn';
+        bakedRow.said.textContent = T('{0}편', '0');
+        const cloud = activeCloud();
+        if (cloud && typeof cloud.probe === 'function') {
+          cloud.probe(audioFolder()).then(res => {
+            if ($('settings').hidden || !bakedRow.row.isConnected) return;
+            if (res.state === 'missing') {
+              bakedDot.className = 'dot off';
+              bakedRow.said.textContent = t('폴더 없음 · 경로 확인');
+            } else if (res.state === 'auth') {
+              bakedDot.className = 'dot off';
+              bakedRow.said.textContent = t('인증 만료 · 다시 연결');
+            } else if (res.state === 'empty' || res.state === 'ok') {
+              bakedDot.className = 'dot warn';
+              bakedRow.said.textContent = t('0편 (비어 있음)');
+            }
+          }).catch(() => {});
         }
-      }).catch(() => {});
+      }
+      if (factsState === 'loading' || factsState === 'idle') {
+        metaDot.className = 'dot warn';
+        metaRow.said.textContent = t('동기화 중…');
+      } else if (factsState === 'ready' && facts && facts.papers) {
+        const n = Object.keys(facts.papers).length;
+        metaDot.className = 'dot on';
+        metaRow.said.textContent = T('{0}편 반영', n.toLocaleString());
+      } else if (factsState === 'missing') {
+        metaDot.className = 'dot warn';
+        metaRow.said.textContent = t('library.json 없음');
+      } else if (factsState === 'auth') {
+        metaDot.className = 'dot off';
+        metaRow.said.textContent = t('인증 만료 · 다시 연결');
+      } else if (factsState === 'offline') {
+        metaDot.className = 'dot';
+        metaRow.said.textContent = t('오프라인');
+      } else {
+        metaDot.className = 'dot off';
+        metaRow.said.textContent = t('목록 오류');
+      }
+    };
+    const refreshCloudRows = ({force = false} = {}) => {
+      if (force) {
+        bakedNames = null; bakedState = 'loading';
+        facts = null; factsState = 'loading';
+      }
+      paintCloudRows();
+      Promise.all([
+        loadBaked({refresh: force}).catch(() => {}),
+        loadFacts({refresh: force}).catch(() => {})
+      ]).then(paintCloudRows);
+    };
+    paintCloudRows();
+    if (!bakedNames || factsState === 'idle' || factsState === 'loading') {
+      refreshCloudRows({force: false});
     }
+    bakedRow.row.addEventListener('click', () => refreshCloudRows({force: true}));
+    metaRow.row.addEventListener('click', () => refreshCloudRows({force: true}));
     if (dropbox.linked && gdrive.linked) {
       const curCloud = localStorage.getItem(KEYS.audioCloud) === 'gdrive' ? 'gdrive' : 'dropbox';
       const acRow = setRow(store.card, t('음성 클라우드'), '').row;
@@ -8210,8 +8347,7 @@ function paintSettings() {
           bakedList = null; bakedNames = null; facts = null;
           paintBakedBtn();
           toast('저장했습니다');
-          loadFacts().catch(() => {});
-          loadBaked({refresh: true}).catch(() => {});
+          refreshCloudRows({force: true});
         });
       }
       requestAnimationFrame(() => slide(acSeg));
@@ -8225,12 +8361,12 @@ function paintSettings() {
       const commit = () => {
         const val = clean(inp.value) || AUDIO_BASE;
         localStorage.setItem(AUDIO_KEY, val);
-        bakedList = null; bakedNames = null;
+        bakedList = null; bakedNames = null; facts = null;
         folderRow.said.textContent = val;
         folderRow.said.hidden = false;
         edit.remove();
         toast('저장했습니다');
-        loadBaked({refresh: true}).catch(() => {});
+        refreshCloudRows({force: true});
       };
       saveBtn.addEventListener('click', e => { e.stopPropagation(); commit(); });
       inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
@@ -8256,6 +8392,47 @@ function paintSettings() {
     files.said.textContent = `${T('{0}개', rows.length)} · ${(size / 1048576).toFixed(1)} MB`;
   }).catch(() => { files.said.textContent = t('알 수 없음'); });
 
+  /* Live PDF folder diagnostic row shared by Dropbox & Google Drive cards: checks whether the
+     configured path actually exists and offers 1-tap candidate folder pills when missing. */
+  const attachFolderProbe = ({card, group, cloud, baseInput, defaultBase, onSave}) => {
+    if (!cloud.linked || typeof cloud.probe !== 'function') return () => {};
+    const statusRow = setRow(card, t('폴더 상태'), t('확인 중…'));
+    const statusDot = el('span', {class: 'dot warn', 'aria-hidden': 'true'});
+    statusRow.row.insertBefore(statusDot, statusRow.said);
+    const picks = el('div', {class: 'set-picks', hidden: true}, group);
+    let seq = 0;
+    const runProbe = async () => {
+      const id = ++seq;
+      const target = clean(baseInput.value) || cloud.base || defaultBase;
+      statusDot.className = 'dot warn';
+      statusRow.said.textContent = t('확인 중…');
+      picks.hidden = true;
+      picks.textContent = '';
+      const res = await cloud.probe(target).catch(() => ({state: 'error', path: target}));
+      if (id !== seq || $('settings').hidden || !statusRow.row.isConnected) return;
+      const sum = probeSummary(res, {kind: 'pdf'});
+      statusDot.className = sum.dot ? `dot ${sum.dot}` : 'dot';
+      statusRow.said.textContent = sum.text;
+      if (res.state === 'missing' && Array.isArray(res.suggestions) && res.suggestions.length) {
+        picks.hidden = false;
+        el('span', {text: t('찾은 폴더:')}, picks);
+        for (const cand of res.suggestions) {
+          const btn = el('button', {class: 'pill quiet', type: 'button'}, picks);
+          btn.textContent = cand;
+          btn.addEventListener('click', () => {
+            baseInput.value = cand;
+            onSave(cand);
+            toast('저장했습니다');
+            runProbe();
+          });
+        }
+      }
+    };
+    statusRow.row.addEventListener('click', () => { runProbe(); });
+    runProbe();
+    return runProbe;
+  };
+
   // Dropbox: where the PDFs actually are.
   const drop = setGroup(body, t('Dropbox — PDF 원본'));
   const linked = setRow(drop.card, '연결', dropbox.linked ? '연결됨' : '안 됨');
@@ -8264,6 +8441,10 @@ function paintSettings() {
   linked.row.insertBefore(dot, linked.said);
   const appInput = setField(drop.card, t('앱 키'), dropbox.appKey, 'App key');
   const baseInput = setField(drop.card, t('폴더'), dropbox.base, DEFAULT_BASE);
+  const probeDropbox = attachFolderProbe({
+    card: drop.card, group: drop.group, cloud: dropbox, baseInput, defaultBase: DEFAULT_BASE,
+    onSave: cand => { dropbox.appKey = appInput.value; dropbox.base = cand || DEFAULT_BASE; backupAuth(); }
+  });
   setGo(drop.card, dropbox.linked ? '다시 연결' : '연결', async () => {
     dropbox.appKey = appInput.value;
     dropbox.base = baseInput.value || DEFAULT_BASE;
@@ -8276,11 +8457,12 @@ function paintSettings() {
     dropbox.base = baseInput.value || DEFAULT_BASE;
     backupAuth();
     toast('저장했습니다');
+    probeDropbox();
   });
   if (dropbox.linked) setConfirmGo(drop.card, t('연결 끊기'), t('Dropbox 연결을 끊을까요? · 확인'), () => {
     dropbox.forget();
     backupAuth();
-    bakedList = null; bakedNames = null; facts = null;
+    bakedList = null; bakedNames = null; facts = null; factsState = 'idle'; bakedState = 'idle';
     paintBakedBtn();
     toast('Dropbox 연결을 끊었습니다');
     paintSettings();
@@ -8305,6 +8487,10 @@ function paintSettings() {
   const gdSecretInput = setField(gd.card, t('Client Secret (선택)'), gdrive.clientSecret, t('자동 갱신용 · 비워도 됨'));
   gdSecretInput.type = 'password';
   const gdBaseInput = setField(gd.card, t('폴더'), gdrive.base, DEFAULT_GDRIVE_BASE);
+  const probeGdrive = attachFolderProbe({
+    card: gd.card, group: gd.group, cloud: gdrive, baseInput: gdBaseInput, defaultBase: DEFAULT_GDRIVE_BASE,
+    onSave: cand => { gdrive.clientId = gdClientInput.value; gdrive.clientSecret = gdSecretInput.value; gdrive.base = cand || DEFAULT_GDRIVE_BASE; backupAuth(); }
+  });
   setGo(gd.card, gdrive.linked || gdrive.expired ? t('Google Drive 다시 연결') : t('Google Drive 연결'), async () => {
     gdrive.clientId = gdClientInput.value;
     gdrive.clientSecret = gdSecretInput.value;
@@ -8319,11 +8505,12 @@ function paintSettings() {
     gdrive.base = gdBaseInput.value || DEFAULT_GDRIVE_BASE;
     backupAuth();
     toast('저장했습니다');
+    probeGdrive();
   });
   if (gdrive.linked || gdrive.expired) setConfirmGo(gd.card, t('Google Drive 연결 끊기'), t('Google Drive 연결을 끊을까요? · 확인'), () => {
     gdrive.forget();
     backupAuth();
-    bakedList = null; bakedNames = null; facts = null;
+    bakedList = null; bakedNames = null; facts = null; factsState = 'idle'; bakedState = 'idle';
     paintBakedBtn();
     toast('Google Drive 연결을 끊었습니다');
     paintSettings();
@@ -8429,7 +8616,16 @@ function restState() {
   const node = $('sync-state');
   if (!node || state.busy) return;
   const off = typeof navigator !== 'undefined' && navigator.onLine === false;
-  node.textContent = off ? t('오프라인') : T('마지막 업데이트 {0}', whenSynced());
+  if (off) { node.textContent = t('오프라인'); return; }
+  if (cloudLinked() && (bakedState === 'loading' || factsState === 'loading')) {
+    node.textContent = t('클라우드 확인 중…');
+    return;
+  }
+  if (cloudLinked() && bakedState === 'auth') {
+    node.textContent = t('클라우드 인증 만료');
+    return;
+  }
+  node.textContent = T('마지막 업데이트 {0}', whenSynced());
 }
 
 function whenSynced() {

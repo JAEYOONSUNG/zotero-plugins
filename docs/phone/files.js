@@ -355,6 +355,75 @@ export function createDropbox({
       return rootExact.length === 1 ? rootExact[0].path_display : '';
     },
 
+    /* Lightweight folder & token health check for Settings diagnostics:
+       distinguishes unlinked, auth expired, missing scope, offline, missing path (+ suggestions),
+       empty folder, and healthy folder with PDF/audio/subfolder counts. */
+    async probe(folder = self.base) {
+      const raw = String(folder || '').trim().replace(/\/+$/, '');
+      const path = raw && raw !== '/' ? (raw.startsWith('/') ? raw : '/' + raw) : '';
+      if (!self.linked) return {state: 'unlinked', path: path || '/'};
+      try {
+        const response = await authedPost(DROPBOX.list, token => ({
+          method: 'POST',
+          headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+          body: JSON.stringify({path, recursive: false, limit: 25})
+        }));
+        if (response.ok) {
+          const answer = await response.json().catch(() => ({}));
+          const entries = Array.isArray(answer.entries) ? answer.entries : [];
+          let pdfs = 0, audio = 0, folders = 0, hasFacts = false;
+          for (const e of entries) {
+            if (!e || !e.name) continue;
+            if (e['.tag'] === 'folder') folders++;
+            else if (/\.pdf$/i.test(e.name)) pdfs++;
+            else if (/\.m4b$/i.test(e.name)) audio++;
+            if (e.name === FACTS_FILE) hasFacts = true;
+          }
+          const items = entries.length;
+          return {state: items ? 'ok' : 'empty', path: path || '/', pdfs, audio, folders, hasFacts, items, hasMore: !!answer.has_more};
+        }
+        const text = await response.text().catch(() => '');
+        if (response.status === 401) {
+          set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
+          return {state: 'auth', path: path || '/', error: 'Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'};
+        }
+        if ((response.status === 400 || response.status === 403) && /missing_scope/i.test(text)) {
+          return {state: 'scope', path: path || '/', error: 'files.metadata.read'};
+        }
+        if (response.status === 409 && /not_found|not_folder/i.test(text)) {
+          const leaf = (path.split('/').filter(Boolean).pop() || 'Zotero');
+          const suggestions = [];
+          try {
+            const sr = await authedPost(DROPBOX.search, token => ({
+              method: 'POST',
+              headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+              body: JSON.stringify({query: leaf, options: {max_results: 10, filename_only: true}})
+            }));
+            if (sr.ok) {
+              const sJson = await sr.json().catch(() => ({}));
+              const seen = new Set();
+              for (const m of sJson.matches || []) {
+                const md = m && m.metadata && m.metadata.metadata;
+                if (!md || md['.tag'] !== 'folder' || !md.path_display) continue;
+                if (seen.has(md.path_display)) continue;
+                seen.add(md.path_display);
+                suggestions.push(md.path_display);
+                if (suggestions.length >= 3) break;
+              }
+            }
+          } catch (_) {}
+          return {state: 'missing', path: path || '/', suggestions};
+        }
+        return {state: 'error', path: path || '/', status: response.status, error: `Dropbox (${response.status})`};
+      } catch (err) {
+        if (err && err.need === 'dropbox') return {state: 'auth', path: path || '/', error: err.message || ''};
+        if (err instanceof TypeError || /network|load failed|fetch/i.test(String(err && err.message || ''))) {
+          return {state: 'offline', path: path || '/'};
+        }
+        return {state: 'error', path: path || '/', error: String(err && err.message || '')};
+      }
+    },
+
     forget() {
       for (const key of [DROPBOX_KEYS.refresh, DROPBOX_KEYS.access, DROPBOX_KEYS.until, DROPBOX_KEYS.pkce]) set(key, '');
     }
@@ -782,6 +851,63 @@ export function createGoogleDrive({
       return hit ? `/${hit.name}` : '';
     },
 
+    async probe(folder = self.base) {
+      const cleanPath = stripDriveRoot(folder || '') || '/';
+      if (!self.linked) return {state: self.expired ? 'auth' : 'unlinked', path: cleanPath};
+      try {
+        const dir = await resolveFolder(cleanPath);
+        if (!dir) {
+          const leaf = escDriveQ(cleanPath.split('/').filter(Boolean).pop() || 'Zotero');
+          const suggestions = [];
+          try {
+            const found = await apiGet(GDRIVE.files, {
+              q: `mimeType = 'application/vnd.google-apps.folder' and 'root' in parents and name contains '${leaf}' and trashed = false`,
+              pageSize: '5',
+              fields: 'files(id,name)',
+              supportsAllDrives: 'true',
+              includeItemsFromAllDrives: 'true'
+            });
+            const seen = new Set();
+            for (const f of (found && found.files) || []) {
+              if (!f || !f.name) continue;
+              const cand = `/${f.name}`;
+              if (seen.has(cand)) continue;
+              seen.add(cand);
+              suggestions.push(cand);
+              if (suggestions.length >= 3) break;
+            }
+          } catch (_) {}
+          return {state: 'missing', path: cleanPath, suggestions};
+        }
+        const params = {
+          q: `'${escDriveQ(dir.id)}' in parents and trashed = false`,
+          pageSize: '25',
+          fields: 'nextPageToken,files(id,name,mimeType)',
+          supportsAllDrives: 'true',
+          includeItemsFromAllDrives: 'true'
+        };
+        if (dir.driveId) { params.corpora = 'drive'; params.driveId = dir.driveId; }
+        const answer = await apiGet(GDRIVE.files, params);
+        const files = Array.isArray(answer && answer.files) ? answer.files : [];
+        let pdfs = 0, audio = 0, folders = 0, hasFacts = false;
+        for (const f of files) {
+          if (!f || !f.name) continue;
+          if (f.mimeType === 'application/vnd.google-apps.folder') folders++;
+          else if (/\.pdf$/i.test(f.name)) pdfs++;
+          else if (/\.m4b$/i.test(f.name)) audio++;
+          if (f.name === FACTS_FILE) hasFacts = true;
+        }
+        const items = files.length;
+        return {state: items ? 'ok' : 'empty', path: cleanPath, pdfs, audio, folders, hasFacts, items, hasMore: !!(answer && answer.nextPageToken)};
+      } catch (err) {
+        if (err && (err.need === 'gdrive' || err.expired)) return {state: 'auth', path: cleanPath, error: err.message || ''};
+        if (err instanceof TypeError || /network|load failed|fetch/i.test(String(err && err.message || ''))) {
+          return {state: 'offline', path: cleanPath};
+        }
+        return {state: 'error', path: cleanPath, error: String(err && err.message || '')};
+      }
+    },
+
     forget() {
       folderIds.clear();
       for (const key of [GDRIVE_KEYS.refresh, GDRIVE_KEYS.access, GDRIVE_KEYS.until, GDRIVE_KEYS.pkce, GDRIVE_KEYS.state, GDRIVE_KEYS.expired]) {
@@ -886,13 +1012,19 @@ export function bakedPaths(title, folder = AUDIO_BASE, copies = 4) {
    minutes, and the pull to refresh throws it away outright. */
 export const INDEX_FRESH = 180000;
 export function bakedIndex({dropbox, folder = AUDIO_BASE, fresh = INDEX_FRESH, now = () => Date.now()} = {}) {
-  let held = null, at = 0, asking = null;
+  let held = null, at = 0, asking = null, lastError = null;
   return {
     async names({refresh = false} = {}) {
       if (held && !refresh && now() - at < fresh) return held;
-      if (!dropbox || !dropbox.linked) { held = []; at = now(); return held; }
+      if (!dropbox || !dropbox.linked) { held = []; at = now(); lastError = null; return held; }
       // Two papers opened at once ask one question between them.
-      if (!asking) asking = dropbox.list(folder).catch(() => null).then(list => {
+      if (!asking) asking = dropbox.list(folder).then(list => {
+        lastError = null;
+        return list;
+      }).catch(err => {
+        lastError = err || new Error('list failed');
+        return null;
+      }).then(list => {
         asking = null;
         if (list) { held = list; at = now(); }
         return held || [];
@@ -905,7 +1037,8 @@ export function bakedIndex({dropbox, folder = AUDIO_BASE, fresh = INDEX_FRESH, n
       return list.some(entry => entry.name === name);
     },
     get taken() { return at; },
-    forget() { held = null; at = 0; }
+    get error() { return lastError; },
+    forget() { held = null; at = 0; lastError = null; }
   };
 }
 

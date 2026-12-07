@@ -5594,3 +5594,75 @@ test('v51 guards: backup JSON export/parse, OPFS fallback restore, manifest stab
   assert.equal(setup.document.getElementById('setup').hidden, true);
   assert.equal(setup.document.getElementById('main').hidden, false);
 });
+
+test('v53 Settings diagnostics: shows live audio, library.json metadata, missing folder status, and 1-tap suggested folder fix', async () => {
+  const base = fakeServer();
+  const server = {
+    sent: base.sent,
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.hostname === 'api.dropboxapi.com') {
+        if (url.pathname.endsWith('/files/list_folder')) {
+          const req = JSON.parse(init.body || '{}');
+          if (req.path === '/논문 음성') {
+            return new Response(JSON.stringify({
+              entries: [
+                {'.tag': 'file', name: 'A.m4b', path_display: '/논문 음성/A.m4b', size: 100},
+                {'.tag': 'file', name: 'B.m4b', path_display: '/논문 음성/B.m4b', size: 100},
+                {'.tag': 'file', name: 'library.json', path_display: '/논문 음성/library.json', size: 80}
+              ],
+              has_more: false
+            }), {status: 200});
+          }
+          if (req.path === '/Zotero') {
+            return new Response('{"error_summary":"path/not_found/"}', {status: 409});
+          }
+          if (req.path === '/0.Personal folder/0. Zotero') {
+            return new Response(JSON.stringify({
+              entries: [{'.tag': 'file', name: 'p1.pdf'}, {'.tag': 'file', name: 'p2.pdf'}],
+              has_more: true
+            }), {status: 200});
+          }
+        }
+        if (url.pathname.endsWith('/files/search_v2')) {
+          return new Response(JSON.stringify({
+            matches: [{metadata: {metadata: {'.tag': 'folder', name: '0. Zotero', path_display: '/0.Personal folder/0. Zotero'}}}]
+          }), {status: 200});
+        }
+      }
+      if (url.hostname === 'content.dropboxapi.com') {
+        return new Response(JSON.stringify({papers: {AAA: {if: 45}, BBB: {if: 60}, CCC: {if: 20}}, journals: {}}), {status: 200});
+      }
+      return base.fetchImpl(input, init);
+    }
+  };
+  const open = await boot({
+    server,
+    stored: {
+      'np.user': '16265664', 'np.key': 'k'.repeat(24),
+      'np.db.app': 'APP1', 'np.db.refresh': 'RT', 'np.db.access': 'AT',
+      'np.db.until': String(Date.now() + 1e7),
+      'np.db.base': '/Zotero'
+    }
+  });
+  await open.settle(20);
+  const {probeSummary} = await import(new URL(`../app.js?boot=${boots}`, here));
+  assert.equal(probeSummary({state: 'missing'}).dot, 'off');
+  assert.equal(probeSummary({state: 'empty'}).dot, 'warn');
+  assert.match(probeSummary({state: 'ok', pdfs: 12, hasMore: true}).text, /PDF 12\+개/);
+
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  const body = open.document.getElementById('settings-body');
+  assert.match(body.textContent, /맥 음성\s*2편/, 'shows loaded audio file count');
+  assert.match(body.textContent, /메타 정보\s*3편 반영/, 'shows loaded library.json count');
+  assert.match(body.textContent, /폴더 상태\s*폴더 없음 · 경로 확인/, 'flags nonexistent /Zotero folder clearly');
+
+  // One-tap suggested folder button fixes dropbox.base and re-probes to green OK!
+  const pickBtn = [...body.querySelectorAll('.set-picks button')].find(b => b.textContent === '/0.Personal folder/0. Zotero');
+  assert.ok(pickBtn, 'offers 1-tap suggested folder pill');
+  pickBtn.dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(open.storage.get('np.db.base'), '/0.Personal folder/0. Zotero');
+  assert.match(body.textContent, /폴더 상태\s*정상 · PDF 2\+개/, 're-probes immediately and turns OK');
+});
