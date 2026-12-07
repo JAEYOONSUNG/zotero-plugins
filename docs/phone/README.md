@@ -119,10 +119,12 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
   3. Optionally enter your own **Gemini** (`AIza…`, sent via `x-goog-api-key` header) or **OpenAI** (`sk-…`) key under **Settings → Translation** for higher-quality technical terminology; refused keys notify you via toast before falling back. *(DeepL is omitted because its API blocks direct browser CORS requests.)*
 - **Visible-first lazy loading & caching:** translates visible paragraphs first (or tap **Translate all** / stop anytime — paced with a 429 rate-limit circuit breaker) and caches results in `IndexedDB` (up to 150 papers) for offline re-reading.
 
-### Highlighting, underlining & memos
+### Highlighting, underlining, Apple Pencil ink & memos
 - Works natively in **both** the **Mobile Article Reader (`Read`)** and the **Original PDF (`PDF`)** view.
-- Select text to reveal a floating frosted-glass bar: **Highlight**, **Underline**, **Copy**, inline **Memo**, and **all eight Zotero colours** as one-tap dots. Tap any existing mark to recolour, edit its memo, copy, or delete.
-- **True Zotero annotation items:** every mark is posted as a child of the PDF attachment in bottom-left PDF user-space coordinates with a valid Zotero sort index (`\d{5}|\d{6}|\d{5}`), hyphenation tidied (`RNA-\nguided` kept, `fif-\nty` joined). Desktop Zotero picks it up automatically via Zotero's streaming sync API.
+- Select text to reveal a floating frosted-glass bar: **Highlight**, **Underline**, **Copy**, inline **Memo**, and **all eight Zotero colours** as one-tap dots. Tap or trackpad-click any existing mark to recolour, edit its memo, copy, or delete.
+- **Apple Pencil & freehand ink (`PDF` mode):** tap **Draw** (`필기`, or press `P`) to sketch directly on PDF pages with 120 Hz coalesced pointer sampling, automatic palm rejection, 8 Zotero colours, 3 pen widths, and instant **Undo** (`⌘Z`). Saved as native Zotero `ink` annotations (`annotationType: 'ink'`, PDF bottom-left user-space vector paths) and renders existing Zotero Desktop/iPad drawings cleanly as crisp SVG.
+- **iPad & desktop layout:** on screens `≥ 900 px` (iPad landscape / Mac), the library opens in a **Master-Detail Split View** (`390 px` list + right detail pane) for one-tap and arrow-key paper switching without losing scroll position. Inside the reader (`≥ 860 px`), the navigator rail, paper view, and pinned figures or side-by-side translation sit side-by-side with responsive width clamping and trackpad pinch-to-zoom (Safari gesture & `Ctrl+wheel`).
+- **True Zotero annotation items:** every highlight, underline, and ink drawing is posted as a child of the PDF attachment in bottom-left PDF user-space coordinates with a valid Zotero sort index (`\d{5}|\d{6}|\d{5}`), hyphenation tidied (`RNA-\nguided` kept, `fif-\nty` joined). Desktop Zotero picks it up automatically via Zotero's streaming sync API.
 - **One-tap annotation export:** copy every highlight and note in page order with the paper's citation header.
 - **Offline write queue:** edits made without signal are stored as intentions in `IndexedDB` and merged safely against the server (`If-Unmodified-Since-Version`) when connectivity returns.
 
@@ -142,13 +144,23 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 
 ## Keyboard shortcuts (iPad / desktop)
 
-| Key | Action |
-|---|---|
-| `Space` | Play / pause read-aloud player |
-| `←` / `→` | Previous / next sentence |
-| `/` or `f` | Focus search box |
-| `Esc` | Close active overlay, translation panel, mark bar, field, or screen |
-| `Return` | Finish multi-select picking |
+| Key | Context | Action |
+|---|---|---|
+| `/` · `f` · `⌘K` | Library / Split Detail | Focus library search box |
+| `↑` / `↓` or `k` / `j` | Library / Split Detail (`≥ 900 px`) | Select previous / next paper |
+| `r` | Library / Split Detail | Sync library |
+| `Return` | Multi-select | Finish multi-select picking |
+| `⌘F` | Paper reader | Find in paper |
+| `Space` / `Shift+Space` · `PageDown` / `PageUp` | Paper reader | Scroll down / up one screen *(or play/pause when audio is active)* |
+| `←` / `→` | Paper reader | Previous / next page *(or previous / next sentence when audio is active)* |
+| `+` / `-` / `0` *(or `⌘+` / `⌘-` / `⌘0`)* | Paper reader | Zoom in / out / reset *(PDF)* or font size *(Read)* |
+| `m` | Paper reader | Toggle Read ↔ PDF mode |
+| `g` | Paper reader | Toggle Figures · References · Outline rail |
+| `t` | Paper reader | Toggle split-view translation |
+| `p` | Paper reader (PDF) | Toggle Apple Pencil / freehand draw mode |
+| `⌘Z` | Paper reader (Draw mode) | Undo last ink stroke |
+| `Space` · `←` / `→` | Read-aloud player | Play / pause · previous / next sentence |
+| `Esc` | Anywhere | Close active lightbox, citation, menu, draw mode, mark bar, panel, or screen |
 
 ---
 

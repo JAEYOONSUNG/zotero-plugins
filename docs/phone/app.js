@@ -23,7 +23,8 @@ import {fileSource, createDropbox, createGoogleDrive, returningCode, returningGo
         bakedAudio, bakedMarks, bakedIndex, bakedPaths, keepBaked, libraryFacts, flagOf, bandOf,
         inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY} from './files.js';
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
-import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, annotationBody, asItem, markText} from './marks.js';
+import {COLOURS, DEFAULT_COLOUR, KINDS, INK_WIDTHS, DEFAULT_INK_WIDTH, isColour,
+        annotationBody, inkAnnotationBody, asItem, markText} from './marks.js';
 import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel, normalizeRun,
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
@@ -35,7 +36,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v53';
+export const BUILD = 'nonmun-v54';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -47,7 +48,8 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold', pinRatio: 'np.pin.ratio', colOpen: 'np.col.open',
               trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key', audioCloud: 'np.cloud.audio',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
-              markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip'};
+              markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip',
+              inkColour: 'np.ink.colour', inkWidth: 'np.ink.width'};
 const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽음'], ['done', '완료']];
 const STATUS_TAG = {unread: '/unread', reading: '/reading', done: '/done'};
 const TAG_STATUS = {'/unread': 'unread', '/reading': 'reading', '/done': 'done'};
@@ -714,6 +716,8 @@ async function flushWrites({quiet = true} = {}) {
           const saved = await postMark(write.value, {token});
           if (saved && paper.attachment && write.value && write.value.parentItem === paper.attachment.key) {
             paper.localMarks = paper.localMarks.filter(row => row._queueId !== write.id);
+            const undoEntry = (paper.inkUndo || []).find(e => e.tempItem && e.tempItem._queueId === write.id);
+            if (undoEntry) { undoEntry.key = saved.key || ''; undoEntry.version = saved.version || 0; }
             keepMark(saved);
           }
         }
@@ -969,17 +973,51 @@ function steadyKeyboard() {
    way the stack and the screen cannot drift apart. */
 const sheets = [];
 const SHEET_IDS = ['detail', 'listen', 'paper', 'collections', 'settings'];
+export const MASTER_DETAIL_MIN = 900;
+let activeDetailKey = '';
+
+/* Wide iPad landscape / desktop: library list and paper detail stay side-by-side so switching papers
+   needs one tap without losing scroll position or closing the list. Keeping split-detail on while
+   a full-screen sheet (reader/settings) covers detail avoids reflowing #main underneath. */
+function hasSplitDetail() {
+  return (window.innerWidth || 0) >= MASTER_DETAIL_MIN
+    && sheets.some(s => s.id === 'detail')
+    && !!($('detail') && !$('detail').hidden);
+}
+export function isMasterDetail() {
+  return hasSplitDetail() && !sheets.some(s => s.id !== 'detail');
+}
+function paintCurrentRow() {
+  const list = $('list');
+  if (!list) return;
+  const want = hasSplitDetail() ? activeDetailKey : '';
+  for (const row of list.querySelectorAll('.row[data-key]')) {
+    row.classList.toggle('current', !!want && row.dataset.key === want);
+  }
+}
+function syncMasterDetail() {
+  const layoutSplit = hasSplitDetail();
+  const activeSplit = isMasterDetail();
+  if (document.body && document.body.classList) document.body.classList.toggle('split-detail', layoutSplit);
+  paintCurrentRow();
+  return activeSplit;
+}
 
 /* What is underneath a sheet is not reachable while it is open — not by a swipe of VoiceOver and
    not by a tab — and the eye is put at the top of what just opened. */
 function layerUp() {
   const top = sheets.length ? sheets[sheets.length - 1].id : '';
+  const split = syncMasterDetail();
   for (const id of ['main', ...SHEET_IDS]) {
     const node = $(id);
     if (!node) continue;
-    const below = !!top && id !== top;
+    const below = !!top && id !== top && !(split && top === 'detail' && id === 'main');
     node.toggleAttribute('inert', below);
     if (SHEET_IDS.includes(id)) node.setAttribute('aria-hidden', String(below && node.hidden));
+  }
+  const detailNode = $('detail');
+  if (detailNode && !detailNode.hidden) {
+    detailNode.setAttribute('aria-modal', String(!split));
   }
 }
 
@@ -1013,6 +1051,10 @@ function closeSheet(id) {
 function popped() {
   const sheet = sheets.pop();
   if (!sheet) return;
+  // In split view the library list stayed live and scrollable, so keep its current offset instead of a stale click offset.
+  if (sheet.id === 'detail' && document.body && document.body.classList && document.body.classList.contains('split-detail') && $('list')) {
+    state.at = $('list').scrollTop || 0;
+  }
   const node = $(sheet.id);
   if (node) node.hidden = true;
   layerUp();
@@ -1037,6 +1079,7 @@ function dragBack(id) {
   const move = x => { at = x; screen.style.transform = x ? `translateX(${Math.round(x)}px)` : ''; };
   screen.addEventListener('touchstart', event => {
     from = null; axis = ''; at = 0;
+    if (id === 'detail' && document.body && document.body.classList && document.body.classList.contains('split-detail')) return;
     if (!onTop() || !event.touches || event.touches.length !== 1) return;
     const touch = event.touches[0];
     if (touch.clientX > BACK_EDGE) return;
@@ -2150,6 +2193,7 @@ function render({keep = false} = {}) {
   sayCount(rows.length);
   paintScope(rows.length);
   paintBakedBtn();
+  paintCurrentRow();
 
   drawTip(list);
   drawResume(list);
@@ -2469,6 +2513,8 @@ async function resolvePaperMeta(item) {
 /* ---------- one paper ---------- */
 /* Going back puts the list where it was left, with as much of it drawn as there was. */
 function leftDetail() {
+  activeDetailKey = '';
+  syncMasterDetail();
   state.shown = Math.max(state.shown, state.drawn || 0);
   render({keep: true});
   requestAnimationFrame(() => { $('list').scrollTop = state.at || 0; });
@@ -2533,6 +2579,7 @@ function renderAffiliationRows(list, panel) {
 async function openDetail(key) {
   const item = state.items.find(x => x.key === key);
   if (!item) return;
+  activeDetailKey = key;
   localStorage.setItem(KEYS.seen + key, String(Date.now()));
   const initTitle = displayTitleOf(item);
   $('detail-title').textContent = initTitle || '논문';
@@ -2540,6 +2587,7 @@ async function openDetail(key) {
   body.textContent = '';
   body.dataset.key = key;
   openSheet('detail', leftDetail);
+  syncMasterDetail();
   body.scrollTop = 0;
   followScroll(body, $('detail').querySelector('.top'), {after: 112});
 
@@ -2898,7 +2946,8 @@ async function openDetail(key) {
           const text = el('span', {class: 'mark-text'}, line);
           const quote = clean(mark.data.annotationText || '');
           const comment = clean(mark.data.annotationComment || '');
-          el('span', {text: quote || comment || '(그림 주석)'}, text);
+          const fallbackLabel = mark.data.annotationType === 'ink' ? t('(필기 주석)') : t('(그림 주석)');
+          el('span', {text: quote || comment || fallbackLabel}, text);
           if (quote && comment) el('span', {class: 'mark-comment', text: comment}, text);
           const page = place ? place.page : Number(mark.data.annotationPageLabel) || 0;
           if (page) el('span', {class: 'muted small', text: T('{0}쪽', page)}, line);
@@ -4714,6 +4763,8 @@ function paperTrouble(error) {
 const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 0, marks: [], localMarks: [], markHints: new Map(), text: [],
                // What the mark bar is showing, if anything: words held ('picked') or a mark tapped ('made').
                picked: null, tapped: null, mode: '',
+               // Apple Pencil / freehand ink drawing mode in PDF view.
+               inkOn: false, inkUndo: [],
                // Auto-converted mobile article reader ('read') vs original PDF ('pdf').
                viewMode: 'read', article: null, articlePages: null, pageSizes: null, articlePage: 1, initialPage: 1,
                artObserver: null, renderedFigs: new Set(), figQueue: [], figBusy: false, pdfError: false,
@@ -4796,6 +4847,8 @@ function leftPaper() {
   $('paper').classList.remove('bare');
   showPageNow(false);
   showMenu(false);
+  setPaperInk(false);
+  paper.inkUndo = [];
   hideMarkBar({keep: false});
   closePaperOverlays();
   disconnectArticleObserver();
@@ -4831,7 +4884,10 @@ function leftPaper() {
 }
 
 async function openPaper(item, {at = 0} = {}) {
+  setPaperInk(false);
+  paper.inkUndo = [];
   if (paper.viewer) { paper.viewer.destroy(); paper.viewer = null; }
+  if ($('paper-ink')) $('paper-ink').disabled = true;
   disconnectArticleObserver();
   paper.following = 0;
   paper.bytes = null;
@@ -4896,6 +4952,9 @@ async function openPaper(item, {at = 0} = {}) {
   buildPaperModeToggle();
   updateArticleFontButtons();
   $('paper-size').hidden = paper.viewMode !== 'read';
+  if ($('paper-ink')) $('paper-ink').hidden = paper.viewMode !== 'pdf';
+  setPaperInk(false);
+  paper.inkUndo = [];
   openSheet('paper', leftPaper);
   const msg = $('paper-msg');
   showPaperMessage(true);
@@ -4937,10 +4996,16 @@ async function openPaper(item, {at = 0} = {}) {
         drawMarkBar('made', {...hit, mark: localRow ? {...mark, localRow} : mark});
       },
       /* A tap on an in-text Fig. / Table / Reference citation link opens the pinned figure or citation popover. */
-      onLinkTap: (link) => { markTapped = Date.now(); handlePaperLinkTap(link); }
+      onLinkTap: (link) => { markTapped = Date.now(); handlePaperLinkTap(link); },
+      /* Apple Pencil / pen freehand stroke completed in PDF view -> native Zotero ink annotation. */
+      onInk: stroke => { makeInk(stroke); }
     });
-    await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: paper.viewMode === 'read'});   // pdf.js takes the buffer over; the kept copy must survive
+    const deferredOpen = paper.viewMode === 'read';
+    await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: deferredOpen});   // pdf.js takes the buffer over; the kept copy must survive
     paper.bytes = bytes;
+    if ($('paper-ink')) $('paper-ink').disabled = false;
+    // If the reader switched from Read -> PDF while pdf.js was opening, render the visible pages now.
+    if (deferredOpen && paper.viewMode === 'pdf') paper.viewer.resize();
     // The marks go on after the pages exist to put them on; they may have arrived while it loaded.
     if (paper.marks.length || paper.localMarks.length) syncPaperMarks();
     const back = paper.initialPage;
@@ -5102,6 +5167,8 @@ function closeFinder() {
   paper.finds = [];
   paper.findAt = -1;
   paper.findNeedle = '';
+  const pq = $('paper-q');
+  if (pq && document.activeElement === pq && typeof pq.blur === 'function') pq.blur();
   const box = $('paper-finder');
   if (box) { box.hidden = true; box.classList.remove('stepping'); }
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
@@ -5286,9 +5353,19 @@ const markColour = () => (isColour(localStorage.getItem(KEYS.markColour)) ? loca
    PDF view and Mobile Article view always reflect the exact same set of highlights and underlines. */
 function allPaperMarks() {
   const liveKeys = new Set(paper.marks.map(m => m.key).filter(Boolean));
-  const liveSorts = new Set(paper.marks.map(m => m.data && m.data.annotationSortIndex).filter(Boolean));
+  const liveSorts = new Set(paper.marks
+    .filter(m => m.data && m.data.annotationType !== 'ink')
+    .map(m => m.data.annotationSortIndex).filter(Boolean));
+  const liveInkPos = new Set(paper.marks
+    .filter(m => m.data && m.data.annotationType === 'ink')
+    .map(m => m.data.annotationPosition).filter(Boolean));
   const locals = (paper.localMarks || []).filter(m => {
     if (m.key && liveKeys.has(m.key)) return false;
+    // Ink strokes on the same horizontal line share an annotationSortIndex, so dedupe ink by exact path payload.
+    if (m.data && m.data.annotationType === 'ink') {
+      const pos = m.data.annotationPosition;
+      return !(pos && liveInkPos.has(pos));
+    }
     const si = m.data && m.data.annotationSortIndex;
     if (si && liveSorts.has(si)) return false;
     return true;
@@ -5751,8 +5828,10 @@ function drawMarkBar(mode, info) {
       });
     });
   } else {
-    const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
-    copy.addEventListener('click', () => copyPicked());
+    if (info.mark.kind !== 'ink') {
+      const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
+      copy.addEventListener('click', () => copyPicked());
+    }
     if (info.mark.key) {
       const memo = el('button', {class: 'pill quiet', type: 'button', text: '메모'}, tools);
       memo.addEventListener('click', () => {
@@ -5829,6 +5908,166 @@ export async function sendMark({attachment, picked, kind = 'highlight', colour =
     const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token});
     return {body, saved: null, held: true, queueId};
   }
+}
+
+export async function sendInk({attachment, paths = [], colour = DEFAULT_COLOUR, width = DEFAULT_INK_WIDTH,
+                               pageIndex = 0, pageLabel = '', pageHeight = 0, comment = ''} = {}) {
+  if (!attachment) throw new Error(t('필기를 저장할 PDF 첨부가 없습니다'));
+  const body = inkAnnotationBody({attachment, colour, width, pageIndex, pageLabel, paths, pageHeight, comment});
+  const token = writeTokenFor();
+  try { return {body, saved: await postMark(body, {token}), held: false, queueId: null}; }
+  catch (error) {
+    if (!error.offline && !error.busy) throw error;
+    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token});
+    return {body, saved: null, held: true, queueId};
+  }
+}
+
+const inkColour = () => {
+  const held = localStorage.getItem(KEYS.inkColour);
+  return isColour(held) ? held : '#ff6666';
+};
+const inkWidth = () => {
+  const held = Number(localStorage.getItem(KEYS.inkWidth));
+  return INK_WIDTHS.includes(held) ? held : DEFAULT_INK_WIDTH;
+};
+
+function paintInkBar() {
+  const bar = $('paper-ink-bar');
+  if (!bar) return;
+  bar.textContent = '';
+  bar.hidden = !paper.inkOn;
+  if (!paper.inkOn) return;
+  const nowColour = inkColour();
+  const nowWidth = inkWidth();
+  const row = el('div', {class: 'mark-colours', role: 'group', 'aria-label': '색'}, bar);
+  for (const {id, hex} of COLOURS) {
+    const named = MARK_NAMES.find(([name]) => name === id);
+    const dot = el('button', {
+      class: `dot${hex === nowColour ? ' on' : ''}`, type: 'button',
+      style: `--mark:${hex}`, 'aria-pressed': String(hex === nowColour),
+      'aria-label': named ? named[1] : id
+    }, row);
+    dot.addEventListener('click', () => {
+      localStorage.setItem(KEYS.inkColour, hex);
+      if (paper.viewer) paper.viewer.setDrawMode({on: true, colour: hex, width: inkWidth()});
+      paintInkBar();
+    });
+  }
+  const widths = el('div', {class: 'ink-widths', role: 'group', 'aria-label': t('펜 굵기')}, bar);
+  const wLabels = [t('가는 펜'), t('보통 펜'), t('굵은 펜')];
+  INK_WIDTHS.forEach((w, idx) => {
+    const on = Math.abs(w - nowWidth) < 0.05;
+    const btn = el('button', {
+      class: `ink-w${on ? ' on' : ''}`, type: 'button',
+      'aria-pressed': String(on), 'aria-label': wLabels[idx] || String(w)
+    }, widths);
+    el('i', {style: `--w:${Math.round(w * 2 + 2)}px`, 'aria-hidden': 'true'}, btn);
+    btn.addEventListener('click', () => {
+      localStorage.setItem(KEYS.inkWidth, String(w));
+      if (paper.viewer) paper.viewer.setDrawMode({on: true, colour: inkColour(), width: w});
+      paintInkBar();
+    });
+  });
+  const undo = el('button', {class: 'pill quiet', type: 'button', text: '실행 취소'}, bar);
+  undo.disabled = !paper.inkUndo.length;
+  undo.addEventListener('click', () => { undoLastInk(); });
+  const done = el('button', {class: 'pill on', type: 'button', text: '완료'}, bar);
+  done.addEventListener('click', () => setPaperInk(false));
+}
+
+function setPaperInk(on) {
+  const next = !!on && paper.viewMode === 'pdf' && !!paper.viewer;
+  paper.inkOn = next;
+  const btn = $('paper-ink');
+  if (btn) {
+    btn.classList.toggle('on', next);
+    btn.setAttribute('aria-pressed', String(next));
+  }
+  if (next) {
+    hideMarkBar({keep: false});
+    if (paper.viewer) paper.viewer.clearSelection();
+  }
+  if (paper.viewer && typeof paper.viewer.setDrawMode === 'function') {
+    paper.viewer.setDrawMode({on: next, colour: inkColour(), width: inkWidth()});
+  }
+  paintInkBar();
+}
+
+async function makeInk(stroke) {
+  if (!stroke || !paper.attachment) return;
+  const attKey = paper.attachment.key;
+  const colour = stroke.colour || inkColour();
+  const width = stroke.width || inkWidth();
+  let body;
+  try {
+    body = inkAnnotationBody({
+      attachment: attKey, colour, width,
+      pageIndex: stroke.pageIndex, pageLabel: stroke.pageLabel,
+      paths: stroke.paths, pageHeight: stroke.pageHeight
+    });
+  } catch (_) { return; }
+  const tempItem = asItem(body);
+  paper.localMarks = [...paper.localMarks, tempItem];
+  const entry = {key: '', tempItem, version: 0, cancelled: false};
+  paper.inkUndo.push(entry);
+  syncPaperMarks();
+  paintInkBar();
+  try {
+    const {saved, held, queueId} = await sendInk({
+      attachment: attKey, colour, width,
+      pageIndex: stroke.pageIndex, pageLabel: stroke.pageLabel,
+      paths: stroke.paths, pageHeight: stroke.pageHeight
+    });
+    if (entry.cancelled) {
+      if (saved && saved.key) clearMark({key: saved.key, version: saved.version || 0}).catch(() => {});
+      else if (held && queueId) await dropQueued(row => row.id === queueId);
+      return;
+    }
+    if (!paper.attachment || paper.attachment.key !== attKey) return;
+    if (saved) {
+      paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
+      entry.key = saved.key || '';
+      entry.version = saved.version || 0;
+      keepMark(saved);
+    } else if (held && queueId) {
+      tempItem._queueId = queueId;
+    }
+  } catch (error) {
+    if (entry.cancelled) return;
+    paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
+    paper.inkUndo = paper.inkUndo.filter(e => e !== entry);
+    unpaintMark();
+    paintInkBar();
+    if (error.status === 403) showKeyTrouble();
+    toast(error.message);
+  }
+}
+
+async function undoLastInk() {
+  const entry = paper.inkUndo.pop();
+  if (!entry) return;
+  entry.cancelled = true;
+  paintInkBar();
+  if (entry.key) {
+    const held = paper.marks.find(row => row.key === entry.key);
+    paper.marks = paper.marks.filter(row => row.key !== entry.key);
+    syncPaperMarks();
+    try {
+      const {held: kept} = await clearMark({key: entry.key, version: held ? held.version : entry.version});
+      toast(kept ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '필기를 지웠습니다');
+    } catch (error) {
+      if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
+      toast(error.message);
+    }
+    return;
+  }
+  paper.localMarks = paper.localMarks.filter(row => row !== entry.tempItem);
+  if (entry.tempItem && entry.tempItem._queueId) {
+    await dropQueued(row => row.id === entry.tempItem._queueId);
+  }
+  unpaintMark();
+  toast('필기를 지웠습니다');
 }
 
 /* A mark made. It is drawn before the server has answered — a highlight that appears a second
@@ -5995,6 +6234,11 @@ function applyPaperViewMode(nextMode, {save = true, syncPage = true} = {}) {
     requestAnimationFrame(() => slide(track));
   }
   $('paper-size').hidden = target !== 'read';
+  if ($('paper-ink')) {
+    $('paper-ink').hidden = target !== 'pdf';
+    $('paper-ink').disabled = !paper.viewer;
+  }
+  if (target !== 'pdf') setPaperInk(false);
   if ($('paper-stage').hidden) return;
   if (target === 'read') {
     hideMarkBar({keep: false});
@@ -7784,6 +8028,8 @@ async function dropMark() {
     const local = hit.mark.localRow;
     if (local) {
       paper.localMarks = paper.localMarks.filter(row => row !== local);
+      paper.inkUndo = (paper.inkUndo || []).filter(e => e.tempItem !== local);
+      if (paper.inkOn) paintInkBar();
       if (local._queueId) {
         await dropQueued(row => row.id === local._queueId);
         toast('표시를 지웠습니다');
@@ -7794,6 +8040,8 @@ async function dropMark() {
   }
   const held = paper.marks.find(row => row.key === key);
   paper.marks = paper.marks.filter(row => row.key !== key);
+  paper.inkUndo = (paper.inkUndo || []).filter(e => e.key !== key);
+  if (paper.inkOn) paintInkBar();
   syncPaperMarks();
   try {
     const {held: kept} = await clearMark({key, version: held ? held.version : 0});
@@ -8933,6 +9181,68 @@ function takePasted(text) {
   return false;
 }
 
+/* Pure keyboard shortcut router for iPad Magic Keyboard & Mac Safari (including Korean IME via event.code). */
+export function routeShortcut(event, {top = '', inInput = false, paperMode = 'read', inkOn = false, splitDetail = false, canSplit = splitDetail, readingAudio = false} = {}) {
+  const key = String((event && event.key) || '');
+  const code = String((event && event.code) || '');
+  if (!key && !code) return '';
+  const isLetter = ch => key.toLowerCase() === ch || code === `Key${ch.toUpperCase()}`;
+  const mod = !!(event.metaKey || event.ctrlKey);
+  const inLibrary = !top || top === 'main' || (top === 'detail' && splitDetail);
+  if (key === 'Escape') return 'escape';
+  if (mod && !event.altKey) {
+    if (isLetter('f') && top === 'paper') return 'find';
+    if (isLetter('k') && inLibrary) return 'search';
+    if (isLetter('z') && !event.shiftKey && !inInput && top === 'paper' && inkOn) return 'undo-ink';
+    if (top === 'paper' && (key === '+' || key === '=')) return 'zoom-in';
+    if (top === 'paper' && (key === '-' || key === '_')) return 'zoom-out';
+    if (top === 'paper' && key === '0') return 'zoom-reset';
+    return '';
+  }
+  if (inInput || event.altKey) return '';
+  if (readingAudio && (top === 'listen' || top === 'paper')) {
+    if (key === ' ' || key === 'Spacebar') return 'play-toggle';
+    if (key === 'ArrowLeft') return 'audio-prev';
+    if (key === 'ArrowRight') return 'audio-next';
+  }
+  if (top === 'paper') {
+    if (key === 'PageDown' || (!readingAudio && (key === ' ' || key === 'Spacebar') && !event.shiftKey)) return 'scroll-down';
+    if (key === 'PageUp' || (!readingAudio && (key === ' ' || key === 'Spacebar') && event.shiftKey)) return 'scroll-up';
+    if (!readingAudio && key === 'ArrowRight') return 'page-next';
+    if (!readingAudio && key === 'ArrowLeft') return 'page-prev';
+    if (key === '+' || key === '=') return 'zoom-in';
+    if (key === '-' || key === '_') return 'zoom-out';
+    if (key === '0') return 'zoom-reset';
+    if (isLetter('t')) return 'toggle-tr';
+    if (isLetter('g')) return 'toggle-guide';
+    if (isLetter('m')) return 'toggle-mode';
+    if (isLetter('p') && paperMode === 'pdf') return 'toggle-ink';
+    return '';
+  }
+  if (inLibrary) {
+    if (key === '/' || isLetter('f')) return 'search';
+    if (canSplit && (key === 'ArrowDown' || isLetter('j'))) return 'list-next';
+    if (canSplit && (key === 'ArrowUp' || isLetter('k'))) return 'list-prev';
+    if (isLetter('r')) return 'sync';
+    if (key === 'Enter') return 'list-enter';
+  }
+  return '';
+}
+
+function stepLibrarySelection(delta) {
+  const rows = render.rows || [];
+  if (!rows.length) return;
+  const idx = activeDetailKey ? rows.findIndex(r => r.key === activeDetailKey) : -1;
+  const nextIdx = idx < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, idx + delta));
+  const picked = rows[nextIdx];
+  if (!picked) return;
+  openDetail(picked.key);
+  const rowEl = $('list') && $('list').querySelector(`.row[data-key="${picked.key}"]`);
+  if (rowEl && typeof rowEl.scrollIntoView === 'function') {
+    try { rowEl.scrollIntoView({block: 'nearest'}); } catch (_) {}
+  }
+}
+
 function wire() {
   $('btn-picked').addEventListener('click', () => setPicking(false));
   $('pick-mark').addEventListener('click', pickMarkMenu);
@@ -9145,10 +9455,12 @@ function wire() {
   $('settings-back').addEventListener('click', () => closeSheet('settings'));
   addEventListener('popstate', onPopState);
   /* A keyboard, for the iPad with one attached and for Safari on a Mac: the keys the phone's own
-     apps answer to. Nothing fires while something is being typed into. */
+     apps answer to. Nothing fires while something is being typed into (except Escape & Cmd shortcuts). */
   addEventListener('keydown', event => {
-    // Keep Tab cycling inside the topmost open overlay (lightbox takes priority over sheets).
-    if (event.key === 'Tab' && (sheets.length || !$('paper-lb').hidden)) {
+    const split = isMasterDetail();
+    const top = sheets.length ? sheets[sheets.length - 1].id : 'main';
+    // Keep Tab cycling inside the topmost modal overlay (skipping split Master-Detail so #main <-> #detail stays natural).
+    if (event.key === 'Tab' && (!$('paper-lb').hidden || (sheets.length && !(split && top === 'detail')))) {
       const topNode = !$('paper-lb').hidden ? $('paper-lb') : $(sheets[sheets.length - 1].id);
       if (topNode && !topNode.hidden) {
         const focusable = [...topNode.querySelectorAll('button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled])')]
@@ -9161,11 +9473,14 @@ function wire() {
       }
     }
     const into = document.activeElement;
-    const typing = into && (into.tagName === 'INPUT' || into.tagName === 'TEXTAREA' || into.isContentEditable);
+    const hiddenFocus = !!(into && typeof into.closest === 'function' && into.closest('[hidden]'));
+    const typing = !!(into && !hiddenFocus && (into.tagName === 'INPUT' || into.tagName === 'TEXTAREA' || into.tagName === 'SELECT' || into.isContentEditable));
     if (event.key === 'Escape') {
       if (!$('paper-lb').hidden) { closeLightbox(); return; }
       if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
       if (!$('paper-menu').hidden) { showMenu(false); return; }
+      if (paper.inkOn) { setPaperInk(false); return; }
+      if (!$('paper-mark').hidden) { hideMarkBar({keep: false}); return; }
       if (!$('paper-pin').hidden) { closePinnedFigures(); return; }
       if (paper.trOpen) { closePaperTranslation(); return; }
       if (!$('paper-nav').hidden) { togglePaperNav(false); return; }
@@ -9178,8 +9493,8 @@ function wire() {
       if (state.picking) setPicking(false);
       return;
     }
-    if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
     if (!$('paper-lb').hidden) {
+      if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key === 'ArrowLeft' || event.key === '[') {
         event.preventDefault();
         const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, -1);
@@ -9210,7 +9525,7 @@ function wire() {
         renderLightbox();
         return;
       }
-      if (event.key === 'p' || event.key === 'P') {
+      if (event.key === 'p' || event.key === 'P' || event.code === 'KeyP') {
         event.preventDefault();
         const fig = paper.lbFig;
         closeLightbox();
@@ -9228,32 +9543,88 @@ function wire() {
       }
       return;
     }
-    const top = sheets.length ? sheets[sheets.length - 1].id : 'main';
-    if (top === 'paper') {
-      if (event.key === 'g' || event.key === 'G') { event.preventDefault(); togglePaperNav(); return; }
-      if (event.key === 'm' || event.key === 'M') {
-        event.preventDefault();
-        applyPaperViewMode(paper.viewMode === 'read' ? 'pdf' : 'read', {save: true, syncPage: true});
-        return;
-      }
+    const audioPlaying = !!(listen.player && typeof listen.player.state === 'function' && listen.player.state().status === 'playing');
+    const readingAudio = !!(listen.player && (top === 'listen' || (top === 'paper' && audioPlaying)));
+    const canSplit = split || (window.innerWidth || 0) >= MASTER_DETAIL_MIN;
+    const action = routeShortcut(event, {
+      top, inInput: typing, paperMode: paper.viewMode, inkOn: paper.inkOn, splitDetail: split, canSplit, readingAudio
+    });
+    if (!action) return;
+    if (action === 'list-enter') {
+      if (state.picking) { event.preventDefault(); setPicking(false); }
+      return;
     }
-    const reading = (top === 'listen' || top === 'paper') && listen.player;
-    if (reading && (event.key === ' ' || event.key === 'Spacebar')) {
-      event.preventDefault();
+    event.preventDefault();
+    if (action === 'search') {
+      const q = $('q');
+      if (q) { q.focus(); if (typeof q.select === 'function') q.select(); }
+      return;
+    }
+    if (action === 'find') {
+      const box = $('paper-finder');
+      if (box && box.hidden) {
+        box.hidden = false;
+        $('paper-jump').hidden = true;
+        findInPaper($('paper-q').value);
+      }
+      const pq = $('paper-q');
+      if (pq) { pq.focus(); if (typeof pq.select === 'function') pq.select(); }
+      return;
+    }
+    if (action === 'undo-ink') { undoLastInk(); return; }
+    if (action === 'toggle-guide') { togglePaperNav(); return; }
+    if (action === 'toggle-mode') {
+      applyPaperViewMode(paper.viewMode === 'read' ? 'pdf' : 'read', {save: true, syncPage: true});
+      return;
+    }
+    if (action === 'toggle-tr') {
+      if (paper.trOpen) closePaperTranslation();
+      else openPaperTranslation();
+      return;
+    }
+    if (action === 'toggle-ink') { setPaperInk(!paper.inkOn); return; }
+    if (action === 'play-toggle' && listen.player) {
       const playing = listen.player.state().status === 'playing';
       if (playing) listen.player.pause(); else listen.player.play();
       return;
     }
-    if (reading && event.key === 'ArrowLeft') { event.preventDefault(); listen.player.prev(); return; }
-    if (reading && event.key === 'ArrowRight') { event.preventDefault(); listen.player.next(); return; }
-    // The library: what every list on a desktop answers to.
-    if (top !== 'main') return;
-    if (event.key === '/' || event.key === 'f' || event.key === 'F') {
-      event.preventDefault();
-      $('q').focus();
+    if (action === 'audio-prev' && listen.player) { listen.player.prev(); return; }
+    if (action === 'audio-next' && listen.player) { listen.player.next(); return; }
+    if (action === 'scroll-down' || action === 'scroll-up') {
+      const scroller = paper.viewMode === 'pdf' ? $('paper-view') : $('paper-article');
+      if (scroller) {
+        const step = Math.max(120, Math.round((scroller.clientHeight || 500) * 0.9)) * (action === 'scroll-down' ? 1 : -1);
+        if (typeof scroller.scrollBy === 'function') scroller.scrollBy({top: step, behavior: 'smooth'});
+        else scroller.scrollTop = (scroller.scrollTop || 0) + step;
+      }
       return;
     }
-    if (event.key === 'Enter' && state.picking) setPicking(false);
+    if (action === 'page-next' || action === 'page-prev') {
+      const delta = action === 'page-next' ? 1 : -1;
+      const total = paper.pages || (paper.article && paper.article.meta && paper.article.meta.pages) || 0;
+      const cur = paper.viewMode === 'pdf' && paper.viewer ? paper.viewer.page() : (paper.articlePage || 1);
+      const next = Math.max(1, total ? Math.min(total, cur + delta) : cur + delta);
+      if (next !== cur) gotoPaperPage(next, {preferPdf: paper.viewMode === 'pdf'});
+      return;
+    }
+    if (action === 'zoom-in') {
+      if (paper.viewMode === 'pdf' && paper.viewer) paper.viewer.zoomBy(1);
+      else stepArticleFont(1);
+      return;
+    }
+    if (action === 'zoom-out') {
+      if (paper.viewMode === 'pdf' && paper.viewer) paper.viewer.zoomBy(-1);
+      else stepArticleFont(-1);
+      return;
+    }
+    if (action === 'zoom-reset') {
+      if (paper.viewMode === 'pdf' && paper.viewer) paper.viewer.setZoom(1);
+      else { setReadSize('1'); updateArticleFontButtons(); }
+      return;
+    }
+    if (action === 'list-next') { stepLibrarySelection(1); return; }
+    if (action === 'list-prev') { stepLibrarySelection(-1); return; }
+    if (action === 'sync') { sync(); }
   });
   pullToRefresh($('list'), () => sync());
   followScroll($('list'), $('main').querySelector('.top'));
@@ -9579,7 +9950,8 @@ function wire() {
   let bareWait = null;
   $('paper-view').addEventListener('click', event => {
     const on = event.target;
-    if (on && typeof on.closest === 'function' && on.closest('#paper-mark')) return;
+    if (paper.inkOn) return;
+    if (on && typeof on.closest === 'function' && (on.closest('#paper-mark') || on.closest('#paper-ink-bar'))) return;
     showMenu(false);
     /* A tap that was about a mark, or that put the mark bar away, is not also a tap about the
        chrome: the bar stands over the page, and the tap that dismisses it would otherwise take
@@ -9937,7 +10309,9 @@ function wire() {
   $('paper-play').addEventListener('click', () => { if (listen.player) listen.player.toggle(); });
   $('paper-prev').addEventListener('click', () => { if (listen.player) listen.player.prev(); });
   $('paper-next').addEventListener('click', () => { if (listen.player) listen.player.next(); });
+  if ($('paper-ink')) $('paper-ink').addEventListener('click', () => setPaperInk(!paper.inkOn));
   addEventListener('resize', () => {
+    layerUp();
     for (const track of document.querySelectorAll('.seg')) slide(track);
     if (!$('paper-pin').hidden) applyPinRatio();
     if (paper.trOpen) applyTrLayout();

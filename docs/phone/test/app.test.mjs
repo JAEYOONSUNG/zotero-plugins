@@ -2108,6 +2108,7 @@ test('every rule in the stylesheet is for a class the app still asks for', () =>
   for (const m of text.matchAll(/class: *`([^`]*)`/g)) add(m[1]);
   for (const m of text.matchAll(/classList\.(?:add|remove|toggle|contains)\(([^)]*)\)/g)) add(m[1]);
   for (const m of text.matchAll(/className *= *[`'"]([^`'"]*)/g)) add(m[1]);
+  for (const m of text.matchAll(/setAttribute\('class', *'([^']*)'\)/g)) add(m[1]);
   for (const m of text.matchAll(/(?:querySelector|querySelectorAll|matches|closest)\('([^']*)'\)/g)) add(m[1]);
   const styled = new Set();
   for (const m of read('app.css').replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/\.([a-z][a-z0-9-]*)/g)) styled.add(m[1]);
@@ -5665,4 +5666,120 @@ test('v53 Settings diagnostics: shows live audio, library.json metadata, missing
   await open.settle(20);
   assert.equal(open.storage.get('np.db.base'), '/0.Personal folder/0. Zotero');
   assert.match(body.textContent, /폴더 상태\s*정상 · PDF 2\+개/, 're-probes immediately and turns OK');
+});
+
+test('v54 iPad: Master-Detail split view, native Zotero ink posting & offline queue, and unified keyboard shortcuts', async () => {
+  const base = fakeServer();
+  const open = await boot({
+    server: base,
+    stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24)}
+  });
+  await open.settle(20);
+  const {isMasterDetail, routeShortcut, sendInk} = await import(new URL(`../app.js?boot=${boots}`, here));
+
+  // 1) Pure routeShortcut covers every iPad Magic Keyboard & Mac Safari context cleanly (including Korean IME)
+  assert.equal(routeShortcut({key: 'f', metaKey: true}, {top: 'paper', inInput: true}), 'find');
+  assert.equal(routeShortcut({key: 'ㄹ', code: 'KeyF', metaKey: true}, {top: 'paper', inInput: true}), 'find');
+  assert.equal(routeShortcut({key: 'k', metaKey: true}, {top: 'main'}), 'search');
+  assert.equal(routeShortcut({key: 'k', metaKey: true}, {top: 'detail', splitDetail: true}), 'search');
+  assert.equal(routeShortcut({key: 'k', metaKey: true}, {top: 'detail', splitDetail: false}), '');
+  assert.equal(routeShortcut({key: 'z', metaKey: true}, {top: 'paper', inkOn: true}), 'undo-ink');
+  assert.equal(routeShortcut({key: 'ㅋ', code: 'KeyZ', metaKey: true}, {top: 'paper', inkOn: true}), 'undo-ink');
+  assert.equal(routeShortcut({key: 'z', metaKey: true}, {top: 'paper', inkOn: true, inInput: true}), '', 'Cmd+Z in text input never undoes ink');
+  assert.equal(routeShortcut({key: 'z', metaKey: true}, {top: 'paper', inkOn: false}), '');
+  assert.equal(routeShortcut({key: 'p'}, {top: 'paper', paperMode: 'pdf'}), 'toggle-ink');
+  assert.equal(routeShortcut({key: 'ㅔ', code: 'KeyP'}, {top: 'paper', paperMode: 'pdf'}), 'toggle-ink');
+  assert.equal(routeShortcut({key: 'p'}, {top: 'paper', paperMode: 'read'}), '');
+  assert.equal(routeShortcut({key: 't'}, {top: 'paper'}), 'toggle-tr');
+  assert.equal(routeShortcut({key: 'ㅅ', code: 'KeyT'}, {top: 'paper'}), 'toggle-tr');
+  assert.equal(routeShortcut({key: 'g'}, {top: 'paper'}), 'toggle-guide');
+  assert.equal(routeShortcut({key: 'm'}, {top: 'paper'}), 'toggle-mode');
+  assert.equal(routeShortcut({key: '+'}, {top: 'paper'}), 'zoom-in');
+  assert.equal(routeShortcut({key: '-'}, {top: 'paper'}), 'zoom-out');
+  assert.equal(routeShortcut({key: '0'}, {top: 'paper'}), 'zoom-reset');
+  assert.equal(routeShortcut({key: 'ArrowRight'}, {top: 'paper', paperMode: 'pdf', readingAudio: false}), 'page-next');
+  assert.equal(routeShortcut({key: 'ArrowRight'}, {top: 'paper', paperMode: 'pdf', readingAudio: true}), 'audio-next');
+  assert.equal(routeShortcut({key: ' '}, {top: 'paper', paperMode: 'pdf', readingAudio: false}), 'scroll-down');
+  assert.equal(routeShortcut({key: ' ', shiftKey: true}, {top: 'paper', paperMode: 'pdf', readingAudio: false}), 'scroll-up');
+  assert.equal(routeShortcut({key: 'PageDown'}, {top: 'paper', paperMode: 'read'}), 'scroll-down');
+  assert.equal(routeShortcut({key: 'PageUp'}, {top: 'paper', paperMode: 'read'}), 'scroll-up');
+  assert.equal(routeShortcut({key: ' '}, {top: 'paper', paperMode: 'pdf', readingAudio: true}), 'play-toggle');
+  assert.equal(routeShortcut({key: 'ArrowDown'}, {top: 'main', canSplit: true}), 'list-next');
+  assert.equal(routeShortcut({key: 'ArrowDown'}, {top: 'main', canSplit: false}), '', 'narrow screens keep native arrow scroll');
+  assert.equal(routeShortcut({key: 'j'}, {top: 'detail', splitDetail: true}), 'list-next');
+  assert.equal(routeShortcut({key: 'ㅓ', code: 'KeyJ'}, {top: 'detail', splitDetail: true}), 'list-next');
+  assert.equal(routeShortcut({key: 'k'}, {top: 'detail', splitDetail: true}), 'list-prev');
+  assert.equal(routeShortcut({key: 'r'}, {top: 'main'}), 'sync');
+  assert.equal(routeShortcut({key: '/'}, {top: 'main'}), 'search');
+  assert.equal(routeShortcut({key: '/'}, {top: 'main', inInput: true}), '');
+  assert.equal(routeShortcut({key: 'Escape'}, {top: 'paper', inInput: true}), 'escape');
+
+  // 2) Master-Detail split view activates at >= 900px: #main stays interactive (!inert), switching papers updates in place
+  open.window.innerWidth = 1180;
+  const rows = [...open.document.querySelectorAll('#list .row.paper')];
+  assert.ok(rows.length >= 2, 'at least two papers rendered in list');
+  rows[0].dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(15);
+  assert.equal(isMasterDetail(), true, 'Master-Detail active at 1180px');
+  assert.equal(open.document.body.classList.contains('split-detail'), true);
+  assert.equal(open.document.getElementById('main').hasAttribute('inert'), false, '#main stays interactive in split mode');
+  assert.equal(open.document.getElementById('detail').getAttribute('aria-modal'), 'false');
+  assert.equal(rows[0].classList.contains('current'), true, 'active row highlighted');
+
+  // ArrowDown steps to the next paper in place without leaving Master-Detail
+  const firstKey = open.document.getElementById('detail-body').dataset.key;
+  open.window.dispatchEvent(Object.assign(new open.window.Event('keydown'), {key: 'ArrowDown', preventDefault() {}}));
+  await open.settle(15);
+  const secondKey = open.document.getElementById('detail-body').dataset.key;
+  assert.notEqual(secondKey, firstKey, 'ArrowDown switched to next paper');
+  assert.equal(isMasterDetail(), true);
+
+  // Opening a full-screen sheet (Settings) over split detail keeps body.split-detail intact (no #main reflow) while making #main inert
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.equal(open.document.body.classList.contains('split-detail'), true, 'keeps split-detail layout under full-screen sheet to avoid list reflow');
+  assert.equal(isMasterDetail(), false, 'active top sheet is settings, not detail');
+  assert.equal(open.document.getElementById('main').hasAttribute('inert'), true, '#main is inert behind settings');
+  open.document.getElementById('settings-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.equal(isMasterDetail(), true, 'closing settings returns cleanly to split detail');
+  assert.equal(open.document.getElementById('main').hasAttribute('inert'), false);
+
+  // Rotating down to iPhone/iPad Portrait (< 900px) cleanly exits split mode and makes #main inert
+  open.window.innerWidth = 390;
+  open.window.dispatchEvent(new open.window.Event('resize'));
+  await open.settle(8);
+  assert.equal(isMasterDetail(), false);
+  assert.equal(open.document.body.classList.contains('split-detail'), false);
+  assert.equal(open.document.getElementById('main').hasAttribute('inert'), true, 'below 900px #main is modal-inert behind #detail');
+
+  // 3) sendInk posts native Zotero annotationType:'ink' payload with Zotero-Write-Token
+  const sent = await sendInk({
+    attachment: 'ATT1', colour: '#ff6666', width: 2.5,
+    pageIndex: 0, pageLabel: '1', paths: [[72, 700, 180, 680, 260, 710]], pageHeight: 792
+  });
+  assert.equal(sent.held, false);
+  assert.equal(sent.body.annotationType, 'ink');
+  assert.equal(sent.body.parentItem, 'ATT1');
+  const pos = JSON.parse(sent.body.annotationPosition);
+  assert.equal(pos.pageIndex, 0);
+  assert.equal(pos.width, 2.5);
+  assert.deepEqual(pos.paths, [[72, 700, 180, 680, 260, 710]]);
+  const postCall = base.sent.find(s => s.method === 'POST' && /\/items$/.test(s.path) && Array.isArray(s.body) && s.body[0]?.annotationType === 'ink');
+  assert.ok(postCall, 'posted ink annotation to Zotero /items');
+  assert.ok(postCall.headers['Zotero-Write-Token'], 'carried Zotero-Write-Token for idempotency');
+
+  // 4) Offline ink queues cleanly instead of throwing
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  try {
+    const offline = await sendInk({
+      attachment: 'ATT1', colour: '#2ea8e5', width: 4.5,
+      pageIndex: 1, pageLabel: '2', paths: [[50, 500, 120, 520]], pageHeight: 792
+    });
+    assert.equal(offline.held, true, 'queued ink write when offline');
+    assert.ok(offline.queueId, 'assigned IndexedDB queueId for undo/sync');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

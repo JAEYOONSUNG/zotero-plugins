@@ -24,6 +24,8 @@ export const COLOURS = [
 ];
 export const DEFAULT_COLOUR = COLOURS[0].hex;
 export const KINDS = ['highlight', 'underline'];
+export const INK_WIDTHS = [1.5, 2.5, 4.5];
+export const DEFAULT_INK_WIDTH = 2.5;
 
 /* A colour Zotero would refuse is not sent: it would be taken as far as the server and come back
    as a failure the reader cannot act on. */
@@ -181,13 +183,156 @@ export function asItem(body, {key = '', version = 0} = {}) {
   return {key: String(key), version: Number(version) || 0, data: {key: String(key), version: Number(version) || 0, ...body}};
 }
 
+/* Zotero's ink annotations store flat [x1, y1, x2, y2, ...] strokes in PDF user space (bottom-left
+   origin). These helpers convert Apple Pencil / pointer strokes into exact Zotero API v3 payloads
+   and simplify 120Hz ProMotion point streams with Ramer-Douglas-Peucker so syncing stays fast. */
+export function inkBounds(paths, pad = 2) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const path of paths || []) {
+    if (!Array.isArray(path)) continue;
+    for (let i = 0; i < path.length - 1; i += 2) {
+      const x = Number(path[i]), y = Number(path[i + 1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!Number.isFinite(minX)) return null;
+  const p = Math.max(0, Number(pad) || 0);
+  const x1 = Math.round((minX - p) * 1000) / 1000;
+  const y1 = Math.round((minY - p) * 1000) / 1000;
+  const x2 = Math.round(Math.max(maxX + p, x1 + 1) * 1000) / 1000;
+  const y2 = Math.round(Math.max(maxY + p, y1 + 1) * 1000) / 1000;
+  return [x1, y1, x2, y2];
+}
+
+export function simplifyStroke(flat, epsilon = 0.6) {
+  if (!Array.isArray(flat) || flat.length < 4) return [];
+  const pts = [];
+  for (let i = 0; i < flat.length - 1; i += 2) {
+    const x = Number(flat[i]), y = Number(flat[i + 1]);
+    if (Number.isFinite(x) && Number.isFinite(y)) pts.push([x, y]);
+  }
+  if (pts.length < 2) return [];
+  const epsSq = Math.max(0, Number(epsilon) || 0) ** 2;
+  const keep = new Uint8Array(pts.length);
+  keep[0] = 1;
+  keep[pts.length - 1] = 1;
+  const stack = [[0, pts.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    if (b - a <= 1) continue;
+    const [ax, ay] = pts[a], [bx, by] = pts[b];
+    const dx = bx - ax, dy = by - ay, lenSq = dx * dx + dy * dy;
+    let best = -1, bestDist = -1;
+    for (let i = a + 1; i < b; i++) {
+      const [px, py] = pts[i];
+      let dSq;
+      if (lenSq < 1e-9) {
+        dSq = (px - ax) ** 2 + (py - ay) ** 2;
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+        const cx = ax + t * dx, cy = ay + t * dy;
+        dSq = (px - cx) ** 2 + (py - cy) ** 2;
+      }
+      if (dSq > bestDist) { bestDist = dSq; best = i; }
+    }
+    if (best > 0 && bestDist > epsSq) {
+      keep[best] = 1;
+      stack.push([a, best], [best, b]);
+    }
+  }
+  const out = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (!keep[i]) continue;
+    out.push(Math.round(pts[i][0] * 1000) / 1000, Math.round(pts[i][1] * 1000) / 1000);
+  }
+  return out;
+}
+
+export function toPdfPath({frame, points, view} = {}) {
+  const width = Number(frame && frame.width) || 0, height = Number(frame && frame.height) || 0;
+  const pw = Number(view && view.width) || 0, ph = Number(view && view.height) || 0;
+  if (!width || !height || !pw || !ph || !Array.isArray(points) || points.length < 2) return [];
+  const toPdf = (x, y) => (view.convertToPdfPoint ? view.convertToPdfPoint(x, y) : [x, ph - y]);
+  const out = [];
+  for (const pt of points) {
+    if (!pt) continue;
+    const cx = Number(pt.x), cy = Number(pt.y);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+    const vx = ((cx - frame.left) / width) * pw;
+    const vy = ((cy - frame.top) / height) * ph;
+    const [px, py] = toPdf(vx, vy);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+    out.push(Math.round(px * 1000) / 1000, Math.round(py * 1000) / 1000);
+  }
+  return out.length >= 4 ? out : [];
+}
+
+export function inkAnnotationBody({attachment, colour = DEFAULT_COLOUR, comment = '',
+                                   pageIndex = 0, pageLabel = '', paths = [],
+                                   width = DEFAULT_INK_WIDTH, pageHeight = 0} = {}) {
+  if (!attachment) throw new Error('a mark belongs to a file');
+  const cleanPaths = (paths || [])
+    .map(p => simplifyStroke(p, 0.5))
+    .filter(p => p.length >= 4);
+  if (!cleanPaths.length) throw new Error('a mark needs somewhere to be');
+  const bbox = inkBounds(cleanPaths, 1);
+  if (!bbox) throw new Error('a mark needs somewhere to be');
+  const strokeWidth = Math.max(0.5, Math.min(20, Number(width) || DEFAULT_INK_WIDTH));
+  return {
+    itemType: 'annotation',
+    parentItem: String(attachment),
+    annotationType: 'ink',
+    annotationText: '',
+    annotationComment: markText(comment),
+    annotationColor: isColour(colour) ? String(colour).toLowerCase() : DEFAULT_COLOUR,
+    annotationPageLabel: String(pageLabel || pageIndex + 1),
+    annotationSortIndex: sortIndex({pageIndex, rects: [bbox], pageHeight, offset: 0}),
+    annotationPosition: JSON.stringify({
+      pageIndex: Math.max(0, Math.floor(pageIndex)),
+      paths: cleanPaths,
+      width: Math.round(strokeWidth * 100) / 100
+    }),
+    tags: []
+  };
+}
+
+function distToSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
 /* Which mark a tap landed on, given the marks drawn on that page as shares of it. The topmost
    match wins, as the smallest does among overlapping ones: a word highlighted inside a highlighted
-   sentence is the one meant. */
+   sentence is the one meant. Ink marks hit-test distance to their actual polyline strokes so
+   circling a paragraph does not swallow taps inside it. */
 export function markAt(boxes, {x = 0, y = 0} = {}) {
   let best = null, area = Infinity;
   for (const box of boxes || []) {
     if (!box || !box.rect) continue;
+    if (Array.isArray(box.paths) && box.paths.length) {
+      const tol = Math.max(1.8, Number(box.tol) || 0);
+      const {left, top, width, height} = box.rect;
+      if (x < left - tol || x > left + width + tol || y < top - tol || y > top + height + tol) continue;
+      let minDist = Infinity;
+      for (const poly of box.paths) {
+        if (!Array.isArray(poly) || poly.length < 2) continue;
+        for (let i = 0; i < poly.length - 1; i++) {
+          const d = distToSegment(x, y, poly[i][0], poly[i][1], poly[i + 1][0], poly[i + 1][1]);
+          if (d < minDist) minDist = d;
+        }
+      }
+      if (minDist <= tol) {
+        const size = minDist * 2;
+        if (size < area) { best = box; area = size; }
+      }
+      continue;
+    }
     const {left, top, width, height} = box.rect;
     // A line is a few millimetres tall; a tap needs a little more than that to be fair.
     const pad = Math.max(0, 1.2 - height / 2);

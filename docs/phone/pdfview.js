@@ -8,7 +8,8 @@
    The arithmetic is kept out of the drawing (fitScale, nearestPage, nearby) so it is checked
    without a canvas. */
 
-import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf} from './marks.js';
+import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf,
+        toPdfPath, simplifyStroke, inkBounds, DEFAULT_INK_WIDTH} from './marks.js';
 import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems, orderPageLines} from './figures.js';
 
 export const MAX_PIXELS = 4e6;   // one page's canvas, about an A4 at 200dpi: iOS gives up well above this
@@ -153,17 +154,57 @@ export function markRects(view, rects) {
   return out;
 }
 
+/* Convert Zotero ink paths (flat [x1, y1, ...] PDF user-space arrays) into SVG path strings inside
+   the page viewport (0..width, 0..height), honouring rotated PDF pages via convertToViewportPoint. */
+export function inkSvgPaths(view, paths) {
+  const width = (view && view.width) || 0, height = (view && view.height) || 0;
+  if (!width || !height || !Array.isArray(paths)) return [];
+  const toVp = (x, y) => (view.convertToViewportPoint ? view.convertToViewportPoint(x, y) : [x, height - y]);
+  const out = [];
+  for (const path of paths) {
+    if (!Array.isArray(path) || path.length < 4) continue;
+    const segs = [];
+    for (let i = 0; i < path.length - 1; i += 2) {
+      const x = Number(path[i]), y = Number(path[i + 1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const [vx, vy] = toVp(x, y);
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
+      const rx = Math.round(vx * 100) / 100, ry = Math.round(vy * 100) / 100;
+      segs.push(segs.length ? `L${rx} ${ry}` : `M${rx} ${ry}`);
+    }
+    if (segs.length >= 2) out.push(segs.join(' '));
+  }
+  return out;
+}
+
 /* Zotero stores a mark's place as a JSON string; a damaged one is simply not drawn. */
 export function markPlace(annotation) {
   const data = (annotation && annotation.data) || annotation || {};
   let place = data.annotationPosition;
   if (typeof place === 'string') { try { place = JSON.parse(place); } catch (_) { place = null; } }
-  if (!place || !Array.isArray(place.rects)) return null;
+  if (!place) return null;
+  const kind = String(data.annotationType || 'highlight');
+  if (kind === 'ink' && Array.isArray(place.paths) && place.paths.length) {
+    const bbox = inkBounds(place.paths, 2);
+    if (!bbox) return null;
+    return {
+      page: Number(place.pageIndex || 0) + 1,
+      rects: [bbox],
+      paths: place.paths,
+      width: Number(place.width) || DEFAULT_INK_WIDTH,
+      colour: String(data.annotationColor || '#ffd400'),
+      kind: 'ink',
+      text: String(data.annotationText || data.annotationComment || ''),
+      key: String((annotation && annotation.key) || data.key || ''),
+      version: Number((annotation && annotation.version) || data.version || 0)
+    };
+  }
+  if (!Array.isArray(place.rects)) return null;
   return {
     page: Number(place.pageIndex || 0) + 1,
     rects: place.rects,
     colour: String(data.annotationColor || '#ffd400'),
-    kind: String(data.annotationType || 'highlight'),
+    kind,
     text: String(data.annotationText || data.annotationComment || ''),
     /* Which item it is, so a mark under the finger can be taken off again. The phone's own marks
        are drawn before the server has given them a key, and one of those carries none. */
@@ -433,7 +474,7 @@ export function findRectsInItems(rawItems, query, {pageWidth = 612, view = null,
 
 export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {}, onZoom = () => {},
                               onSelect = () => {}, onMarkTap = () => {}, onLinkTap = () => {},
-                              maxPixels = MAX_PIXELS} = {}) {
+                              onInk = () => {}, maxPixels = MAX_PIXELS} = {}) {
   if (!root) throw new Error('a root is required');
   let doc = null, frames = [], zoom = 1, page = 1, width = 0, density = 1, dead = false;
   let labels = [];
@@ -707,6 +748,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     }
   }
 
+  const svgEl = tag => (document.createElementNS
+    ? document.createElementNS('http://www.w3.org/2000/svg', tag)
+    : document.createElement(tag));
+
   /* The reader's own marks, laid over the page. They are shares of the page, so they need no
      redrawing when it is zoomed — only when the page itself is drawn again. */
   let marks = new Map();
@@ -716,7 +761,54 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     if (!mine || !mine.length) return;
     const layer = document.createElement('div');
     layer.className = 'pdf-marks';
+    let inkSvg = null;
+    const ensureInkSvg = () => {
+      if (inkSvg || !slot.view || !slot.view.width || !slot.view.height) return inkSvg;
+      inkSvg = svgEl('svg');
+      inkSvg.setAttribute('class', 'pdf-ink-svg');
+      inkSvg.setAttribute('viewBox', `0 0 ${slot.view.width} ${slot.view.height}`);
+      inkSvg.setAttribute('preserveAspectRatio', 'none');
+      inkSvg.setAttribute('aria-hidden', 'true');
+      layer.appendChild(inkSvg);
+      return inkSvg;
+    };
     for (const mark of mine) {
+      if (mark.kind === 'ink' && Array.isArray(mark.paths) && mark.paths.length) {
+        const dList = inkSvgPaths(slot.view, mark.paths);
+        if (dList.length) {
+          const svg = ensureInkSvg();
+          if (svg) {
+            for (const d of dList) {
+              const p = svgEl('path');
+              p.setAttribute('d', d);
+              p.setAttribute('fill', 'none');
+              p.setAttribute('stroke', mark.colour || '#ffd400');
+              p.setAttribute('stroke-width', String(mark.width || DEFAULT_INK_WIDTH));
+              p.setAttribute('stroke-linecap', 'round');
+              p.setAttribute('stroke-linejoin', 'round');
+              svg.appendChild(p);
+            }
+          }
+          const pw = Number(slot.view && slot.view.width) || 0;
+          const ph = Number(slot.view && slot.view.height) || 0;
+          const toPct = (x, y) => {
+            const [vx, vy] = slot.view.convertToViewportPoint ? slot.view.convertToViewportPoint(x, y) : [x, ph - y];
+            return [(vx / pw) * 100, (vy / ph) * 100];
+          };
+          const pctPaths = (pw > 0 && ph > 0) ? mark.paths.map(path => {
+            const pts = [];
+            for (let i = 0; i < path.length - 1; i += 2) {
+              const x = Number(path[i]), y = Number(path[i + 1]);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+              const [px, py] = toPct(x, y);
+              if (Number.isFinite(px) && Number.isFinite(py)) pts.push([px, py]);
+            }
+            return pts;
+          }).filter(pts => pts.length >= 2) : [];
+          for (const box of markRects(slot.view, mark.rects)) slot.boxes.push({mark, rect: box, paths: pctPaths});
+        }
+        continue;
+      }
       for (const box of markRects(slot.view, mark.rects)) {
         const bit = document.createElement('div');
         bit.className = `pdf-mark ${mark.kind === 'underline' ? 'underline' : 'highlight'}`;
@@ -872,18 +964,143 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   };
   root.addEventListener('scroll', onScroll, {passive: true});
 
-  /* ---- the fingers ---- */
-  let pinch = null, lastTap = null, settle = null, touchStartAt = null, lastLinkTouch = 0;
+  /* ---- the fingers, trackpad & Apple Pencil ---- */
+  let pinch = null, gestureZoom = 0, lastTap = null, settle = null, touchStartAt = null, lastLinkTouch = 0, lastMarkTouch = 0;
+  let drawMode = {on: false, colour: '#ff6666', width: DEFAULT_INK_WIDTH};
+  let activeInk = null, lastPenAt = 0, penSeen = false;
+  const hasStylusTouch = touches => !!(touches && [...touches].some(t => t && t.touchType === 'stylus'));
+
+  function slotAt(x, y) {
+    for (const slot of frames) {
+      if (!slot.view || !slot.frame) continue;
+      const rect = slot.frame.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) return {slot, rect};
+    }
+    return null;
+  }
+
+  const onPointerDown = event => {
+    if (!drawMode.on) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const isPen = event.pointerType === 'pen';
+    if (isPen) {
+      penSeen = true;
+      lastPenAt = Date.now();
+      if (root.classList) root.classList.add('pen-seen');
+      // A pen landing always pre-empts a palm/touch stroke or bogus palm+pen pinch.
+      if (activeInk && activeInk.pointerType === 'touch') finishInk({pointerId: activeInk.id}, true);
+      if (pinch) pinch = null;
+    } else if (event.pointerType === 'touch' && (penSeen || Date.now() - lastPenAt < 1200)) {
+      // Once Apple Pencil is active, fingers pan/scroll instead of leaving palm smears.
+      return;
+    }
+    if (activeInk) return;
+    const hit = slotAt(event.clientX, event.clientY);
+    if (!hit) return;
+    try { event.preventDefault(); } catch (_) {}
+    try { if (root.setPointerCapture) root.setPointerCapture(event.pointerId); } catch (_) {}
+    const {slot, rect} = hit;
+    const svg = svgEl('svg');
+    svg.setAttribute('class', 'pdf-ink-live');
+    svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const pathEl = svgEl('path');
+    const x0 = event.clientX - rect.left, y0 = event.clientY - rect.top;
+    pathEl.setAttribute('fill', 'none');
+    pathEl.setAttribute('stroke', drawMode.colour || '#ff6666');
+    const pxWidth = Math.max(1.5, (drawMode.width || DEFAULT_INK_WIDTH) * (rect.width / (slot.view.width || rect.width)));
+    pathEl.setAttribute('stroke-width', String(Math.round(pxWidth * 100) / 100));
+    pathEl.setAttribute('stroke-linecap', 'round');
+    pathEl.setAttribute('stroke-linejoin', 'round');
+    pathEl.setAttribute('d', `M${Math.round(x0 * 10) / 10} ${Math.round(y0 * 10) / 10}`);
+    svg.appendChild(pathEl);
+    slot.frame.appendChild(svg);
+    activeInk = {
+      id: event.pointerId,
+      pointerType: event.pointerType || 'touch',
+      at: Date.now(),
+      slot, rect, svg, pathEl,
+      points: [{x: event.clientX, y: event.clientY}],
+      d: `M${Math.round(x0 * 10) / 10} ${Math.round(y0 * 10) / 10}`
+    };
+  };
+  const onPointerMove = event => {
+    if (!activeInk || event.pointerId !== activeInk.id) return;
+    if (event.pointerType === 'pen') lastPenAt = Date.now();
+    try { event.preventDefault(); } catch (_) {}
+    const batch = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [event];
+    const events = batch && batch.length ? batch : [event];
+    for (const ev of events) {
+      const last = activeInk.points[activeInk.points.length - 1];
+      if (Math.hypot(ev.clientX - last.x, ev.clientY - last.y) < 1.2) continue;
+      activeInk.points.push({x: ev.clientX, y: ev.clientY});
+      const rx = Math.round((ev.clientX - activeInk.rect.left) * 10) / 10;
+      const ry = Math.round((ev.clientY - activeInk.rect.top) * 10) / 10;
+      activeInk.d += ` L${rx} ${ry}`;
+    }
+    activeInk.pathEl.setAttribute('d', activeInk.d);
+  };
+  const finishInk = (event, cancelled = false) => {
+    if (!activeInk || (event && event.pointerId !== activeInk.id)) return;
+    const stroke = activeInk;
+    activeInk = null;
+    try { if (event && root.releasePointerCapture) root.releasePointerCapture(event.pointerId); } catch (_) {}
+    try { stroke.svg.remove(); } catch (_) {}
+    if (cancelled || !stroke.points.length) return;
+    const rawPdf = stroke.points.length >= 2
+      ? toPdfPath({frame: stroke.rect, points: stroke.points, view: stroke.slot.view})
+      : [];
+    let simple = rawPdf.length >= 4 ? simplifyStroke(rawPdf, 0.6) : [];
+    const bbox = simple.length >= 4 ? inkBounds([simple], 0) : null;
+    if (!bbox || (bbox[2] - bbox[0] < 2 && bbox[3] - bbox[1] < 2)) {
+      // Short press/tap: write a crisp dot (period or dot on "i") rather than dropping it.
+      if (Date.now() - stroke.at > 600) return;
+      const p0 = stroke.points[0];
+      const dotPdf = toPdfPath({frame: stroke.rect, points: [p0, {x: p0.x + 0.4, y: p0.y}], view: stroke.slot.view});
+      if (dotPdf.length < 4) return;
+      simple = Math.hypot(dotPdf[2] - dotPdf[0], dotPdf[3] - dotPdf[1]) >= 0.05
+        ? dotPdf
+        : [dotPdf[0], dotPdf[1], Math.round((dotPdf[0] + 0.3) * 1000) / 1000, dotPdf[1]];
+    }
+    onInk({
+      page: stroke.slot.n,
+      pageIndex: stroke.slot.n - 1,
+      pageLabel: labelOf(stroke.slot.n),
+      paths: [simple],
+      width: drawMode.width || DEFAULT_INK_WIDTH,
+      colour: drawMode.colour || '#ff6666',
+      pageHeight: pageHeightOf(stroke.slot.view)
+    });
+  };
+  const onPointerUp = event => finishInk(event, false);
+  const onPointerCancel = event => finishInk(event, true);
+
   const onTouchStart = event => {
+    const stylus = hasStylusTouch(event.touches);
+    if (drawMode.on && stylus) {
+      penSeen = true;
+      lastPenAt = Date.now();
+      if (root.classList) root.classList.add('pen-seen');
+      try { event.preventDefault(); } catch (_) {}
+      return;
+    }
     if (event.touches && event.touches.length === 2) {
+      // Never convert Apple Pencil + resting palm into a pinch-zoom.
+      if ((activeInk && activeInk.pointerType === 'pen') || stylus) return;
+      if (activeInk) finishInk({pointerId: activeInk.id}, true);
       pinch = {gap: fingerGap(event.touches), zoom};
       touchStartAt = null;
       clearTimeout(settle);
-    } else if (event.touches && event.touches.length === 1) {
+    } else if (!drawMode.on && event.touches && event.touches.length === 1) {
       touchStartAt = {x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now()};
     }
   };
   const onTouchMove = event => {
+    if (drawMode.on && hasStylusTouch(event.touches)) {
+      try { event.preventDefault(); } catch (_) {}
+      return;
+    }
     if (!pinch || !event.touches || event.touches.length !== 2) return;
     event.preventDefault();
     api.setZoom(pinchZoom(pinch.zoom, pinch.gap, fingerGap(event.touches)), {draw: false});
@@ -896,6 +1113,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       settle = setTimeout(redraw, 140);
       return;
     }
+    if (drawMode.on) return;
     const touch = event.changedTouches && event.changedTouches[0];
     if (!touch || (event.touches && event.touches.length)) return;
     const started = touchStartAt;
@@ -910,20 +1128,58 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     /* A tap on a mark the reader already made is about that mark, not about zooming: it is the
        only way to take one off again on a phone, so it wins over the double tap. */
     const hit = markUnder(tap.x, tap.y);
-    if (hit) { lastTap = null; onMarkTap(hit.mark, hit); return; }
+    if (hit) { lastTap = null; lastMarkTouch = tap.at; onMarkTap(hit.mark, hit); return; }
     if (isDoubleTap(lastTap, tap)) { api.setZoom(zoom > 1.01 ? 1 : 2); lastTap = null; }
     else lastTap = tap;
   };
-  // Trackpad / mouse click on iPad or Mac Safari: answer link taps cleanly without double-firing touch.
+  // Trackpad / mouse click on iPad or Mac Safari: answers both in-text links and existing marks.
   const onClick = event => {
-    if (Date.now() - lastLinkTouch < 600 || readSelection()) return;
+    if (drawMode.on || readSelection()) return;
+    // Ignore the synthesized click after ANY handled touch (link or mark) so a highlighted citation never fires both.
+    if (Date.now() - Math.max(lastLinkTouch, lastMarkTouch) < 600) return;
     const linkHit = linkUnder(event.clientX, event.clientY);
     if (linkHit) { onLinkTap(linkHit.link, linkHit); return; }
+    const hit = markUnder(event.clientX, event.clientY);
+    if (hit) onMarkTap(hit.mark, hit);
   };
-  root.addEventListener('touchstart', onTouchStart, {passive: true});
+  // Trackpad pinch-to-zoom: Safari sends gesturestart/change/end; Chrome/Firefox send ctrlKey wheel.
+  const onGestureStart = event => {
+    try { event.preventDefault(); } catch (_) {}
+    gestureZoom = zoom;
+    clearTimeout(settle);
+  };
+  const onGestureChange = event => {
+    if (!gestureZoom || !Number.isFinite(event.scale)) return;
+    try { event.preventDefault(); } catch (_) {}
+    api.setZoom(clampZoom(gestureZoom * event.scale), {draw: false});
+  };
+  const onGestureEnd = event => {
+    if (!gestureZoom) return;
+    try { event.preventDefault(); } catch (_) {}
+    gestureZoom = 0;
+    clearTimeout(settle);
+    settle = setTimeout(redraw, 140);
+  };
+  const onWheel = event => {
+    if (!event.ctrlKey || !Number.isFinite(event.deltaY)) return;
+    event.preventDefault();
+    const next = clampZoom(zoom * Math.exp(-event.deltaY * 0.008));
+    api.setZoom(next, {draw: false});
+    clearTimeout(settle);
+    settle = setTimeout(redraw, 140);
+  };
+  root.addEventListener('pointerdown', onPointerDown);
+  root.addEventListener('pointermove', onPointerMove);
+  root.addEventListener('pointerup', onPointerUp);
+  root.addEventListener('pointercancel', onPointerCancel);
+  root.addEventListener('touchstart', onTouchStart, {passive: false});
   root.addEventListener('touchmove', onTouchMove, {passive: false});
   root.addEventListener('touchend', onTouchEnd, {passive: true});
   root.addEventListener('click', onClick);
+  root.addEventListener('gesturestart', onGestureStart, {passive: false});
+  root.addEventListener('gesturechange', onGestureChange, {passive: false});
+  root.addEventListener('gestureend', onGestureEnd, {passive: false});
+  root.addEventListener('wheel', onWheel, {passive: false});
 
   const api = {
     async open(bytes, options = {}) {
@@ -936,7 +1192,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       page = 1;
       onPage(1, doc.numPages);
       onStatus({type: 'ready', pages: doc.numPages});
-      if (!deferDraw) look();
+      if (!deferDraw || (root.hidden === false && (root.clientWidth || 0) > 0)) { measure(); look(); sizeFrames(); }
       return doc.numPages;
     },
     goto(n) {
@@ -1187,18 +1443,34 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
         return !dead;
       } catch (_) { return false; }
     },
+    setDrawMode({on = false, colour = drawMode.colour, width = drawMode.width} = {}) {
+      drawMode = {on: !!on, colour: colour || '#ff6666', width: Number(width) || DEFAULT_INK_WIDTH};
+      if (!drawMode.on && activeInk) finishInk({pointerId: activeInk.id}, true);
+      if (root.classList) root.classList.toggle('pen-on', drawMode.on);
+      return drawMode.on;
+    },
     resize() { measure(); redraw(); sizeFrames(); },
     destroy() {
       dead = true;
       guide = null;
+      if (activeInk) finishInk({pointerId: activeInk.id}, true);
+      if (root.classList) root.classList.remove('pen-on', 'pen-seen');
       clearTimeout(settle);
       clearTimeout(sayingSelection);
       try { root.ownerDocument.removeEventListener('selectionchange', onSelectionChange); } catch (_) {}
       root.removeEventListener('scroll', onScroll);
+      root.removeEventListener('pointerdown', onPointerDown);
+      root.removeEventListener('pointermove', onPointerMove);
+      root.removeEventListener('pointerup', onPointerUp);
+      root.removeEventListener('pointercancel', onPointerCancel);
       root.removeEventListener('touchstart', onTouchStart);
       root.removeEventListener('touchmove', onTouchMove);
       root.removeEventListener('touchend', onTouchEnd);
       root.removeEventListener('click', onClick);
+      root.removeEventListener('gesturestart', onGestureStart);
+      root.removeEventListener('gesturechange', onGestureChange);
+      root.removeEventListener('gestureend', onGestureEnd);
+      root.removeEventListener('wheel', onWheel);
       for (const n of [...drawn.keys()]) release(n);
       pageItemsCache.clear();
       try { doc && doc.destroy(); } catch (_) {}

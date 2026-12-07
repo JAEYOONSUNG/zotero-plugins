@@ -569,5 +569,15 @@ export default {
   '폴더 상태': 'Folder status',
   '찾은 폴더:': 'Suggested:',
   '클라우드 확인 중…': 'Checking cloud…',
-  '클라우드 인증 만료': 'Cloud sign-in expired'
+  '클라우드 인증 만료': 'Cloud sign-in expired',
+  '필기': 'Draw',
+  '필기 도구': 'Drawing tools',
+  '(필기 주석)': '(Ink drawing)',
+  '펜 굵기': 'Pen width',
+  '가는 펜': 'Thin pen',
+  '보통 펜': 'Medium pen',
+  '굵은 펜': 'Thick pen',
+  '실행 취소': 'Undo',
+  '필기를 저장할 PDF 첨부가 없습니다': 'No PDF attachment to save ink drawing',
+  '필기를 지웠습니다': 'Removed drawing'
 };

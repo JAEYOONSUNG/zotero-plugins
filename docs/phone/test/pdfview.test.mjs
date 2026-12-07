@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {fitScale, nearestPage, nearby, pinchZoom, fingerGap, isDoubleTap, clampZoom, afterZoom,
-        markRects, markPlace, linkAt, trimCanvasBounds, findRectsInItems, createViewer,
+        markRects, markPlace, inkSvgPaths, linkAt, trimCanvasBounds, findRectsInItems, createViewer,
         MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
 
 const A4 = {width: 595, height: 842};
@@ -280,5 +280,158 @@ test('viewer.findTextRects locates single-page, shifted-page, and cross-page art
   } finally {
     viewer.destroy();
     globalThis.document = prevDoc;
+  }
+});
+
+test('Zotero ink annotations parse via markPlace, project cleanly to SVG paths, and render/draw with palm rejection & trackpad pinch', async () => {
+  // 1) markPlace reads Zotero ink shape with paths, width, and bounding rect
+  const inkItem = {
+    key: 'INK1', version: 4,
+    data: {
+      itemType: 'annotation', annotationType: 'ink',
+      annotationColor: '#ff6666', annotationComment: 'note on curve',
+      annotationPosition: JSON.stringify({pageIndex: 1, paths: [[60, 700, 180, 650, 300, 680]], width: 3})
+    }
+  };
+  const place = markPlace(inkItem);
+  assert.ok(place);
+  assert.equal(place.page, 2);
+  assert.equal(place.kind, 'ink');
+  assert.equal(place.width, 3);
+  assert.equal(place.paths.length, 1);
+  assert.equal(place.rects.length, 1);
+  assert.ok(place.rects[0][0] < 60 && place.rects[0][2] > 300, 'bounding box padded by stroke width');
+  assert.ok(place.rects[0][1] < 650 && place.rects[0][3] > 700);
+
+  // 2) inkSvgPaths converts bottom-left PDF user space into top-left viewport SVG d strings
+  const ds = inkSvgPaths({width: 600, height: 800}, [[60, 700, 300, 600]]);
+  assert.equal(ds.length, 1);
+  assert.equal(ds[0], 'M60 100 L300 200');
+  const rotDs = inkSvgPaths({width: 800, height: 600, convertToViewportPoint: (x, y) => [y, x]}, [[10, 20, 30, 40]]);
+  assert.equal(rotDs[0], 'M20 10 L40 30');
+
+  // 3) Trackpad ctrl+wheel zoom, mouse click on mark (markUnder), and Apple Pencil drawing with palm rejection
+  const listeners = new Map();
+  const makeEl = (tag) => {
+    const kids = [];
+    const attrs = new Map();
+    const classes = new Set();
+    const node = {
+      tagName: String(tag || 'div').toUpperCase(),
+      className: '', dataset: {}, style: {}, children: kids, attrs,
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        toggle: (c, on) => { const v = on === undefined ? !classes.has(c) : !!on; if (v) classes.add(c); else classes.delete(c); return v; },
+        contains: c => classes.has(c)
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) || null,
+      appendChild: c => { c.parentNode = node; kids.push(c); return c; },
+      remove() { if (node.parentNode) { const i = node.parentNode.children.indexOf(node); if (i >= 0) node.parentNode.children.splice(i, 1); } },
+      querySelector: () => null,
+      getBoundingClientRect: () => ({left: 0, top: 0, width: 390, height: 520, right: 390, bottom: 520}),
+      closest: sel => (sel === '.pdf-page' && node.dataset.page ? node : null)
+    };
+    return node;
+  };
+  const rootClasses = new Set();
+  const root = {
+    clientWidth: 390, offsetWidth: 390, clientHeight: 800, scrollTop: 0, scrollLeft: 0, textContent: '',
+    style: {setProperty() {}},
+    children: [],
+    classList: {
+      add: c => rootClasses.add(c),
+      remove: c => rootClasses.delete(c),
+      toggle: (c, on) => { if (on) rootClasses.add(c); else rootClasses.delete(c); return !!on; },
+      contains: c => rootClasses.has(c)
+    },
+    appendChild(c) { c.parentNode = root; root.children.push(c); return c; },
+    addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+    removeEventListener(type, fn) { const arr = listeners.get(type); if (arr) listeners.set(type, arr.filter(x => x !== fn)); },
+    setPointerCapture() {}, releasePointerCapture() {},
+    ownerDocument: {
+      createElement: tag => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      addEventListener() {}, removeEventListener() {}
+    }
+  };
+  const emit = (type, ev) => { for (const fn of (listeners.get(type) || [])) fn(ev); };
+  const fakeDoc = {
+    numPages: 1,
+    getPageLabels: async () => ['1'],
+    getPage: async () => ({
+      getViewport: ({scale = 1} = {}) => ({width: 600 * scale, height: 800 * scale, viewBox: [0, 0, 600, 800]}),
+      getTextContent: async () => ({items: []}),
+      render: () => ({promise: Promise.resolve(), cancel() {}})
+    }),
+    destroy() {}
+  };
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = root.ownerDocument;
+  globalThis.window = {devicePixelRatio: 1, getSelection: () => null};
+  let gotInk = null;
+  let zoomedTo = 1;
+  const viewer = createViewer({
+    root,
+    pdfjs: {getDocument: () => ({promise: Promise.resolve(fakeDoc)})},
+    onInk: stroke => { gotInk = stroke; },
+    onZoom: z => { zoomedTo = z; }
+  });
+  try {
+    await viewer.open(new Uint8Array([1, 2, 3]), {deferDraw: true});
+    // Trackpad pinch: both ctrlKey wheel (Chrome/Firefox) AND Safari gesturestart/change/end zoom smoothly
+    let prevented = false;
+    emit('wheel', {ctrlKey: true, deltaY: -40, preventDefault: () => { prevented = true; }});
+    assert.equal(prevented, true);
+    assert.ok(zoomedTo > 1, `ctrl+wheel zoomed in (got ${zoomedTo})`);
+    const beforeGesture = zoomedTo;
+    emit('gesturestart', {scale: 1, preventDefault() {}});
+    emit('gesturechange', {scale: 1.5, preventDefault() {}});
+    assert.ok(zoomedTo > beforeGesture, `Safari gesturechange zoomed in (${beforeGesture} -> ${zoomedTo})`);
+    emit('gestureend', {scale: 1.5, preventDefault() {}});
+
+    // Pen draw mode: palm lands FIRST, then Apple Pencil pre-empts it without saving palm smear or pinching
+    viewer.setDrawMode({on: true, colour: '#ff6666', width: 2.5});
+    assert.equal(rootClasses.has('pen-on'), true);
+    const pageEl = root.children[0];
+    assert.ok(pageEl && pageEl.dataset.page === '1');
+    gotInk = null;
+    emit('pointerdown', {pointerId: 9, pointerType: 'touch', isPrimary: true, button: 0, clientX: 30, clientY: 30, target: pageEl, preventDefault() {}});
+    emit('pointermove', {pointerId: 9, pointerType: 'touch', clientX: 90, clientY: 90, preventDefault() {}});
+    // Apple Pencil lands while palm is down -> pre-empts palm stroke and marks pen-seen
+    emit('pointerdown', {pointerId: 1, pointerType: 'pen', isPrimary: true, button: 0, clientX: 50, clientY: 100, target: pageEl, preventDefault() {}});
+    assert.equal(rootClasses.has('pen-seen'), true, 'pen-seen unlocks bare-finger scrolling in CSS');
+    // Resting palm + stylus produces 2-touch touchstart -> must NOT cancel active pen stroke or start pinch
+    const zoomBeforePalm = zoomedTo;
+    emit('touchstart', {touches: [{clientX: 30, clientY: 30, touchType: 'direct'}, {clientX: 50, clientY: 100, touchType: 'stylus'}], preventDefault() {}});
+    emit('touchmove', {touches: [{clientX: 30, clientY: 30, touchType: 'direct'}, {clientX: 120, clientY: 140, touchType: 'stylus'}], preventDefault() {}});
+    assert.equal(zoomedTo, zoomBeforePalm, 'stylus+palm never turns into a pinch zoom');
+    emit('pointermove', {pointerId: 1, pointerType: 'pen', clientX: 120, clientY: 140, getCoalescedEvents: () => [{clientX: 85, clientY: 120}, {clientX: 120, clientY: 140}], preventDefault() {}});
+    emit('pointerup', {pointerId: 1, pointerType: 'pen', clientX: 180, clientY: 160, preventDefault() {}});
+    assert.ok(gotInk, 'pen stroke emitted onInk callback after pre-empting palm');
+    assert.equal(gotInk.pageIndex, 0);
+    assert.equal(gotInk.colour, '#ff6666');
+    assert.equal(gotInk.width, 2.5);
+    assert.equal(gotInk.paths.length, 1);
+    assert.ok(gotInk.paths[0].length >= 4);
+
+    // Quick Apple Pencil dot/period (single tap without drag) writes a crisp 2-point dot
+    gotInk = null;
+    emit('pointerdown', {pointerId: 3, pointerType: 'pen', isPrimary: true, button: 0, clientX: 140, clientY: 200, target: pageEl, preventDefault() {}});
+    emit('pointerup', {pointerId: 3, pointerType: 'pen', clientX: 140, clientY: 200, preventDefault() {}});
+    assert.ok(gotInk && gotInk.paths[0].length === 4, 'dot/period emits a valid 2-point ink stroke');
+
+    // Touch after penSeen is permanently ignored for drawing (left to finger pan/scroll)
+    gotInk = null;
+    emit('pointerdown', {pointerId: 2, pointerType: 'touch', isPrimary: true, button: 0, clientX: 60, clientY: 110, target: pageEl, preventDefault() {}});
+    emit('pointermove', {pointerId: 2, pointerType: 'touch', clientX: 160, clientY: 200, preventDefault() {}});
+    emit('pointerup', {pointerId: 2, pointerType: 'touch', clientX: 180, clientY: 220, preventDefault() {}});
+    assert.equal(gotInk, null, 'finger/palm touch after pen is never drawn as ink');
+  } finally {
+    viewer.destroy();
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
   }
 });

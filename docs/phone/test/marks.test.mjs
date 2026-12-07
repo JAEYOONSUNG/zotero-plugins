@@ -4,8 +4,9 @@
    arithmetic, so none of it needs a phone. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {COLOURS, DEFAULT_COLOUR, KINDS, isColour, pageHeightOf, toPdfRects, tidyRects, topRect,
-        sortIndex, offsetIn, markText, annotationBody, asItem, markAt} from '../marks.js';
+import {COLOURS, DEFAULT_COLOUR, KINDS, INK_WIDTHS, DEFAULT_INK_WIDTH, isColour, pageHeightOf,
+        toPdfRects, tidyRects, topRect, sortIndex, offsetIn, markText, annotationBody, asItem, markAt,
+        inkBounds, simplifyStroke, toPdfPath, inkAnnotationBody} from '../marks.js';
 
 /* An A4 page, drawn 390 wide on the glass with its top 100 down the window. */
 const A4 = {width: 595, height: 842, viewBox: [0, 0, 595, 842]};
@@ -174,4 +175,66 @@ test('a tap lands on the mark it looks like it landed on', () => {
   assert.equal(markAt([line, word], {x: 33, y: 20.7}).key, 'B');
   assert.equal(markAt([], {x: 1, y: 1}), null);
   assert.equal(markAt(null), null);
+});
+
+test('Apple Pencil freehand ink: simplifies strokes, converts to PDF bottom-left paths, and builds native Zotero ink payloads', () => {
+  assert.deepEqual(INK_WIDTHS, [1.5, 2.5, 4.5]);
+  assert.equal(DEFAULT_INK_WIDTH, 2.5);
+
+  // Collinear points collapse cleanly while a sharp right-angle corner stays intact
+  const raw = [0, 0, 10, 0.1, 20, 0, 30, -0.1, 40, 0, 40, 15, 40, 30, 40, 45];
+  const simp = simplifyStroke(raw, 1.0);
+  assert.deepEqual(simp, [0, 0, 40, 0, 40, 45], 'kept start, corner, and end');
+
+  // Glass coordinates -> flat [x1, y1, x2, y2, ...] in PDF bottom-left user space
+  const flat = toPdfPath({
+    frame: FRAME,
+    points: [{x: 39, y: 100 + 184}, {x: 351, y: 100 + 368}],
+    view: A4
+  });
+  assert.equal(flat.length, 4);
+  assert.ok(Math.abs(flat[0] - 59.5) < 0.1);
+  assert.ok(Math.abs(flat[1] - (842 - 184 / 552 * 842)) < 0.2);
+  assert.ok(flat[1] > flat[3], 'lower on the glass is smaller y in PDF space');
+
+  // Rotated page uses pdf.js convertToPdfPoint when available
+  const rotFlat = toPdfPath({
+    frame: FRAME,
+    points: [{x: 10, y: 110}, {x: 50, y: 150}],
+    view: {width: 595, height: 842, convertToPdfPoint: (x, y) => [y * 2, x * 3]}
+  });
+  assert.equal(rotFlat.length, 4);
+  assert.ok(rotFlat[2] > rotFlat[0]);
+
+  // Bounds & full Zotero annotationType: 'ink' body
+  const bounds = inkBounds([flat]);
+  assert.ok(bounds && bounds[0] < bounds[2] && bounds[1] < bounds[3]);
+  const body = inkAnnotationBody({
+    attachment: 'ATT123', colour: '#ff6666', width: 4.5,
+    pageIndex: 2, pageLabel: '3', paths: [flat], pageHeight: 842
+  });
+  assert.equal(body.itemType, 'annotation');
+  assert.equal(body.parentItem, 'ATT123');
+  assert.equal(body.annotationType, 'ink');
+  assert.equal(body.annotationColor, '#ff6666');
+  assert.equal(body.annotationPageLabel, '3');
+  assert.match(body.annotationSortIndex, /^\d{5}\|\d{6}\|\d{5}$/);
+  const pos = JSON.parse(body.annotationPosition);
+  assert.equal(pos.pageIndex, 2);
+  assert.equal(pos.width, 4.5);
+  assert.equal(Array.isArray(pos.paths) && pos.paths.length, 1);
+  assert.deepEqual(pos.paths[0], flat);
+
+  // Empty or malformed ink paths are refused cleanly
+  assert.throws(() => inkAnnotationBody({attachment: 'ATT123', paths: []}));
+  assert.throws(() => inkAnnotationBody({attachment: '', paths: [flat]}));
+
+  // Polyline hit-testing: circling a paragraph hits the drawn rim without swallowing taps inside the loop
+  const circle = {
+    key: 'INK_LOOP',
+    rect: {left: 10, top: 10, width: 60, height: 60},
+    paths: [[[10, 10], [70, 10], [70, 70], [10, 70], [10, 10]]]
+  };
+  assert.equal(markAt([circle], {x: 40, y: 10.5})?.key, 'INK_LOOP', 'tap on top stroke hits');
+  assert.equal(markAt([circle], {x: 40, y: 40}), null, 'tap inside hollow circle passes through');
 });
