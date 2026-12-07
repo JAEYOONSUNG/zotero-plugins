@@ -35,7 +35,7 @@ import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v51';
+export const BUILD = 'nonmun-v52';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -8186,7 +8186,14 @@ function paintSettings() {
   setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
   if (cloudLinked()) {
-    setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
+    const bakedRow = setRow(store.card, '맥 음성', bakedNames ? T('{0}편', bakedCount().toLocaleString()) : t('확인 중…'));
+    if (!bakedNames) {
+      loadBaked().then(() => {
+        if (!$('settings').hidden && bakedRow.said.isConnected && bakedNames) {
+          bakedRow.said.textContent = T('{0}편', bakedCount().toLocaleString());
+        }
+      }).catch(() => {});
+    }
     if (dropbox.linked && gdrive.linked) {
       const curCloud = localStorage.getItem(KEYS.audioCloud) === 'gdrive' ? 'gdrive' : 'dropbox';
       const acRow = setRow(store.card, t('음성 클라우드'), '').row;
@@ -9768,7 +9775,11 @@ function wire() {
       account.save(user, key);
       msg.className = 'msg good'; msg.textContent = t('연결되었습니다.');
       $('setup').hidden = true; $('main').hidden = false;
-      buildFilters(); await loadCache(); render(); sync({full: true});
+      buildFilters(); paintSortBtn(); paintBakedBtn();
+      await loadCache(); render();
+      loadFacts().catch(() => {});
+      loadBaked().catch(() => {});
+      sync({full: true});
       offerPairing();
     } catch (error) {
       const msg = $('setup-msg');

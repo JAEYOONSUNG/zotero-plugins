@@ -790,4 +790,31 @@ test('v51 token resilience: Dropbox retries 401 via refresh without forgetting, 
   });
   await assert.rejects(() => gd3.access());
   assert.equal(gdKeep.getItem('np.gd.refresh'), 'KEEP_GRT', 'keeps Google Drive refresh_token on non-revocation 400');
+
+  // 4) v52: Dropbox find() falls back to root search when configured base (/Zotero) returns 409/empty,
+  //    accepting unique exact filename match and rejecting ambiguous duplicates.
+  const rootDb = createDropbox({
+    store: fakeStore({'np.db.app': 'A', 'np.db.refresh': 'RT', 'np.db.access': 'AT', 'np.db.until': String(Date.now() + 1e7), 'np.db.base': '/Zotero'}),
+    fetchImpl: async (url, init) => {
+      if (url === DROPBOX.download) {
+        const arg = JSON.parse(init.headers['Dropbox-API-Arg']);
+        if (arg.path === '/0.Personal folder/0. Zotero/unique.pdf') return new Response(bytes(777), {status: 200});
+        return new Response('{"error_summary":"path/not_found/"}', {status: 409});
+      }
+      if (url === DROPBOX.search) {
+        const req = JSON.parse(init.body);
+        if (req.options.path === '/Zotero') return new Response('{"error_summary":"path/not_found/"}', {status: 409});
+        if (req.query === 'unique.pdf') {
+          return new Response(JSON.stringify({matches: [{metadata: {metadata: {name: 'unique.pdf', path_display: '/0.Personal folder/0. Zotero/unique.pdf'}}}]}), {status: 200});
+        }
+        return new Response(JSON.stringify({matches: [
+          {metadata: {metadata: {name: 'dup.pdf', path_display: '/A/dup.pdf'}}},
+          {metadata: {metadata: {name: 'dup.pdf', path_display: '/B/dup.pdf'}}}
+        ]}), {status: 200});
+      }
+      return new Response('', {status: 404});
+    }
+  });
+  assert.equal((await rootDb.download('/Zotero/unique.pdf')).byteLength, 777, 'resolves unique PDF outside default /Zotero base');
+  await assert.rejects(() => rootDb.download('/Zotero/dup.pdf'), err => err.missing === true, 'refuses ambiguous duplicate in root fallback');
 });

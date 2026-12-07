@@ -329,19 +329,30 @@ export function createDropbox({
       return String(answer.link || '');
     },
 
-    /* The same file name anywhere under the library folder. */
+    /* The same file name under the library folder, falling back to an unambiguous exact-name hit
+       anywhere in Dropbox if the configured base folder (e.g. default /Zotero) differs or moved. */
     async find(path) {
       const name = String(path).split('/').pop();
       if (!name) return '';
-      const response = await authedPost(DROPBOX.search, token => ({
-        method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
-        body: JSON.stringify({query: name, options: {path: self.base, max_results: 20, filename_only: true}})
-      }));
-      if (!response.ok) return '';
-      const answer = await response.json().catch(() => ({}));
-      const hits = (answer.matches || []).map(m => m.metadata?.metadata).filter(m => m && m.path_display);
-      const exact = hits.find(m => m.name === name) || hits[0];
-      return exact ? exact.path_display : '';
+      const searchIn = async scope => {
+        const opts = scope ? {path: scope, max_results: 20, filename_only: true} : {max_results: 20, filename_only: true};
+        const response = await authedPost(DROPBOX.search, token => ({
+          method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+          body: JSON.stringify({query: name, options: opts})
+        }));
+        if (!response.ok) return [];
+        const answer = await response.json().catch(() => ({}));
+        return (answer.matches || []).map(m => m.metadata?.metadata).filter(m => m && m.path_display);
+      };
+      const scoped = await searchIn(self.base);
+      if (scoped.length) {
+        const exact = scoped.find(m => m.name === name) || scoped[0];
+        return exact ? exact.path_display : '';
+      }
+      if (!self.base) return '';
+      const want = name.normalize('NFC');
+      const rootExact = (await searchIn('')).filter(m => String(m.name || '').normalize('NFC') === want);
+      return rootExact.length === 1 ? rootExact[0].path_display : '';
     },
 
     forget() {
