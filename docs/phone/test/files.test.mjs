@@ -415,18 +415,69 @@ test('목록은 몇 분 지나면 다시 읽는다 — 맥은 폰이 열려 있�
   assert.equal(a, b);
 });
 
+const VOICE = '/논문 음성/A paper.m4b', TIMES = '/논문 음성/A paper.json';
+const phoneCache = (seed = {}) => {
+  const held = new Map(Object.entries(seed));
+  return {held, async get(key) { return held.get(key) || null; }, async put(key, value) { held.set(key, value); }};
+};
+const asBytes = value => new TextEncoder().encode(JSON.stringify(value));
+
 test('한참 들은 논문은 신호 없는 길을 위해 폰에 넣어 둔다', async () => {
   const put = [];
   const dropbox = {linked: true, async download(path) { put.push(`get:${path}`); return new Uint8Array([3]).buffer; }};
   const cache = {held: new Map(), async get(key) { return this.held.get(key) || null; }, async put(key, value) { this.held.set(key, value); put.push(`put:${key}`); }};
-  assert.equal(await F.keepBaked({path: '/논문 음성/A paper.m4b', dropbox, cache}), true);
-  assert.deepEqual(put, ['get:/논문 음성/A paper.m4b', 'put:/논문 음성/A paper.m4b']);
+  assert.equal(await F.keepBaked({path: VOICE, dropbox, cache}), true);
+  // The times beside the voice go with it, and first: a voice with none is never offered.
+  assert.deepEqual(put, [`get:${TIMES}`, `put:${TIMES}`, `get:${VOICE}`, `put:${VOICE}`]);
   // Already there: nothing is fetched twice.
-  assert.equal(await F.keepBaked({path: '/논문 음성/A paper.m4b', dropbox, cache}), true);
-  assert.equal(put.length, 2);
+  assert.equal(await F.keepBaked({path: VOICE, dropbox, cache}), true);
+  assert.equal(put.length, 4);
   // And a download that fails is simply no file put away, not an error thrown at the reader.
   const broken = {linked: true, async download() { throw new Error('no signal'); }};
   assert.equal(await F.keepBaked({path: '/x.m4b', dropbox: broken, cache}), false);
+  // Nor is a phone with no room left told that it has the file.
+  assert.equal(await F.keepBaked({path: VOICE, dropbox, cache: {async get() { return null; }, async put() { return false; }}}), false);
+});
+
+test('the times being followed are the ones kept, and a voice kept without any is given them', async () => {
+  const asked = [], marks = {title: 'A paper', marks: [{at: 0, seconds: 2, text: 'One.'}]};
+  const dropbox = {linked: true, async download(path) { asked.push(path); return path === TIMES ? asBytes(marks).buffer : new Uint8Array([3]).buffer; }};
+  const cache = phoneCache();
+  assert.equal(await F.keepBaked({path: VOICE, dropbox, cache, marks}), true);
+  assert.deepEqual(asked, [VOICE], 'they are in hand already, so only the voice is fetched');
+  assert.deepEqual(await F.bakedMarks({path: VOICE, cache, kept: true}), marks, 'and they are read back with no cloud at all');
+
+  // What an earlier version of the app put away: the voice, and nothing beside it.
+  const old = phoneCache({[VOICE]: new Uint8Array([3]).buffer});
+  assert.equal(await F.bakedMarks({path: VOICE, cache: old, kept: true}), null, 'with no signal there is nothing to follow');
+  assert.deepEqual(await F.bakedMarks({path: VOICE, dropbox, cache: old, kept: true}), marks);
+  assert.deepEqual(await F.bakedMarks({path: VOICE, cache: old, kept: true}), marks, 'asked for once, they are here from then on');
+});
+
+test('a voice kept here is followed by its own times, not by those of a later baking', async () => {
+  const mine = {marks: [{at: 0, text: 'As it was read to this phone.'}]}, later = {marks: [{at: 0, text: 'Read again since.'}]};
+  const dropbox = {linked: true, async download() { return asBytes(later).buffer; }};
+  const cache = phoneCache({[VOICE]: new Uint8Array([3]).buffer, [TIMES]: asBytes(mine)});
+  assert.deepEqual(await F.bakedMarks({path: VOICE, dropbox, cache, kept: true}), mine);
+  assert.deepEqual(await F.bakedMarks({path: VOICE, dropbox, cache}), later, 'one played from the cloud goes by the cloud');
+  // Put away again after that, the new voice does not end up beside the old times.
+  cache.held.delete(VOICE);
+  assert.equal(await F.keepBaked({path: VOICE, dropbox, cache, marks: later}), true);
+  assert.deepEqual(await F.bakedMarks({path: VOICE, cache, kept: true}), later);
+  // Times that cannot be read are asked for again rather than taken for none.
+  cache.held.set(TIMES, new TextEncoder().encode('<html>sign in to the wifi</html>'));
+  assert.deepEqual(await F.bakedMarks({path: VOICE, dropbox, cache, kept: true}), later);
+});
+
+test('a voice on this phone is played whether or not its cloud is still connected', async () => {
+  const held = new Uint8Array([2]).buffer, touched = [];
+  const cache = {async get(key) { return key === VOICE ? held : null; }, async put() {}, touch: key => touched.push(key)};
+  for (const dropbox of [null, {linked: false}]) {
+    const found = await F.bakedAudio({title: 'A paper', dropbox, cache});
+    assert.equal(found.bytes, held);
+    assert.equal(found.fromCache, true);
+  }
+  assert.deepEqual(touched, [VOICE, VOICE], 'and playing it counts as using it, when room has to be made');
 });
 
 /* ---- Google Drive ---- */

@@ -180,9 +180,10 @@ function fakeServer({items = ITEMS, collections = COLLECTIONS, children = null, 
   return {fetchImpl, sent};
 }
 
-/* The app, loaded into that phone. Returns the window it runs in. */
+/* The app, loaded into that phone. Returns the window it runs in. `idb` is the database of a phone
+   that has been used before: the app closed and opened again, rather than a new one. */
 async function boot({server = fakeServer(), stored = {'np.user': '16265664', 'np.key': 'k'.repeat(24)}, hash = '',
-                     voices = ONE_VOICE, nav = {}} = {}) {
+                     voices = ONE_VOICE, nav = {}, idb = fakeIndexedDB()} = {}) {
   const {window, document} = parseHTML(read('index.html'));
   const storage = new Map(Object.entries(stored));
   Object.assign(window, {
@@ -193,7 +194,7 @@ async function boot({server = fakeServer(), stored = {'np.user': '16265664', 'np
       get length() { return storage.size; },
       key: i => [...storage.keys()][i] ?? null
     },
-    indexedDB: fakeIndexedDB(),
+    indexedDB: idb,
     fetch: server.fetchImpl,
     requestAnimationFrame: fn => setTimeout(fn, 0),
     matchMedia: () => ({matches: false, addEventListener() {}}),
@@ -4048,6 +4049,320 @@ test('한참 들은 논문은 신호 없는 길을 위해 폰이 받아 둔다',
   audio.to(75);
   await open.settle();
   assert.ok(dropbox.paths.includes('/논문 음성/Retron Septu defence.m4b'), 'a real listen is put away');
+});
+
+/* ---- a paper that is on this phone opens from this phone ---- */
+/* The library as Zotero really lists it: the files, the notes and the marks are items in it as well,
+   each naming what it hangs off. A phone that has taken the library in holds every one of them. */
+const HUNG = [...MARKED, TRANSLATION_NOTE,
+  {key: 'NOTE1', version: 6, data: {key: 'NOTE1', itemType: 'note', note: '<p>Ask about the Septu operon</p>'}}]
+  .map(row => ({...row, data: {...row.data, parentItem: row.data.itemType === 'annotation' ? 'PDF1' : 'AAA'}}));
+const under = rows => key => rows.filter(row => row.data.parentItem === key);
+const VOICE = '/논문 음성/Retron Septu defence.m4b', TIMES = VOICE.replace('.m4b', '.json');
+const CONNECTED = {'np.user': '16265664', 'np.key': 'k'.repeat(24), ...DROPBOX_LINKED, 'np.db.base': '/Zotero'};
+const ABSTRACT = 'Retrons are bacterial defence systems that abort infection. '.repeat(4);
+
+/* One signal for everything, as on a phone: Zotero and the cloud go silent together, and nothing says
+   so — the request simply dies. What was tried is written down even when it got nowhere. */
+function train({hung = HUNG, papers = ITEMS, children = under(hung), dropbox = bakedDropbox({has: []}), fulltext = FULLTEXT} = {}) {
+  const signal = {on: true}, tried = [];
+  const zotero = fakeServer({items: [...papers, ...hung], children, fulltext, signal});
+  return {signal, tried, sent: zotero.sent, dropbox, fetchImpl: async (input, init = {}) => {
+    const url = String(typeof input === 'string' ? input : input.url), arg = init.headers && init.headers['Dropbox-API-Arg'];
+    tried.push(arg ? JSON.parse(arg).path : url);
+    if (!signal.on) throw new TypeError('Load failed');
+    if (!/dropbox/.test(url)) return zotero.fetchImpl(input, init);
+    return /\.pdf$/.test(tried.at(-1)) ? new Response(new Uint8Array(4096).fill(1)) : dropbox.handle(url, init);
+  }};
+}
+/* The app closed and opened again on the same phone, with the paper's own screen on top. */
+async function again(open, server, {nav = {}, stored = {}} = {}) {
+  const next = await boot({server, idb: open.window.indexedDB, stored: {...Object.fromEntries(open.storage), ...stored}, nav});
+  await next.settle(20);
+  await press(next, '#list .row[data-key="AAA"]', 20);
+  return next;
+}
+async function press(open, where, rounds = 60) {
+  open.document.querySelector(where).dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await open.settle(rounds);
+}
+const on = (open, id) => open.document.getElementById(id);
+const said = open => [...open.document.querySelectorAll('#listen .sent')].map(n => n.textContent);
+const voices = open => [...open.document.querySelectorAll('#listen-saying button')]
+  .map(b => `${b.textContent}${b.getAttribute('aria-pressed') === 'true' ? '*' : ''}`);
+const keptFiles = open => [...open.window.indexedDB._stores.get('files').keys()].sort();
+
+test('a paper opened once opens again in a tunnel, and does not wait to be told there is no signal', async () => {
+  const server = train();
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]');
+  await press(open, '#detail .paper-start');
+  assert.deepEqual(keptFiles(open), ['PDF1'], 'the file was put away when it was opened');
+  // A fake phone gets no further than handing the file over, and this is what its screen says then.
+  const opened = on(open, 'paper-msg').textContent;
+  assert.doesNotMatch(opened, /찾는 중|신호/);
+
+  server.signal.on = false;
+  for (const nav of [{}, {onLine: false}]) {              // a phone that has not noticed, and one that has
+    open = await again(open, server, {nav});
+    server.tried.length = 0;
+    await press(open, '#detail .paper-start', 30);
+    assert.equal(on(open, 'paper').hidden, false);
+    assert.equal(on(open, 'paper-msg').textContent, opened, 'it got exactly as far as it does with signal');
+    assert.ok(!server.tried.some(url => /\.pdf$|\/file$/.test(url)), 'and the file was not asked for again');
+  }
+});
+
+test('with no signal a paper is read from the words kept here, and only failing those from its abstract', async () => {
+  const papers = ITEMS.map(row => (row.data.itemType === 'journalArticle' ? {...row, data: {...row.data, abstractNote: ABSTRACT}} : row));
+  const server = train({papers, hung: [...HUNG, {key: 'PDFB', version: 7, data: {...LINKED_CHILD[0].data, key: 'PDFB', parentItem: 'BBB'}}]});
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]');
+  await press(open, '#detail .listen-start');
+  assert.ok(said(open).some(line => /Microbial decomposers/.test(line)));
+
+  server.signal.on = false;
+  open = await again(open, server);
+  await press(open, '#detail .listen-start', 30);
+  assert.ok(said(open).some(line => /Microbial decomposers/.test(line)), 'the body, off the phone');
+  assert.ok(!said(open).some(line => /abort infection/.test(line)), 'and not the abstract in its place');
+
+  // One never opened before has nothing but its abstract here, and the reason given is the real one.
+  open = await again(open, server, {nav: {onLine: false}});
+  on(open, 'back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  await press(open, '#list .row[data-key="BBB"]', 20);
+  await press(open, '#detail .listen-start', 30);
+  assert.ok(said(open).some(line => /abort infection/.test(line)));
+  assert.match(on(open, 'toast').textContent, /신호가 없어 초록만/, 'it was not that nobody had indexed it');
+});
+
+test('a paper’s notes and marks are there with no signal, as they were left and not as they were synced', async () => {
+  const server = train();
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  const listed = () => [...open.document.querySelectorAll('#detail .mark-row')].map(row => row.textContent);
+  // Zotero's answer about the paper has its file and its notes; the marks hang off the file.
+  await press(open, '#list .row[data-key="AAA"]');
+  assert.deepEqual(listed().map(line => /degrades PET/.test(line)), [false, true], 'with signal both are listed, in order');
+  const {sendMark, clearMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+  // Done this morning with signal. Nothing has been synced since.
+  await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#5fb236'});
+  await clearMark({key: 'M1', version: 4});
+  await open.settle(10);
+
+  server.signal.on = false;
+  open = await again(open, server, {nav: {onLine: false}});
+  assert.match(on(open, 'detail-body').textContent, /Ask about the Septu operon/, 'the note is there to read');
+  const marks = listed();
+  assert.equal(marks.length, 2);
+  assert.match(marks[0], /first thing said/, 'a mark Zotero had');
+  assert.match(marks[1], /the enzyme works at fifty degrees/, 'the one made this morning is not lost');
+  assert.ok(!marks.some(line => /degrades PET/.test(line)), 'and the one rubbed out has not come back');
+});
+
+test('a saved translation is offered with no signal, and a question nobody answered is not taken for "none"', async () => {
+  const server = train();
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]');
+  await press(open, '#detail .listen-start');
+  server.signal.on = false;
+  open = await again(open, server);
+  await press(open, '#detail .listen-start', 30);
+  assert.deepEqual(voices(open), ['원문*', '번역'], 'it came with the library, so it is here');
+
+  // Made on the Mac since the last sync: not here, and with no signal there is nobody to ask.
+  const [file] = HUNG, late = train({hung: [file], children: under(HUNG)});
+  open = await boot({server: late, stored: CONNECTED});
+  await open.settle();
+  late.signal.on = false;
+  globalThis.navigator = {userAgent: 'test', onLine: false};
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .listen-start', 30);
+  assert.equal(on(open, 'listen-saying').hidden, true);
+  late.signal.on = true;
+  globalThis.navigator = {userAgent: 'test', onLine: true};
+  on(open, 'listen-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  await press(open, '#detail .listen-start');
+  assert.deepEqual(voices(open), ['원문*', '번역'], 'asked again once there is signal, it is found');
+});
+
+/* Three sentences of forty seconds, so a minute's listening ends in the middle of the paper. */
+const LONG_MARKS = {...BAKED_MARKS, seconds: 120, marks: BAKED_MARKS.marks.map((mark, i) => ({...mark, at: i * 40, seconds: 40}))};
+/* The Mac's voice listened to for more than a minute, which is when the phone puts it away. */
+async function heardFor(seconds, options = {}) {
+  const server = train({hung: HUNG.slice(0, 1), dropbox: bakedDropbox({marks: LONG_MARKS}), ...options});
+  const open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]');
+  await press(open, '#detail .listen-start');
+  await press(open, '#listen-play');
+  const audio = open.audios.at(-1);
+  audio.to(41);
+  audio.to(seconds);
+  await open.settle(20);
+  return {open, server, audio};
+}
+
+test('the Mac’s voice kept on this phone reads in a tunnel, from the sentence it was left at', async () => {
+  const {open: before, server} = await heardFor(61);
+  assert.deepEqual(keptFiles(before), [TIMES, VOICE].sort(), 'the voice was put away with the times beside it');
+  assert.equal(server.dropbox.paths.filter(path => path === TIMES).length, 1, 'and the times it was already following were not fetched twice');
+
+  server.signal.on = false;
+  // With Dropbox still connected, and with the connection gone: the file is here either way.
+  for (const stored of [{}, {'np.db.refresh': ''}]) {
+    const open = await again(before, server, {stored});
+    await press(open, '#detail .listen-start', 30);
+    assert.deepEqual(voices(open), ['맥 음성*', '폰 음성']);
+    assert.deepEqual(said(open), LONG_MARKS.marks.map(mark => mark.text), 'the sentences the Mac spoke');
+    assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, LONG_MARKS.marks[1].text);
+    await press(open, '#listen-play', 20);
+    const audio = open.audios.at(-1);
+    assert.equal(audio.src, 'blob:baked', 'off this phone, not over the air');
+    assert.equal(audio.paused, false);
+    assert.equal(audio.currentTime, 40);
+    assert.equal(open.speech.queue.length, 0, 'the phone’s own voice did not stand in');
+  }
+});
+
+test('a voice kept here does not wait for words nobody has', async () => {
+  // Zotero never indexed this one, so there is nothing for the phone’s own voice to read: only the file.
+  const {open: before, server} = await heardFor(61, {fulltext: null});
+  assert.deepEqual(keptFiles(before), [TIMES, VOICE].sort());
+  server.signal.on = false;
+  const open = await again(before, server);
+  await press(open, '#detail .listen-start', 420);          // the network is given a moment, and no more
+  assert.deepEqual(voices(open), ['맥 음성*']);
+  assert.deepEqual(said(open), LONG_MARKS.marks.map(mark => mark.text));
+});
+
+test('a voice an earlier version put away without its times is given them while there is signal', async () => {
+  const {open: before, server} = await heardFor(61);
+  for (const store of ['files', 'file_meta']) before.window.indexedDB._stores.get(store).delete(TIMES);
+  const online = await again(before, server);
+  await press(online, '#detail .listen-start', 30);
+  assert.deepEqual(voices(online), ['맥 음성*', '폰 음성']);
+  assert.deepEqual(keptFiles(online), [TIMES, VOICE].sort());
+  server.signal.on = false;
+  const open = await again(online, server);
+  await press(open, '#detail .listen-start', 30);
+  assert.deepEqual(voices(open), ['맥 음성*', '폰 음성'], 'so the next tunnel does not lose it');
+});
+
+test('the signal dies under a voice already put away, and the same voice carries on from the phone', async () => {
+  for (const paused of [false, true]) {
+    const {open, server, audio} = await heardFor(61);
+    if (paused) await press(open, '#listen-play', 10);
+    server.signal.on = false;
+    audio.fire('error');
+    await open.settle(30);
+    const now = open.audios.at(-1);
+    assert.notEqual(now, audio);
+    assert.equal(now.src, 'blob:baked');
+    assert.deepEqual(voices(open), ['맥 음성*', '폰 음성'], 'not the phone’s own voice in the middle of a paper');
+    assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, LONG_MARKS.marks[1].text);
+    assert.equal(now.paused, paused, paused ? 'one that was paused does not start talking' : 'and it does not stop');
+    if (!paused) assert.equal(now.currentTime, 40);
+  }
+});
+
+test('a PDF that is not here says it is the signal, in words', async () => {
+  const server = train();
+  const open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  server.signal.on = false;
+  globalThis.navigator = {userAgent: 'test', onLine: false};
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .paper-start', 30);
+  const message = on(open, 'paper-msg').textContent;
+  assert.match(message, /신호가 없습니다\. 이 PDF는 아직 이 폰에 저장되지 않았습니다/);
+  assert.doesNotMatch(message, /Load failed/);
+});
+
+test('a Zotero that will not answer does not shut a paper whose file is in a cloud that is well', async () => {
+  const server = train();
+  const open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  const answer = server.fetchImpl;
+  globalThis.fetch = async (input, init) => (/\/children/.test(String(input)) ? new Response('no', {status: 403}) : answer(input, init));
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .paper-start', 30);
+  assert.deepEqual(keptFiles(open), ['PDF1'], 'the last sync knew where it was');
+});
+
+test('of two PDFs, the one Zotero puts first is opened while it can be asked, and the one that is here when it cannot', async () => {
+  const pdf = (key, name, day) => ({key, version: 7, data: {...LINKED_CHILD[0].data, key, filename: `${name}.pdf`,
+    path: `attachments:${name}.pdf`, parentItem: 'AAA', dateModified: `2026-10-${day}T00:00:00Z`}});
+  const first = [pdf('PDF1', 'preprint', '01')], both = [pdf('PDF2', 'published', '20'), ...first];
+  const server = train({hung: first});
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]');
+  await press(open, '#detail .paper-start');
+  assert.deepEqual(keptFiles(open), ['PDF1']);
+
+  // The published one is added on the Mac, and the phone hears of it. In a tunnel, what is here is what there is.
+  const later = train({hung: both});
+  later.signal.on = true;
+  open = await again(open, later, {stored: {'np.version': '1', 'np.checked': ''}});
+  await open.settle();
+  later.signal.on = false;
+  await press(open, '#detail .paper-start', 420);
+  assert.doesNotMatch(on(open, 'paper-msg').textContent, /찾는 중|신호/);
+  assert.deepEqual(keptFiles(open), ['PDF1']);
+  on(open, 'paper-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+
+  later.signal.on = true;
+  later.tried.length = 0;
+  await press(open, '#detail .paper-start');
+  assert.ok(later.tried.includes('/Zotero/published.pdf'), 'with signal it is the one it always would have been');
+  assert.deepEqual(keptFiles(open), ['PDF1', 'PDF2']);
+});
+
+test('when room has to be made, a voice and its times go together, and never the times alone', async () => {
+  const {open} = await heardFor(61);
+  const store = name => open.window.indexedDB._stores.get(name);
+  const MB = 1024 * 1024;
+  const fill = rows => {
+    for (const name of ['files', 'file_meta']) store(name).clear();
+    for (const [key, size, at] of rows) {
+      store('files').set(key, {key, bytes: new Uint8Array(8), size, at});
+      store('file_meta').set(key, {key, size, at});
+    }
+  };
+  const openIt = async () => {
+    on(open, 'listen-back').dispatchEvent(new open.window.Event('click'));
+    await open.settle(10);
+    await press(open, '#detail .paper-start');
+    on(open, 'paper-back').dispatchEvent(new open.window.Event('click'));
+    await open.settle(10);
+  };
+  // The times are the oldest thing here, and dropping them alone would be room enough.
+  fill([['/논문 음성/Old.json', MB, 1], ['OLDPDF', 100 * MB, 2], ['/논문 음성/Old.m4b', 149 * MB, 3]]);
+  await openIt();
+  assert.deepEqual(keptFiles(open), ['/논문 음성/Old.json', '/논문 음성/Old.m4b', 'PDF1'].sort(), 'the oldest whole thing went instead');
+  // And when it is the voice’s turn the times do not stay behind.
+  fill([['/논문 음성/Old.json', MB, 9], ['/논문 음성/Old.m4b', 200 * MB, 1], ['OLDPDF', 49 * MB, 5]]);
+  await openIt();
+  assert.deepEqual(keptFiles(open), ['OLDPDF', 'PDF1']);
+});
+
+test('what this phone can answer for itself waits for the network only so long', async () => {
+  const open = await boot();
+  await open.settle(5);
+  const {inTime} = await import(new URL(`../app.js?boot=${boots}`, here));
+  assert.equal(await inTime(Promise.resolve('here'), 50), 'here');
+  await assert.rejects(inTime(Promise.reject(new Error('refused')), 50), /refused/, 'an answer is passed on, whatever it is');
+  await assert.rejects(inTime(new Promise(() => {}), 10), error => error.offline === true);
+  // One that fails after it was given up on is nobody’s business any more.
+  await assert.rejects(inTime(new Promise((_, no) => setTimeout(() => no(new Error('late')), 20)), 5), error => error.offline === true);
+  await new Promise(resolve => setTimeout(resolve, 40));
 });
 
 /* The Mac bakes the body alone, but a reference list that ran on without a heading is read as

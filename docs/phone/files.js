@@ -1044,14 +1044,16 @@ export function bakedIndex({dropbox, folder = AUDIO_BASE, fresh = INDEX_FRESH, n
 
 export async function bakedAudio({title, folder = AUDIO_BASE, dropbox, cache = null, index = null,
                                   stream = true, refresh = false, onStep = () => {}} = {}) {
-  if (!dropbox || !dropbox.linked) return null;
   const paths = bakedPaths(title, folder);
-  for (const path of paths) {
-    if (cache) {
-      const held = await cache.get(path).catch(() => null);
-      if (held) return {path, bytes: held, fromCache: true};
-    }
+  /* Looked for on this phone before anything is asked of the cloud it came from: a file that is here
+     plays with no signal, and after the connection has been lost or taken off. */
+  for (const path of cache ? paths : []) {
+    const held = await cache.get(path).catch(() => null);
+    if (!held) continue;
+    cache.touch?.(path);          // still listened to, so not the next thing to make room with
+    return {path, bytes: held, fromCache: true};
   }
+  if (!dropbox || !dropbox.linked) return null;
   /* One listing of the folder decides which of the names is there, instead of a failed download for
      each name that is not. */
   const listing = index ? await index.names({refresh}) : null;
@@ -1082,28 +1084,50 @@ export async function bakedAudio({title, folder = AUDIO_BASE, dropbox, cache = n
   return null;
 }
 
-/* The same file put away for a journey with no signal. Called once the reader is actually
+/* The times the baker leaves beside a voice, under the same name. */
+const timesOf = path => String(path || '').replace(/\.m4b$/, '.json');
+
+/* The same paper put away for a journey with no signal. Called once the reader is actually
    listening to it, not when it is merely offered: nobody wants 20 MB spent on a paper they
-   glanced at. */
-export async function keepBaked({path, dropbox, cache}) {
+   glanced at.
+
+   It is two files, and a voice with no times beside it is not offered at all, so both are kept. The
+   times go first: they are the ones being followed at this moment (`marks`), or fetched if nobody
+   has them, and a phone that holds the voice then holds the times as well. */
+export async function keepBaked({path, dropbox, cache, marks = null}) {
   if (!path || !dropbox || !cache) return false;
+  const times = timesOf(path);
   const held = await cache.get(path).catch(() => null);
+  if (!held || !(await cache.get(times).catch(() => null))) {
+    const beside = marks ? new TextEncoder().encode(JSON.stringify(marks)) : await dropbox.download(times).catch(() => null);
+    if (beside) await cache.put(times, beside).catch(() => {});
+  }
   if (held) return true;
   let bytes = null;
   try { bytes = await dropbox.download(path); } catch (_) { return false; }
   if (!bytes) return false;
-  await cache.put(path, bytes).catch(() => {});
-  return true;
+  return (await cache.put(path, bytes).catch(() => false)) !== false;
 }
 
 /* The times beside the audio: chapters, and where every sentence starts. Missing is not a failure —
-   the file plays without it, it just cannot follow along. */
-export async function bakedMarks({path, dropbox}) {
-  if (!dropbox || !path) return null;
+   the file plays without it, it just cannot follow along.
+
+   A voice kept on this phone (`kept`) is followed by the times kept with it. The Mac may have baked
+   the paper again since, and those times belong to that voice, not to this one. A voice put away
+   before its times were kept too gets them here, the first time there is signal to ask with. */
+export async function bakedMarks({path, dropbox = null, cache = null, kept = false}) {
+  if (!path) return null;
+  const times = timesOf(path);
+  const read = bytes => (bytes ? JSON.parse(new TextDecoder().decode(bytes)) : null);
+  const here = async () => { try { return read(cache && await cache.get(times)); } catch (_) { return null; } };
+  const mine = kept ? await here() : null;
+  if (mine) return mine;
   try {
-    const bytes = await dropbox.download(path.replace(/\.m4b$/, '.json'));
-    return JSON.parse(new TextDecoder().decode(bytes));
-  } catch (_) { return null; }
+    const bytes = await dropbox.download(times);
+    const marks = read(bytes);
+    if (kept && cache && marks) await cache.put(times, bytes).catch(() => {});
+    return marks;
+  } catch (_) { return kept ? null : here(); }
 }
 
 /* ---------- what Zotero does not know ----------

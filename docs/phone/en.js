@@ -170,6 +170,11 @@ export default {
   '구간이 끝나 멈췄습니다': 'It stopped at the end of the section',
   '본문을 가져오는 중…': 'Fetching the text…',
   '본문 색인이 없어 초록을 읽습니다': 'There is no indexed text, so the abstract is read',
+  '신호가 없어 초록만 읽습니다': 'No signal, so only the abstract is read',
+  '신호가 없어 본문을 가져오지 못했습니다': 'No signal, so the text could not be fetched',
+  '신호가 없습니다.': 'There is no signal.',
+  '신호가 없습니다. 이 PDF는 아직 이 폰에 저장되지 않았습니다.':
+    'There is no signal, and this PDF has not been kept on this phone yet.',
   '읽을 본문이 없습니다': 'There is no text to read',
   '이 폰에서 음성을 쓸 수 없습니다.': 'This phone has no voice to speak with.',
 

@@ -104,7 +104,7 @@ Google Drive path matching supports relative `attachments:...` paths, macOS Clou
 - **`Read` mode (default) & `PDF` mode:** converts academic PDFs into a comfortable single-column mobile article layout (`Abstract`, `Intro`, `Results`, `Methods` jump pills, adjustable font size `A-` / `A+`), or switch to the original rendered PDF (`pdf.js`) in one tap with pinch-to-zoom, double-tap 2× zoom, and fullscreen tap-to-hide chrome.
 - **Figure, reference & outline navigator:** extract and jump to figures/tables, numbered references, and section headings; inspect inline citations and zoom figures in a lightbox.
 - **Themes:** automatic Light / Dark following the device (or manual override), plus PDF **Night** and **Sepia** modes.
-- **Offline cache:** PDFs opened once stay cached on-device (LRU up to 250 MB) and reopen with no signal. Clear anytime in **Settings → Library → Clear PDFs**.
+- **Offline cache:** PDFs opened once stay cached on-device (LRU up to 250 MB) and reopen with no signal. What is on the phone is opened from the phone without asking the network first, so a tunnel that swallows requests holds nothing up: the PDF, the text read aloud, a saved translation, and the paper's notes and marks — as of the last sync, with whatever was changed here since. Clear anytime in **Settings → Library → Clear PDFs**.
 
 ### Split-view & bilingual translation
 Tap **Translate** (`번역`) on any open paper — works in both **Read** and **PDF** modes:
@@ -133,7 +133,7 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 - **Device voices:** lists every available system voice (paper's language first, premium/Siri voices ranked above default ones) with sample playback, separate volume slider, speeds up to `2×`, sleep timer, and an iOS speech-drop watchdog.
 - **Driving mode:** oversized single-sentence display, thumb-sized controls, tap-anywhere pause, continuous play-next-paper queue, wake lock, and `mediaSession` integration for steering-wheel / dashboard / lock-screen controls.
 - **Listen to translations:** when a paper has a saved translation note, toggle **Original / Translation** in player settings to hear the translation read in a matching voice.
-- **Mac-baked Supertonic audiobooks (`.m4b`):** if you pre-render papers on your Mac with the desktop plugin into a synced folder (default `/논문 음성`, configurable in **Settings → Library → Audio folder** on either Dropbox or Google Drive), Zotero Link plays the `.m4b` with its `.json` sentence-timing sidecar for true screen-off background playback — streamed directly via temporary link on Dropbox, or downloaded and cached locally on Google Drive.
+- **Mac-baked Supertonic audiobooks (`.m4b`):** if you pre-render papers on your Mac with the desktop plugin into a synced folder (default `/논문 음성`, configurable in **Settings → Library → Audio folder** on either Dropbox or Google Drive), Zotero Link plays the `.m4b` with its `.json` sentence-timing sidecar for true screen-off background playback — streamed directly via temporary link on Dropbox, or downloaded and cached locally on Google Drive. A paper listened to for more than a minute is kept on the phone, voice and timings together: it plays with no signal, and takes over by itself if the signal dies while it is still streaming.
 
 ---
 
