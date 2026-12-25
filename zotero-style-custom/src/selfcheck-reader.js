@@ -484,37 +484,62 @@
   }
   /* What page 1 itself says about its small raised numbers, for the check of its reference links. It is told by
      the shapes on the page alone, never by the rule that draws the links, or one mistake would hide the other.
-     `spans` are all the pieces of the text layer in order, blank ones too, `links` the boxes drawn on it, and
-     `known` the numbers of the references.
-     missed: numbers standing right after a word of the text, with no link. A few can be footnote marks.
+     `spans` are all the pieces of the text layer in order, blank ones too (pieceOf), `links` the boxes drawn on it,
+     and `known` the numbers of the references.
+     missed: numbers standing at a word of the text, with no link. A few can be footnote marks.
      named: numbers with a link that belong to an author or an address. An author's stands after nothing but a name,
      and so does the one before or after it ("Mira Fenwick², Min-seo della Fern³"): a program named in the text
-     can look like a name, but not two in a row. An address has its number in front ("Norland. ²School of Ferns"). */
+     can look like a name, but not two in a row. An address has its number in front, nearer to the word after it
+     than to the one before ("Norland. ²School of Ferns"), and a citation the other way round ("dry. ² Moss"). */
+  function pieceOf(node) {
+    const text = node.textContent || '', rect = rectOf(node), piece = {text, rect, ink: rect};
+    if (text.trim() && text !== text.trim()) try { // a space in the piece is no part of the word
+      const range = node.ownerDocument.createRange(), letters = node.firstChild;
+      range.setStart(letters, text.length - text.trimStart().length); range.setEnd(letters, text.trimEnd().length);
+      const ink = toRect(range.getBoundingClientRect());
+      if (ink && ink.width > 0) piece.ink = ink;
+    } catch (ignored) {}
+    return piece;
+  }
   function raisedNumbers(spans, links, known) {
     const small = /^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/, seen = [];
     const linked = r => links.some(l => l && Math.abs(l.left - r.left) < 3 && Math.abs(l.top - r.top) < 3);
+    const sameLine = (a, b) => Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top);
     const isName = text => {
       const words = text.match(/[\p{L}'\u2019\u2010\u2011-]+/gu) || [];
       return /^[^\d()]*\p{L}\s*$/u.test(text) && words.filter(w => /^\p{Lu}/u.test(w)).length > 1
         && words.every(w => /^\p{Lu}|^(?:and|und|et|y|e|de|del|della|der|den|di|da|dos|van|von|la|le|al|el|bin|ten|ter)$/u.test(w));
     };
-    let before = '', last = null, number = null; // the text since the last number or the start of the line, and its last piece
+    // The text since the last number or the start of the line, and its last piece.
+    let before = '', last = null, number = null;
     for (const s of spans) {
-      const text = clean(s.text);
+      const text = clean(s.text), ink = s.ink || s.rect;
       if (!text || !s.rect || !(s.rect.width > 0)) { if (s.text) before += ' '; continue; }
-      if (number) { number.address = number.apart && /^\p{Lu}/u.test(s.text); number = null; }
+      if (number) {
+        // How far it stands from the word before it and from the word after it: it belongs to the nearer one.
+        const after = sameLine(ink, number.ink) && ink.left >= number.ink.right - 2 ? ink.left - number.ink.right : Infinity;
+        const front = number.gap > number.ink.height * 0.2 && after < number.gap / 2; // a number that begins a line too
+        number.address = front && /^\p{Lu}/u.test(text);
+        // Korean has no capitals; what follows a name is a comma, and what follows a word can be its ending.
+        // The two ends of a range can be pieces of their own ("¹ - ³"); such a range has never had a link.
+        number.cited = !front && !/^[-\u2013\u2014]/.test(text) && (number.word || (/\p{Script=Hangul}$/u.test(number.before) && after < number.ink.height * 0.2 && /^\p{Script=Hangul}/u.test(text)));
+        number = null;
+      }
       if (last && small.test(text) && s.rect.height < last.rect.height * 0.85) {
         if (text.match(/\d+/g).every(n => known.includes(Number(n)))) {
-          const apart = /\s$/.test(before) || /^\s/.test(s.text);
-          seen.push(number = {text, linked: linked(s.rect), apart, address: false, name: isName(before),
-            word: /(?<!\p{L})\p{Ll}{4,}$/u.test(clean(last.text))});
+          const from = last.ink || last.rect, said = before.trimEnd();
+          seen.push(number = {text, ink, linked: linked(s.rect), gap: sameLine(from, ink) ? ink.left - from.right : Infinity, address: false, name: isName(before), before: said,
+            word: /(?<![\p{L}\ufffd])\p{Ll}{4,}[.,;:)]*$/u.test(said) || /\p{Script=Hangul}다\.$/u.test(said), cited: false});
+          number.cited = number.word;
         }
         before = ''; last = null; continue;
       }
       if (last && Math.min(last.rect.bottom, s.rect.bottom) <= Math.max(last.rect.top, s.rect.top)) before = '';
+      // A name in small capitals is read as "s|omer": its first letter is a piece of its own.
+      if (/^\p{Ll}/u.test(s.text)) before = before.replace(/(?<!\p{L})\p{Ll}$/u, first => first.toUpperCase());
       before += s.text; last = s;
     }
-    const cited = seen.filter(n => n.word);
+    const cited = seen.filter(n => n.cited);
     return {cited: cited.length, missed: cited.filter(n => !n.linked).map(n => n.text),
       named: seen.filter((n, i) => n.linked && (n.address || (n.name && [seen[i - 1], seen[i + 1]].some(o => o && o.name)))).map(n => n.text)};
   }
@@ -929,7 +954,7 @@
         const links = handle.citationLinks(1), raised = links.filter(link => /^\d/.test(link.label));
         const box = pageBox(1), known = ((handle.session || {}).refs || []).map(ref => Number(ref.num));
         const pieces = box && box.el ? [...box.el.querySelectorAll('.textLayer span')].filter(s => !s.querySelector('span')) : [];
-        const seen = raisedNumbers(pieces.map(s => ({text: s.textContent || '', rect: rectOf(s)})), raised.map(link => link.node && rectOf(link.node)), known);
+        const seen = raisedNumbers(pieces.map(pieceOf), raised.map(link => link.node && rectOf(link.node)), known);
         const data = {laid, links: links.length, raised: raised.map(link => link.label), ...seen};
         const count = `${raised.length} raised reference number(s) linked${raised.length ? ' (' + raised.map(link => link.label).join(' · ') + ')' : ''}, ${links.length - raised.length} other reference link(s), ${seen.cited} small number(s) right after a word of the text`;
         if (!laid) return {pass: false, data, detail: `pdf.js laid out no text on page 1${paint.hidden ? ' (the window is hidden)' : ''}`};
@@ -1545,7 +1570,7 @@
   }
 
   const api = {run, safeJSON, figureLinkProblems, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
-    percentToPx, overlayAgreement, raisedNumbers, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
+    percentToPx, overlayAgreement, pieceOf, raisedNumbers, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
     createSpies, guards, guardSpeech, isLocalURL, listenersOf, paddingBox, textSpans, truncate};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CustomStyleSelfCheckReader = api;

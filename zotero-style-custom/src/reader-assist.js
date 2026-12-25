@@ -4109,39 +4109,55 @@
     /* Page 1 also carries the names and addresses of the authors, whose superscripts ("Mira Fenwick²˒⁴",
        "¹Institute of …") are never citations. Where they stand differs from paper to paper: above a heading,
        above a text that has none, or in small print under it. Two things do not differ.
-       The number of an address belongs to the word after it, so a space stands before it:
-       "… Oslo. ²Institute of". A citation belongs to the word before it: "systems¹⁻⁵ have". */
-    const apart=new Set(),newWord=new Set();let space=false,line=false;
+       The number of an address belongs to the word after it, so a gap is seen before it:
+       "… Oslo. ²Institute of". A citation belongs to the word before it: "systems¹⁻⁵ have". The gap is measured
+       between the letters: some papers have a space of no width before every number, others have it inside a piece. */
+    const newWord=new Set();let space=false; // the pieces after a blank piece or at the start of a line
     if(pageNum===1)for(const s of laid){
      const t=String(s.textContent||'');
-     if(!t.trim()){if(t)space=true;else if(s.tagName==='BR')line=true;continue;}
-     if(space||/^\s/.test(t))apart.add(s);
-     if(line||apart.has(s))newWord.add(s);
-     space=/\s$/.test(t);line=false;
+     if(!t.trim()){space=space||!!t||s.tagName==='BR';continue;}
+     if(space)newWord.add(s);
+     space=false;
     }
+    // Where the letters of a piece begin and end. The gaps seen are none at all, or a fifth of the height of the text and more.
+    const GAP=0.15,edge=s=>{
+     const box=s.getBoundingClientRect(),t=String(s.textContent||''),node=s.firstChild;
+     if(t===t.trim()||!node||node.nodeType!==3)return box;
+     try{const range=doc.createRange();range.setStart(node,t.length-t.trimStart().length);range.setEnd(node,t.trimEnd().length);
+      const ink=range.getBoundingClientRect();return ink.width>0?ink:box;}catch(_){return box;}
+    };
     /* And the number of an author stands after a name, not after the words of a sentence: a number on page 1 is a
        citation when the letters before it are found in the page's prose. Letters only: the extractor drops the
        superscripts. */
     const letters=value=>String(value||'').replace(/[^\p{L}]+/gu,'');
-    const said=letters(prose&&prose.said),filed=letters(prose&&prose.filed),named=letters(prose&&prose.named);
-    const inSentence=i=>{
+    const said=letters(prose&&prose.said),filed=letters(prose&&prose.filed),named=letters(prose&&prose.named),told=letters(prose&&prose.told);
+    const inSentence=(i,apart)=>{
      // 16 letters are enough. They never take 64 pieces of text, except on a page made to send every number back to its start.
-     let before='',found=0;
+     let before='',words='',found=0;
      for(let j=i-1;j>=Math.max(0,i-64)&&found<16;j--){
-      const piece=String(spans[j].textContent||'');
-      before=piece+(newWord.has(spans[j+1])?' ':'')+before;found+=letters(piece).length;
+      const piece=String(spans[j].textContent||'')+(newWord.has(spans[j+1])?' ':'');
+      // Names set in small capitals are read as "s|omer": a word cut after its first letter begins with a capital.
+      words=(/^\p{Ll}/u.test(words)?piece.replace(/(?<!\p{L})\p{Ll}$/u,first=>first.toUpperCase()):piece)+words;
+      before=piece+before;found+=letters(piece).length;
      }
      before=FIG.repairLigatures(before); // as the extractor did: some fonts are read as "acƟons"
      const tail=letters(before).slice(-16);
      if(tail.length<4)return false;
-     const [last='',second='']=(before.match(WORDS)||[]).slice(-2).reverse(),inText=said.includes(tail),inNames=named.includes(tail);
-     // What stands in the text and in a list of names too is an author the text names, unless it ends in a word of prose.
-     if(inText&&!apart.has(spans[i])&&(!inNames||isWord(last)))return true;
+     const [last='',second='']=(FIG.repairLigatures(words).match(WORDS)||[]).slice(-2).reverse(),inText=said.includes(tail),inNames=named.includes(tail);
+     if(!apart){
+      // What stands in the text and in a list of names too is an author the text names, unless it ends in a word of prose.
+      if(inText&&(!inNames||isWord(last)))return true;
+      if(told.includes(tail))return true;
+      // The extractor can lose the thread of a page. A whole word of prose right before the number is enough then,
+      // and in Korean, which has no capitals, the end of a sentence ("이끼는 자란다.¹").
+      if(!inNames&&/(?:^|\s)["'(\u2018\u201c]?\p{Ll}[\p{Ll}'\u2019\u2010\u2011-]{2,}[^\p{L}\s]*\s*$|\p{Script=Hangul}\s?다\.\s*$/u.test(words))return true;
+     }
      /* Prose found among the front matter has to end in words of prose here too, or the last author would pass. So has
-        the text before a space, and then no word may follow: "(ref. ¹²)", "in our work ¹⁴.", but not "the ¹³C".
-        Where letters have no capitals ("이끼는 자란다.¹") the full stop tells a sentence from a name. */
-     return !inNames&&(inText||filed.includes(tail))&&(isWord(last)||(second.length>3&&isWord(second))||/\p{Lo}\.\s*$/u.test(before))
-      &&!(apart.has(spans[i])&&/^\s*\p{L}/u.test(spans[i+1]?String(spans[i+1].textContent||''):''));
+        the text before a gap, and then no word may be joined to the number: "(ref. ¹²)", "in our work ¹⁴.", not "the ¹³C". */
+     if(inNames||!(inText||filed.includes(tail)))return false;
+     if(!isWord(last)&&!(inText?/^\p{Ll}/u.test(second):second.length>3&&isWord(second)))return false;
+     const next=spans[i+1];
+     return !(apart&&next&&/^\s*\p{L}/u.test(String(next.textContent||''))&&Math.abs(edge(next).left-edge(spans[i]).right)<edge(spans[i-1]).height*GAP);
     };
     for(let i=1;i<spans.length;i++){
      const sp=spans[i];
@@ -4164,7 +4180,7 @@
      const prevText=String(prev.textContent||'');
      const nextText=spans[i+1]?String(spans[i+1].textContent||''):'';
      if(!FIG.isSafeSupContext(raw,prevText,maxNum,nextText))continue;
-     if(pageNum===1&&!inSentence(i))continue;
+     if(pageNum===1&&!inSentence(i,edge(sp).left-edge(prev).right>prevR.height*GAP))continue;
      const nums=FIG.expandNumericList(raw,maxNum).filter(n=>byNum.has(n));
      if(!nums.length)continue;
      const b={
@@ -4202,9 +4218,14 @@
    const proseIn=(texts,least)=>texts.filter(text=>isProse(text,least)||!named.push(text)).join(' ');
    // The back matter is read too: a list of abbreviations after the abstract makes the extractor file the whole introduction there.
    for(const section of paper.sections||[])for(const paragraph of section&&section.paragraphs||[])said.push(...here(paragraph.sentences));
+   // The authors can be run into the first sentence of the abstract: "Mira Fenwick, Otto Brandel, Ines Calloway Mosses hold …".
+   const aside=here(paper.skipped&&paper.skipped.other),NAME="\\p{Lu}[\\p{L}.'\u2019\u2010\u2011-]*",names=new RegExp(`^(?:${NAME}(?:\\s+${NAME})+\\s*[,;&]\\s*){2,}(?:${NAME}\\s+)*`,'u');
+   const text=said.map(sentence=>sentence.replace(names,run=>{named.push(run);return '';}));
    // The small words count in the text, where a sentence can name an office or two, and not in the front matter: "Université de la Forêt".
-   return {said:proseIn([...said,...here(paper.captions)],1),
-           filed:proseIn(here(paper.skipped&&paper.skipped.other).flatMap(text=>text.split(/(?<=[.!?])\s+/)),4),
+   return {said:proseIn([...text,...here(paper.captions)],1),
+           filed:proseIn(aside.flatMap(text=>text.split(/(?<=[.!?])\s+/)),4),
+           // Korean has no capitals to tell a name by, but its sentences end in "다.", and names and addresses do not.
+           told:aside.filter(text=>/다\./.test(text)).join(' '),
            named:named.join(' ')};
   }
   function drawFigureLinks(session,{force=false}={}){

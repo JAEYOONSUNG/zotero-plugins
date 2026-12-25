@@ -771,13 +771,16 @@ test('a page the links are read from needs the tab selected, and only while Zote
   assert.ok(!here.calls.selected.includes('tab-check'), `nothing was selected under the reader's hands (selected ${here.calls.selected.join(', ') || 'nothing'})`);
 });
 
-/* A page 1 of made-up text: pieces side by side on lines, a number small and raised. A number with * has a link. */
+/* A page 1 of made-up text: pieces side by side on lines, a number small and raised. A number with * has a link,
+   and ~ is a space of no width. */
 const pageOne = lines => {
   const spans = [], links = [];
   lines.forEach((texts, row) => { let left = 40; for (const raw of texts) {
+    if (raw === '~') { spans.push({text: ' ', rect: {left, top: 20 + row * 20, right: left, bottom: 32 + row * 20, width: 0, height: 12}}); continue; }
     const text = raw.replace(/\*$/, ''), small = /^\s*\d/.test(text), top = 20 + row * 20 - (small ? 2 : 0), width = Math.max(3, text.length * 5), height = small ? 7 : 12;
     const rect = {left, top, right: left + width, bottom: top + height, width, height};
-    spans.push({text, rect}); if (text !== raw) links.push(rect); left += width;
+    const from = left + (text.length - text.trimStart().length) * 5, to = left + text.trimEnd().length * 5;
+    spans.push({text, rect, ink: text.trim() ? {...rect, left: from, right: Math.max(from + 3, to), width: Math.max(3, to - from)} : rect}); if (text !== raw) links.push(rect); left += width;
   } });
   return [spans, links, [1, 2, 3, 4, 5, 6, 7, 8, 9]];
 };
@@ -797,6 +800,24 @@ test('the raised numbers of page 1 are read from its shapes: which stand in the 
   assert.deepEqual(read([['Mosses hold water', '4*'], ['Mosses hold water', '4']]).missed, ['4'], 'a link is the one of its own line');
   // A program named in the text can look like a name, but it stands alone.
   assert.deepEqual(read([['tools such as mossfinder', '4*', ', ', 'Moss Prospector', '5*', ' and leafcount', '6*']]).named, []);
+  // A space of no width says nothing: what is seen does. The number stands at the word before it, or at the one after.
+  assert.deepEqual(read([['Mosses', '~', 'sleep.', '~', '4', '~', ' Rain', '~', 'wakes', '~', 'them,', '~', '5*', '~', ' and']]), {cited: 2, missed: ['4'], named: []});
+  assert.deepEqual(read([['Moss Hall, Norland.', '~', ' 2*', '~', 'School of Ferns']]).named, ['2']);
+  assert.deepEqual(read([['the work was paid by the state.'], ['1', 'Present address of the moss']]).missed, [], 'a footnote begins its line');
+  assert.deepEqual(read([['kept for many weeks.', '1', '-', '3', ' The moss']]).missed, [], 'a range in pieces has never had a link');
+  assert.deepEqual(read([['Mosses hold water ', '4', ' Moss Hall is old']]), {cited: 1, missed: ['4'], named: []}, 'as far from the one as from the other');
+  const near = pageOne([['Mosses hold water', '4', 'Moss']]); near[0][0].ink.right -= 1;
+  assert.deepEqual(Live.raisedNumbers(...near).missed, ['4'], 'a hair is no gap');
+  // Where the letters of a piece are, without the spaces in it.
+  const {document} = parseHTML('<span> moss </span>'), node = document.querySelector('span');
+  node.getBoundingClientRect = () => ({left: 40, top: 20, width: 60, height: 12});
+  document.createRange = () => { let from, to; return {setStart(n, at) { from = at; }, setEnd(n, at) { to = at; }, getBoundingClientRect: () => ({left: 40 + from * 10, top: 20, width: (to - from) * 10, height: 12})}; };
+  const {rect, ink} = Live.pieceOf(node);
+  assert.deepEqual([rect.left, rect.right, ink.left, ink.right], [40, 100, 50, 90]);
+  // Small capitals: the first letter of a name is a piece of its own.
+  assert.deepEqual(read([['m', 'ira ', 'f', 'enwick', '1*', ', Otto ', 'b', 'randel', '2', ' and', ' Ina ', 'c', 'alloway', '3*']]), {cited: 0, missed: [], named: ['1', '3']});
+  // Korean has no capitals: a sentence ends in "다.", and an ending can follow the number.
+  assert.deepEqual(read([['이끼는 자란다.', '4', ' 새로운 안내서', '5', '는 두껍다. 홍이끼', '6', ', 솔이끼', '7', ',']]).missed, ['4', '5']);
   // Numbers beyond the reference list, and numbers of the size of the text, name nothing in it.
   assert.equal(read([['pages of moss', '44', 'more moss', '45']]).cited, 0);
   const [spans, links] = pageOne([['pages of moss', '4']]); spans[1].rect.height = 12;
