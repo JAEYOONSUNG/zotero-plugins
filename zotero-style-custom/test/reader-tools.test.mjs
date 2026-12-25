@@ -420,3 +420,27 @@ test('an unlabelled annotation colour is named: Zotero\'s own name, else the nea
   assert.equal(colorName(''), null);
   assert.equal(colorName('red'), null);
 });
+
+test('the reader tools popup closes on outside pointerdown (never covering Zotero Aa) and Sepia PDF keeps crisp dark text', async () => {
+  const f = fixture();
+  f.service.attach(f.win);
+  let container = null;
+  f.Z.Reader._registeredListeners.find(l => l.type === 'renderToolbar').handler({reader: f.reader, doc: f.doc, append: n => { container = n; }});
+  const button = container.children[0];
+  const menu = f.doc.documentElement.children.find(n => n.attrs['aria-label'] === 'Reader appearance and workspace');
+  button.emit('click');
+  assert.equal(menu.hidden, false);
+  assert.equal(button.getAttribute('aria-expanded'), 'true');
+  // Clicking Sepia PDF uses warm paper with crisp dark ink (#1c1917) rather than muddy faded brown.
+  const sepiaBtn = menu.children.find(n => n.textContent === 'Sepia PDF');
+  sepiaBtn.emit('click');
+  await new Promise(r => setImmediate(r));
+  assert.equal(f.runtime.cache.readerSettings.theme.background, '#f5efe0');
+  assert.equal(f.runtime.cache.readerSettings.theme.foreground, '#1c1917');
+  // Clicking outside (e.g. Zotero's Aa button) dismisses the popup immediately.
+  const outsideTarget = new Node('button');
+  for (const fn of f.doc.events.get('pointerdown') || []) fn({target: outsideTarget});
+  assert.equal(menu.hidden, true);
+  assert.equal(button.getAttribute('aria-expanded'), 'false');
+  f.service.stop();
+});

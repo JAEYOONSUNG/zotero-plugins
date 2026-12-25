@@ -456,4 +456,14 @@ test('preprint margin line numbers are found as one counting column, and nothing
  // Too few numbers is not a column.
  assert.deepEqual(FIG.findLineNumberBoxes(page.slice(0, 6), [0, 0, 612, 792]), []);
  assert.deepEqual(FIG.findLineNumberBoxes(null, null), []);
+ // Page 1 with right-aligned margin line numbers (1..30) AND stray affiliation superscripts inside the 16% band.
+ const p1 = [];
+ for (let i = 1; i <= 30; i++) {
+  const s = String(i), w = s.length === 1 ? 6 : 12;
+  p1.push(it(s, 54 - w, 755 - (i - 1) * 22, w, 11));
+ }
+ p1.push(it('1', 81.5, 517, 3.6, 6.5), it('4', 83.3, 406, 3.6, 6.5));
+ const p1Boxes = FIG.findLineNumberBoxes(p1, [0, 0, 595.22, 842]);
+ assert.equal(p1Boxes.length, 30, 'finds all 30 page-1 line numbers despite affiliation superscripts in the 16% margin');
+ assert.ok(p1Boxes.every(b => b[2] < 60), 'excludes the affiliation superscripts at x=81..87');
 });

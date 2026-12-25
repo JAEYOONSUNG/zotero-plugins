@@ -441,15 +441,17 @@
       const paint=styleIcon(doc);if(paint)button.appendChild(paint);else button.textContent=t('스타일');
       container.appendChild(button);
       menu.hidden=true;menu.setAttribute('aria-label',t('리더 모양과 작업 공간'));
-      menu.style.cssText='position:fixed;right:8px;top:42px;z-index:10000;padding:10px;width:235px;max-height:calc(100vh - 58px);overflow:auto;border:1px solid GrayText;border-radius:2px;background:Canvas;color:CanvasText;font:12px system-ui;';
+      menu.style.cssText='position:fixed;right:8px;top:42px;z-index:1000;padding:10px;width:248px;max-height:calc(100vh - 58px);overflow:auto;border:1px solid var(--color-border,rgba(128,128,128,0.28));border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,0.16),0 1px 4px rgba(0,0,0,0.08);background:var(--material-menu,var(--color-background,Canvas));color:var(--fill-primary,CanvasText);font:12px system-ui;';
       /* Every action said nothing: a bad palette line, a margin width of 900 or
          a delete with no palette chosen went to the log only. One line at the
          top of the menu now says what happened, in the reader's language. */
-      const status=doc.createElement('p');status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.style.cssText='margin:0 0 6px;min-height:1.3em;font:inherit;';menu.appendChild(status);
+      const status=doc.createElement('p');status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.style.cssText='margin:0 0 6px;min-height:1.3em;font:inherit;opacity:0.75;';menu.appendChild(status);
       const describe=error=>{const f=globalThis.CustomStyleFailures;return t(f?f.describe(error):String(error?.message||error));};
       const settle=promise=>Promise.resolve(promise).then(()=>{status.textContent=t('적용했습니다.');status.dataset.error='false';},error=>{status.textContent=describe(error);status.dataset.error='true';report(error);});
-      const action=(label,fn)=>{const b=doc.createElement('button');b.type='button';b.textContent=label;b.style.cssText='display:block;width:100%;text-align:start;margin:3px 0;padding:5px;';b.addEventListener('click',()=>settle(Promise.resolve().then(fn)));menu.appendChild(b);return b;};
-      if(enabled('PDFStyles')){for(const theme of ['original','light','dark','sepia'])action(theme==='original'?t('원래 PDF'):theme==='light'?t('밝은 PDF'):theme==='dark'?t('어두운 PDF'):t('세피아 PDF'),()=>applyTheme(win,theme));
+      const action=(label,fn)=>{const b=doc.createElement('button');b.type='button';b.textContent=label;b.style.cssText='display:block;width:100%;text-align:start;margin:2px 0;padding:6px 8px;border-radius:6px;';b.addEventListener('click',()=>settle(Promise.resolve().then(fn)));menu.appendChild(b);return b;};
+      // Sepia in the toolbar menu uses warm paper with crisp dark ink (#1c1917, 15.4:1 contrast) instead of Zotero's
+      // muted #5B4636 brown foreground so PDF glyphs stay sharp and never look washed out.
+      if(enabled('PDFStyles')){for(const theme of ['original','light','dark','sepia'])action(theme==='original'?t('원래 PDF'):theme==='light'?t('밝은 PDF'):theme==='dark'?t('어두운 PDF'):t('세피아 PDF'),()=>applyTheme(win,theme==='sepia'?{background:'#f5efe0',foreground:'#1c1917'}:theme));
       const bg=doc.createElement('input'),fg=doc.createElement('input');bg.type=fg.type='color';{const saved=settings().theme;const pick=(key,value,fallback)=>color(typeof saved==='object'&&saved?saved[value]:null)||color(preference(key,null))||fallback;bg.value=pick('readerCustomBackground','background','#ffffff');fg.value=pick('readerCustomForeground','foreground','#202d46');}bg.setAttribute('aria-label',t('사용자 배경색'));fg.setAttribute('aria-label',t('사용자 글자색'));menu.appendChild(bg);menu.appendChild(fg);
       action(t('사용자 색 적용'),()=>applyTheme(win,{background:bg.value,foreground:fg.value}));}
       if(enabled('annotationColors')){const paletteSelect=doc.createElement('select');paletteSelect.setAttribute('aria-label',t('저장한 주석 팔레트'));
@@ -487,10 +489,49 @@
       }
       action(t('연구 작업 패널 열기'),()=>{if(typeof runtime.openWorkbench!=='function')throw new Error('Research workspace is unavailable');return runtime.openWorkbench(win);});
       const close=()=>{menu.hidden=true;button.setAttribute('aria-expanded','false');};
-      button.addEventListener('click',()=>{menu.hidden=!menu.hidden;button.setAttribute('aria-expanded',String(!menu.hidden));});
-      const key=event=>{if(event.key==='Escape')close();};doc.addEventListener('keydown',key);
+      const place=()=>{
+        try{
+          if(typeof button.getBoundingClientRect!=='function')return;
+          const r=button.getBoundingClientRect();
+          if(!(r&&r.width>0&&r.height>0))return;
+          const vw=(doc.defaultView&&doc.defaultView.innerWidth)||doc.documentElement?.clientWidth||0;
+          const mw=248;
+          if(vw>0){
+            const left=Math.max(8,Math.min(vw-mw-8,Math.round(r.right-mw)));
+            menu.style.left=left+'px';menu.style.right='auto';
+          }
+          menu.style.top=Math.round(r.bottom+6)+'px';
+        }catch(_){}
+      };
+      button.addEventListener('click',()=>{
+        const next=menu.hidden;
+        menu.hidden=!next;button.setAttribute('aria-expanded',String(next));
+        if(next)place();
+      });
+      const key=event=>{if(event.key==='Escape')close();};
+      const outside=event=>{
+        if(menu.hidden)return;
+        const target=event&&event.target;
+        if(target&&((typeof menu.contains==='function'&&menu.contains(target))||(typeof button.contains==='function'&&button.contains(target))))return;
+        close();
+      };
+      const onBlur=()=>{if(!menu.hidden)close();};
+      doc.addEventListener('keydown',key);
+      doc.addEventListener('pointerdown',outside,true);
+      const docWin=doc.defaultView;if(docWin&&typeof docWin.addEventListener==='function')docWin.addEventListener('blur',onBlur);
+      const iframeDocs=[];
+      for(const view of [reader._internalReader?._primaryView,reader._internalReader?._secondaryView]){
+        const vdoc=view?._iframeWindow?.document;
+        if(vdoc&&vdoc!==doc&&typeof vdoc.addEventListener==='function'){vdoc.addEventListener('pointerdown',close,true);iframeDocs.push(vdoc);}
+      }
       (doc.body||doc.documentElement).appendChild(menu);append(container);
-      state.toolbars.set(reader,{remove(){doc.removeEventListener('keydown',key);assistButtons?.remove();container.remove();menu.remove();}});
+      state.toolbars.set(reader,{remove(){
+        doc.removeEventListener('keydown',key);
+        doc.removeEventListener('pointerdown',outside,true);
+        if(docWin&&typeof docWin.removeEventListener==='function')docWin.removeEventListener('blur',onBlur);
+        for(const vdoc of iframeDocs)try{vdoc.removeEventListener('pointerdown',close,true);}catch(_){}
+        assistButtons?.remove();container.remove();menu.remove();
+      }});
     }
     function tabHost(win){return win.Zotero_Tabs?win:Z.getMainWindow?.()||win;}
     function tabs(win){win=tabHost(win);return(win.Zotero_Tabs?._tabs||[]).map(tab=>({id:tab.id,title:String(tab.title||'Library'),itemID:tab.data?.itemID??null,selected:tab.id===win.Zotero_Tabs.selectedID}));}

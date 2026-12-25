@@ -552,4 +552,9 @@ test('phone: equation outline lines are dropped and margin line numbers are foun
   const items = [];
   for (let i = 0; i < 10; i++) items.push(it(String(100 + i), 36, 700 - i * 20), it('Body line', 90, 700 - i * 20, 400, 10));
   assert.equal(findLineNumberBoxes(items, [0, 0, 612, 792]).length, 10);
+  // Page 1 with affiliation superscripts inside the 16% left margin still detects all 30 margin line numbers.
+  const p1 = [];
+  for (let i = 1; i <= 30; i++) { const s = String(i), w = s.length === 1 ? 6 : 12; p1.push(it(s, 54 - w, 755 - (i - 1) * 22, w, 11)); }
+  p1.push(it('1', 81.5, 517, 3.6, 6.5), it('4', 83.3, 406, 3.6, 6.5));
+  assert.equal(findLineNumberBoxes(p1, [0, 0, 595.22, 842]).length, 30);
 });

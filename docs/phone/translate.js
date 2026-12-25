@@ -1,4 +1,4 @@
-/* nonmun-v56 */
+/* nonmun-v57 */
 /* Paper translation for the phone: zero-setup free translation, optional Gemini/OpenAI key,
    and instant reuse of saved Zotero translation notes.
 

@@ -2644,16 +2644,27 @@
    cache.set(number,job);
    return job;
   }
-  // A colour of the paper just left of a box, read off a drawn page canvas; white when it cannot be read.
-  function paperColourAt(canvas,fx,fy){
+  // A colour of the paper just left of a box, read off a drawn page canvas (waived for Gecko Xrays);
+  // falls back to the reader theme's --background-color (Sepia/Dark/Custom) before pure white.
+  function paperColourAt(canvas,fx,fy,doc=null){
+   let fallback='#ffffff';
    try{
-    const ctx=canvas.getContext('2d');if(!ctx||typeof ctx.getImageData!=='function')return '#ffffff';
-    const gap=Math.max(2,Math.round(canvas.width*0.004));
-    const px=Math.max(0,Math.min(canvas.width-1,Math.round(fx*canvas.width)-gap));
-    const py=Math.max(0,Math.min(canvas.height-1,Math.round(fy*canvas.height)));
+    const d=doc||(canvas&&canvas.ownerDocument);
+    const win=d&&d.defaultView;
+    const bg=win&&win.getComputedStyle?String(win.getComputedStyle(d.documentElement).getPropertyValue('--background-color')||'').trim():'';
+    if(bg&&bg!=='transparent'&&bg!=='rgba(0, 0, 0, 0)')fallback=bg;
+   }catch(_){}
+   try{
+    const raw=waive(canvas);
+    const ctx=raw&&raw.getContext&&raw.getContext('2d');if(!ctx||typeof ctx.getImageData!=='function')return fallback;
+    const W=Number(raw.width)||0,H=Number(raw.height)||0;if(!(W>0&&H>0))return fallback;
+    const gap=Math.max(2,Math.round(W*0.004));
+    const px=Math.max(0,Math.min(W-1,Math.round(fx*W)-gap));
+    const py=Math.max(0,Math.min(H-1,Math.round(fy*H)));
     const d=ctx.getImageData(px,py,1,1).data;
-    return `rgb(${d[0]},${d[1]},${d[2]})`;
-   }catch(_){return '#ffffff';}
+    if(d&&d[3]>=200)return `rgb(${d[0]},${d[1]},${d[2]})`;
+    return fallback;
+   }catch(_){return fallback;}
   }
   const boxFractions=(b,view)=>{
    const vx0=Math.min(view[0],view[2]),vy1=Math.max(view[1],view[3]);
@@ -2686,15 +2697,26 @@
      const turned=Number(pv&&pv.pagesRotation)||0;
      for(const pageEl of [...doc.querySelectorAll('.page[data-page-number]')]){
       const canvas=pageEl.querySelector('canvas');
-      if(!canvas||!(canvas.width>0)||pageEl.querySelector('['+LN_ATTR+']'))continue;
+      if(!canvas||!(waive(canvas).width>0))continue;
+      const existing=[...pageEl.querySelectorAll('['+LN_ATTR+']')];
       const info=await lineBoxesFor(session,pdf,Number(pageEl.getAttribute('data-page-number')));
       if(session.destroyed||!lineNumsHidden())return;
-      if(!info.boxes.length||(info.rotate+turned)%360||!pageEl.isConnected||pageEl.querySelector('['+LN_ATTR+']'))continue;
+      if(!info.boxes.length||(info.rotate+turned)%360||!pageEl.isConnected)continue;
+      if(existing.length===info.boxes.length){
+       // Re-sync cover background whenever Zotero switches theme (Original / Sepia / Dark) and redraws the canvas.
+       for(let i=0;i<existing.length;i++){
+        const f=boxFractions(info.boxes[i],info.view);
+        const col=paperColourAt(canvas,f.left,f.top+f.height/2,doc);
+        if(existing[i].style.backgroundColor!==col)existing[i].style.background=col;
+       }
+       continue;
+      }
+      for(const old of existing)try{old.remove();}catch(_){}
       for(const b of info.boxes){
        const f=boxFractions(b,info.view);
        const cover=doc.createElementNS(HTML,'div');
        cover.setAttribute(LN_ATTR,'1');
-       cover.style.cssText=`position:absolute;left:${(f.left*100).toFixed(3)}%;top:${(f.top*100).toFixed(3)}%;width:${(f.width*100).toFixed(3)}%;height:${(f.height*100).toFixed(3)}%;background:${paperColourAt(canvas,f.left,f.top+f.height/2)};pointer-events:none;z-index:2;`;
+       cover.style.cssText=`position:absolute;left:${(f.left*100).toFixed(3)}%;top:${(f.top*100).toFixed(3)}%;width:${(f.width*100).toFixed(3)}%;height:${(f.height*100).toFixed(3)}%;background:${paperColourAt(canvas,f.left,f.top+f.height/2,doc)};pointer-events:none;z-index:2;`;
        pageEl.appendChild(cover);
       }
      }
@@ -4081,12 +4103,33 @@
        neighbours exhausts the four-span lookback on a tagged PDF (Nature, Science, a Word export)
        and every superscript citation in it is silently skipped. */
     const spans=Array.from(layer.querySelectorAll('span:not(.markedContent)')).filter(s=>s.childNodes.length&&String(s.textContent||'').trim());
+    // Page 1 title/author/affiliation front-matter uses superscripts ("Anna Olina²˒⁴") for institutions,
+    // never bibliography citations. Find where Abstract/Introduction starts, or detect a pure cover page.
+    let frontMatterBottom=-Infinity;
+    if(pageNum===1){
+     const bodyHeadRe=/^(?:abstract|summary|introduction|main|significance|background|overview|1\.?\s+introduction)\b/i;
+     for(const s of spans){
+      const txt=String(s.textContent||'').trim();
+      if(bodyHeadRe.test(txt)&&txt.length<=40){
+       const hr=s.getBoundingClientRect();
+       if(hr.height>1){frontMatterBottom=hr.top;break;}
+      }
+     }
+     if(frontMatterBottom===-Infinity){
+      const rawJoined=spans.map(s=>String(s.textContent||'').trim()).join(' ');
+      const whole=typeof FIG.repairLigatures==='function'?FIG.repairLigatures(rawJoined):rawJoined;
+      if(/\b(?:affiliations?|correspond(?:ing|ence)|communicating\s+authors?)\b/i.test(whole)||/@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(whole)){
+       frontMatterBottom=Infinity;
+      }
+     }
+    }
     for(let i=1;i<spans.length;i++){
      const sp=spans[i];
      const raw=String(sp.textContent||'').trim();
      if(!/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(raw))continue;
      const r=sp.getBoundingClientRect();
      if(!(r.width>1&&r.height>1))continue;
+     if(r.top<frontMatterBottom)continue;
      let prev=null,prevR=null;
      for(let j=i-1;j>=Math.max(0,i-4);j--){
       const cand=spans[j],cr=cand.getBoundingClientRect();

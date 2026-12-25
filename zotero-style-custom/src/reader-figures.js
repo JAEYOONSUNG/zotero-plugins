@@ -1374,19 +1374,43 @@ function findLineNumberBoxes(items, view) {
     const w = Number(it.width) > 0 ? Number(it.width) : fs * 0.55 * s.length;
     if (!Number.isFinite(x + y) || y < H * 0.04 || y > H * 0.97) continue;
     const side = x + w <= W * 0.16 ? 'L' : x >= W * 0.84 ? 'R' : '';
-    if (side) cands.push({n: Number(s), x, y, w, fs, side});
+    if (side) cands.push({n: Number(s), x, y, w, r: x + w, fs, side});
   }
-  const out = [];
-  for (const side of ['L', 'R']) {
-    const list = cands.filter(c => c.side === side).sort((a, b) => b.y - a.y);
-    if (list.length < 5) continue;
+  const tol = W * 0.025;
+  const isValidCol = list => {
+    if (list.length < 5) return false;
     let up = 0;
     for (let i = 1; i < list.length; i++) if (list[i].n > list[i - 1].n) up++;
-    if (up < (list.length - 1) * 0.7) continue;
-    const rights = list.map(c => c.x + c.w), lefts = list.map(c => c.x);
-    const aligned = Math.max(...rights) - Math.min(...rights) <= W * 0.05 || Math.max(...lefts) - Math.min(...lefts) <= W * 0.05;
-    if (!aligned) continue;
-    for (const c of list) out.push([c.x - 1 + vx0, c.y - c.fs * 0.3 + vy0, c.x + c.w + 1 + vx0, c.y + c.fs * 0.95 + vy0]);
+    return up >= (list.length - 1) * 0.7;
+  };
+  const dedupeY = (list, side) => {
+    const out = [];
+    for (const c of list) {
+      const last = out[out.length - 1];
+      if (last && Math.abs(last.y - c.y) < Math.max(last.fs, c.fs) * 0.45) {
+        // Keep the item closer to the outer edge when a body superscript shares a line.
+        if ((side === 'L' && c.x < last.x) || (side === 'R' && c.r > last.r)) out[out.length - 1] = c;
+      } else out.push(c);
+    }
+    return out;
+  };
+  const out = [];
+  for (const side of ['L', 'R']) {
+    const pool = cands.filter(c => c.side === side);
+    if (pool.length < 5) continue;
+    // Cluster by aligned right or left edge and matching font size so stray affiliation superscripts
+    // inside the 16% margin band (e.g. Page 1 of bioRxiv preprints) never spoil the real line column.
+    let best = [];
+    for (const anchor of pool) {
+      for (const edge of ['r', 'x']) {
+        const raw = pool
+          .filter(c => Math.abs(c[edge] - anchor[edge]) <= tol && c.fs >= anchor.fs * 0.65 && c.fs <= anchor.fs * 1.55)
+          .sort((a, b) => b.y - a.y);
+        const col = dedupeY(raw, side);
+        if (col.length > best.length && isValidCol(col)) best = col;
+      }
+    }
+    for (const c of best) out.push([c.x - 1.5 + vx0, c.y - c.fs * 0.3 + vy0, c.x + c.w + 1.5 + vx0, c.y + c.fs * 0.95 + vy0]);
   }
   return out;
 }

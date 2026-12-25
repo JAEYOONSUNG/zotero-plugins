@@ -2872,3 +2872,40 @@ test('레전드 제목과 패널 라벨((A)/(B)/a,/b,)만 안전하게 <strong>�
  assertCapDom(f.doc.querySelector('.sc-lb-cap'),'lightbox caption');
  f.stop();
 });
+
+test('1페이지 저자 소속 위첨자(2,4 / 2,6)에는 참고문헌 점선 링크를 달지 않고 본문 인용에만 단다',async()=>{
+ const paper={
+  title:'MANTIS defence',
+  abstract:'Summary.',
+  sections:[{heading:'Introduction',level:1,page:1,kind:'body',paragraphs:[para(1,'Bacterial defence systems are diverse.')]}],
+  captions:[],
+  references:[
+   {page:10,text:'2. Tesson F et al. Systematic identification of antiviral systems. Nature Communications 2022.'},
+   {page:10,text:'4. Doron S et al. Systematic discovery of antiphage defense systems. Science 2018.'}
+  ],
+  footnotes:[],skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:[]},stats:{pages:2}
+ };
+ const f=fixture({structured:paper});
+ await f.sync();
+ const p1=f.viewDoc.createElement('div');p1.className='page';p1.setAttribute('data-page-number','1');
+ p1.getBoundingClientRect=()=>({left:0,top:0,right:600,bottom:800,width:600,height:800});
+ const l1=f.viewDoc.createElement('div');l1.className='textLayer';
+ const mkSpan=(txt,rect)=>{const sp=f.viewDoc.createElement('span');sp.textContent=txt;sp.getBoundingClientRect=()=>rect;return sp;};
+ l1.appendChild(mkSpan('Anna Olina',{left:100,top:200,right:180,bottom:214,width:80,height:14}));
+ l1.appendChild(mkSpan('2,4',{left:181,top:198,right:195,bottom:207,width:14,height:9}));
+ l1.appendChild(mkSpan('A\u01AFilia'+'tions',{left:250,top:340,right:330,bottom:354,width:80,height:14}));
+ p1.appendChild(l1);
+ const p2=f.viewDoc.createElement('div');p2.className='page';p2.setAttribute('data-page-number','2');
+ p2.getBoundingClientRect=()=>({left:0,top:0,right:600,bottom:800,width:600,height:800});
+ const l2=f.viewDoc.createElement('div');l2.className='textLayer';
+ l2.appendChild(mkSpan('Bacterial defence systems',{left:100,top:200,right:260,bottom:214,width:160,height:14}));
+ l2.appendChild(mkSpan('2,4',{left:261,top:198,right:275,bottom:207,width:14,height:9}));
+ p2.appendChild(l2);
+ f.viewDoc.body.appendChild(p1);f.viewDoc.body.appendChild(p2);
+ const diag=f.service.diagnose(f.reader,{});
+ await diag.drawLinks();
+ assert.equal(p1.querySelectorAll('[data-sc-ra-ref]').length,0,'page 1 author affiliation 2,4 gets no citation overlay');
+ assert.equal(p2.querySelectorAll('[data-sc-ra-ref]').length,1,'page 2 body superscript 2,4 still gets citation link');
+ diag.release();
+ f.stop();
+});
