@@ -2,6 +2,7 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<meta name="build" content="nonmun-v55">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f1f1f5" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
@@ -17,6 +18,127 @@
 <!-- 설정 · 앱 · 화면, read before the first paint: app.js runs after the page is drawn, so without
      this a phone in the other scheme would flash its own colours first. -->
 <script>try{var np=localStorage.getItem('np.theme');if(np==='dark'||np==='light'){document.documentElement.setAttribute('data-theme',np);for(var m of document.querySelectorAll('meta[name="theme-color"]'))m.setAttribute('content',np==='dark'?'#000000':'#f1f1f5');}}catch(e){}</script>
+<!-- Until app.js says that the app is on the screen (gate.open), whatever goes wrong would leave this page blank, and
+     app.js may well be what went wrong. So this stands on its own, in script that any phone can read. The worker is
+     asked for something else to open — the build before this one, or this one fetched afresh — and the page is loaded
+     again. When that has not helped either, the last section of this page says so, and goes on trying: when there is
+     signal again, when the app is brought back, when a newer build arrives. -->
+<script>
+(function () {
+  var sw = navigator.serviceWorker, open = false, failed = false, shown = false, leaving = false, clock = null;
+  var find = function (id) { return document.getElementById(id); };
+  var said = function (why) { return String((why && why.message) || why || ''); };
+  /* An app.js from before this way of working does not say that it is up, but there it is: up to v55 the worker could
+     give out the one with this page. */
+  var isUp = function () {
+    return open || (!window.gate.running && ['main', 'setup'].some(function (id) { return find(id) && !find(id).hidden; }));
+  };
+  /* How often it has been tried. Where that cannot be written down it is not tried at all, or it would never end. */
+  function tries(n) {
+    try {
+      if (n !== undefined) sessionStorage.setItem('np.tries', String(n));
+      return Number(sessionStorage.getItem('np.tries')) || 0;
+    } catch (_) { return 9; }
+  }
+  function reload() {
+    if (open || leaving) return;
+    leaving = true;
+    location.reload();
+  }
+  /* A newer build, or the worker that goes with one, is let in at once: there is nothing here to lose. It is looked for
+     again for as long as this page says that the app did not open, less and less often: a release that is only half
+     there is fetched whole every time. */
+  function newcomer() {
+    var wait = 10000;
+    if (!sw) return;
+    var over = function (worker) { if (worker) worker.postMessage({ask: 'take over'}); };
+    sw.addEventListener('controllerchange', reload);
+    sw.register('sw.js').then(function (reg) {
+      over(reg.waiting);
+      reg.addEventListener('updatefound', function () {
+        var next = reg.installing;
+        if (next) next.addEventListener('statechange', function () { if (next.state === 'installed') over(next); });
+      });
+      (function look() {
+        if (open || leaving) return;
+        reg.update().catch(function () {});
+        setTimeout(look, wait);
+        wait = Math.min(wait * 2, 300000);
+      })();
+    }).catch(function () {});
+  }
+  function show(why) {
+    var box = find('stuck'), lang = '';
+    if (isUp() || shown || !box) return;
+    shown = true;
+    try { lang = localStorage.getItem('np.lang') || ''; } catch (_) {}
+    if (lang === 'en' || (lang !== 'ko' && !/^ko\b/i.test(navigator.language || 'ko'))) {
+      [].forEach.call(box.querySelectorAll('[data-en]'), function (node) { node.textContent = node.getAttribute('data-en'); });
+    }
+    find('stuck-why').textContent = said(why);
+    find('stuck-again').onclick = function () { find('stuck-again').disabled = true; afresh().then(reload, reload); };
+    box.hidden = false;
+    newcomer();
+  }
+  function fail(why) {
+    var worker = sw && sw.controller, n = tries();
+    if (isUp() || failed) return;
+    failed = true;
+    clearTimeout(clock);
+    if (!worker || n > 1) { show(why); return; }
+    tries(n + 1);
+    // One from before this way of working does not answer; the one after it is on its way, and takes over by itself.
+    sw.addEventListener('controllerchange', reload);
+    var line = new MessageChannel(), patience = setTimeout(function () { show(why); }, 3000);
+    line.port1.onmessage = function (event) {
+      clearTimeout(patience);
+      if (event.data && event.data.again) reload(); else show(why);
+    };
+    worker.postMessage({ask: 'failed', why: said(why)}, [line.port2]);
+  }
+  /* Every copy of the app on this phone thrown away, to be fetched again. The library is in IndexedDB and is not
+     touched, nor is pdf.js. The site is heard from first: what goes here is all there is to open. */
+  function afresh() {
+    return Promise.race([
+      fetch('index.html?at=' + Date.now(), {cache: 'no-store'}),
+      new Promise(function (_, give) { setTimeout(function () { give(new Error('')); }, 10000); })
+    ]).then(function (answer) {
+      if (!answer.ok) throw new Error(String(answer.status));
+      return window.caches ? caches.keys() : [];
+    }).then(function (names) {
+      return Promise.all(names.map(function (name) { return /^nonmun-v\d/.test(name) && caches.delete(name); }));
+    }).then(function () {
+      return sw && sw.getRegistration();
+    }).then(function (reg) {
+      return reg && reg.unregister();
+    }).then(function () { tries(0); });
+  }
+  function hopeful() { if (shown && !open) { tries(0); reload(); } }
+
+  addEventListener('error', function (event) {
+    var from = event.target, tag = from && from.tagName;
+    if (open || window.gate.running || (tag && tag !== 'SCRIPT' && from.rel !== 'stylesheet')) return;
+    fail(event.error || event.message || (from && (from.src || from.href)));
+  }, true);
+  addEventListener('unhandledrejection', function (event) { if (!window.gate.running) fail(event.reason); });
+  addEventListener('online', hopeful);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') hopeful(); });
+  clock = setTimeout(function () { show(''); }, 15000);
+
+  window.gate = {
+    running: false,          // app.js has been read to its end, and answers for itself from there on
+    open: function () {
+      var box = find('stuck');
+      open = true;
+      clearTimeout(clock);
+      tries(0);
+      if (box) box.hidden = true;
+    },
+    fail: fail,
+    afresh: afresh
+  };
+})();
+</script>
 </head>
 <body>
 
@@ -399,6 +521,18 @@
 </div>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<!-- In place of a blank page, when the app does not come up (see the script at the top). en.js may be among what did
+     not come, so the English is here as well; a test holds the two to each other. -->
+<section id="stuck" class="screen" role="alert" hidden>
+  <div class="setup-box">
+    <img class="app-mark" src="icon-192.png?v=4" width="72" height="72" alt="" aria-hidden="true">
+    <h1 data-en="The app did not open">앱이 열리지 않았습니다</h1>
+    <p class="setup-said" data-en="The papers saved on this phone, and changes not sent yet, are still here. A repaired version opens by itself as soon as there is one.">이 폰에 저장된 논문과 아직 보내지 않은 변경은 그대로 있습니다. 고친 버전이 나오면 저절로 열립니다.</p>
+    <button id="stuck-again" class="primary" type="button" data-en="Retry">다시 시도</button>
+    <p id="stuck-why" class="set-note"></p>
+  </div>
+</section>
 
 <script src="app.js" type="module"></script>
 </body>

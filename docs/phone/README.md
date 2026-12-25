@@ -142,7 +142,10 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 ## Language & updates
 
 - **Automatic English & Korean UI:** detects device language automatically (`ko` → Korean, everything else → English), overridable in **Settings → App → Language** (`Automatic` / `한국어` / `English`).
-- **Updating an installed app:** open **Settings → App → Check for updates** (current build matches the service worker cache tag). If iOS aggressively holds an older cached shell, tap **Fetch app again** — this refreshes only the app shell and never deletes your `IndexedDB` library or keys.
+- **Updates arrive by themselves, and whole:** a release is taken in as one build — every file of it or none — in a cache of its own, and a page is given all of its files out of one build. Opening the app asks the site first (for a second at most; a dead signal holds nothing up) and shows the new build in that same opening if it comes down in time, or in the next one if not. An app that iOS has kept in the background asks again when it is brought back, and gives way to a newer build only if nothing is open, typed, or on its way to Zotero. A release that is still being published, or whose files do not fit each other, is not taken in.
+- **A build that does not start is not the end of it:** the last build that opened on this phone is kept, and is put back by itself when a newer one fails to come up; the newer one is not tried again until another is out, or you press **Settings → App → Check for updates**. The version row says so (`v56 · v57 would not open`), and **Copy diagnostics** says why. If there is nothing to go back to, a page says what went wrong instead of staying blank, and opens as soon as a repaired build is there. Your library, keys, and unsent changes are not part of any of this.
+- **Fetch app again** (same place) throws away the copies of the app and fetches it anew, once the site has been heard from. It never deletes your `IndexedDB` library or keys, nor the PDF viewer.
+- **For a release:** every `.js`, `.css` and `.html` of the app says which build it is of (`BUILD` in `app.js`, `CACHE` in `sw.js`, a line at the top of the others), and a phone takes in only files that all say the same. Change all of them at once: `sed -i '' 's/nonmun-v56/nonmun-v57/' docs/phone/*.js docs/phone/*.css docs/phone/index.html`. Phones go by that name: files pushed without a new one stay on the site. A new `pdf.js` in `vendor/` needs a new `VENDOR` name in `sw.js`. Tests hold all three to each other.
 
 ## Keyboard shortcuts (iPad / desktop)
 
@@ -170,7 +173,7 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 
 | File | Responsibility |
 |---|---|
-| `index.html`, `app.css` | App shell markup, iOS-inspired grouped-row light/dark/night/sepia theme tokens |
+| `index.html`, `app.css` | App shell markup, iOS-inspired grouped-row light/dark/night/sepia theme tokens; the script at the top of the page sees to it when `app.js` does not come up |
 | `app.js` | Screens, Zotero sync, offline write queue, split-view translation UI, settings |
 | `files.js` | PDF & audio lookup, Dropbox PKCE client, Google Drive OAuth client (token + PKCE), dual-cloud routing |
 | `translate.js` | Saved Zotero translation note pairing, term protection, chunking, free CORS / Gemini / OpenAI routing |
@@ -182,7 +185,7 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 | `list.js` | Search, accent folding, filtering, sorting, grouping, index rail |
 | `net.js` | Retry/backoff (`429` / `503`), offline detection, which failed writes are kept and which are refused for good, queued write merging |
 | `i18n.js`, `en.js` | Korean-keyed runtime localisation table verified bidirectionally by tests |
-| `sw.js` | Offline app-shell service worker (never caches external API responses) |
+| `sw.js` | Offline service worker: whole builds of the app, the one to go back to, and `pdf.js` apart from them (never caches external API responses) |
 | `vendor/` | Unmodified Mozilla `pdf.js` distribution |
 
 Everything except `app.js` and `pdfview.js` is a pure ES module with no direct DOM dependency.
@@ -193,7 +196,7 @@ Everything except `app.js` and `pdfview.js` is a pure ES module with no direct D
 node --test docs/phone/test/*.test.mjs
 ```
 
-Runs automated unit, integration, and static contract tests covering sync, conflict merging, atomic offline queues, annotations, Dropbox & Google Drive OAuth/routing (including Shared Drives and ambiguous-name protection), split-view translation, speech cleaning, playback timing, CSS class/ID contracts, service worker shell completeness, and bidirectional `en.js` translation coverage.
+Runs automated unit, integration, and static contract tests covering sync, conflict merging, atomic offline queues, annotations, Dropbox & Google Drive OAuth/routing (including Shared Drives and ambiguous-name protection), split-view translation, speech cleaning, playback timing, CSS class/ID contracts, how a release reaches a phone and what happens when one does not work (`sw.test.mjs`), and bidirectional `en.js` translation coverage.
 
 Two corpus checks can also run against a local Zotero storage directory:
 

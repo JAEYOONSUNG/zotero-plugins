@@ -1,3 +1,4 @@
+/* nonmun-v55 */
 /* English for the Korean this app is written in. The Korean sentence is the key — see i18n.js for
    why — so a line with no entry here still reads correctly in Korean rather than as a blank.
 
@@ -741,5 +742,12 @@ export default {
   '보내지도, 이 폰에 저장하지도 못했습니다. 저장 공간을 확인하고 다시 시도하세요.':
     'It could not be sent, or saved on this phone. Check the phone’s storage and try again.',
   '이 폰의 저장소를 쓸 수 없습니다. 앱을 닫았다가 다시 여세요.':
-    'This phone’s storage is not answering. Close the app and open it again.'
+    'This phone’s storage is not answering. Close the app and open it again.',
+
+  /* ---- a new build, and one that does not open ---- */
+  '업데이트했습니다 · {0}': 'Updated · {0}',
+  '{0} 열리지 않음': '{0} would not open',
+  '앱이 열리지 않았습니다': 'The app did not open',
+  '이 폰에 저장된 논문과 아직 보내지 않은 변경은 그대로 있습니다. 고친 버전이 나오면 저절로 열립니다.':
+    'The papers saved on this phone, and changes not sent yet, are still here. A repaired version opens by itself as soon as there is one.'
 };

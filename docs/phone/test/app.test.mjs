@@ -218,11 +218,13 @@ function fakeServer({items = ITEMS, collections = COLLECTIONS, children = null, 
 }
 
 /* The app, loaded into that phone. Returns the window it runs in. `idb` is the database of a phone
-   that has been used before: the app closed and opened again, rather than a new one. */
+   that has been used before: the app closed and opened again, rather than a new one. `gate` stands in for the
+   script at the top of index.html, which sw.test.mjs runs, and `page` can make that page another one. */
 async function boot({server = fakeServer(), stored = {'np.user': '16265664', 'np.key': 'k'.repeat(24)}, hash = '',
-                     voices = ONE_VOICE, nav = {}, idb = fakeIndexedDB()} = {}) {
-  const {window, document} = parseHTML(read('index.html'));
-  const storage = new Map(Object.entries(stored));
+                     voices = ONE_VOICE, nav = {}, idb = fakeIndexedDB(), gate = null, page = html => html} = {}) {
+  const {window, document} = parseHTML(page(read('index.html')));
+  const storage = new Map(Object.entries(stored)), session = new Map();
+  if (gate) window.gate = gate;
   Object.assign(window, {
     localStorage: {
       getItem: k => (storage.has(k) ? storage.get(k) : null),
@@ -270,6 +272,7 @@ async function boot({server = fakeServer(), stored = {'np.user': '16265664', 'np
   const audios = [];
   const globals = {
     window, document, localStorage: window.localStorage, indexedDB: window.indexedDB, fetch: window.fetch,
+    sessionStorage: {getItem: k => session.get(k) ?? null, setItem: (k, v) => session.set(k, String(v)), removeItem: k => session.delete(k)},
     requestAnimationFrame: window.requestAnimationFrame, Response, URL, URLSearchParams, location, history,
     matchMedia: () => ({matches: false, addEventListener() {}}),
     setTimeout: clock.after, clearTimeout: clock.stop,
@@ -492,32 +495,229 @@ test('everything the app imports is kept for opening with no signal', () => {
   assert.ok(shell.includes("'app.css'") && shell.includes("'index.html'"), 'and so are the page and its look');
 });
 
-/* A new version of the app has to arrive the next time 논문 is opened. Serving the cache first
-   and refreshing behind it meant a change landed only on the opening after that, which is how a
-   setting that had been shipped was not on the phone. */
-test('the app is fetched fresh when there is signal, and only pdf.js is served from the cache first', async () => {
-  const sw = read('sw.js');
-  const scope = {CACHE: null, IMMUTABLE: null, SLOW: null, fetch: null, handler: null, caches: null,
-                 location: {origin: 'https://x.test'}, setTimeout, Promise, URL, Response};
-  const held = new Map([['https://x.test/phone/app.js', 'OLD'], ['https://x.test/phone/vendor/pdf.min.js', 'LIB']]);
-  const self = {addEventListener: (type, fn) => { if (type === 'fetch') scope.handler = fn; }, skipWaiting() {}, clients: {claim() {}}};
-  const asked = [];
-  const run = new Function('self', 'caches', 'fetch', 'location', 'setTimeout', sw);
-  run(self,
-      {match: async request => (held.has(request.url) ? new Response(held.get(request.url)) : undefined),
-       open: async () => ({put: async () => {}}), keys: async () => []},
-      async request => { asked.push(request.url); return new Response('NEW', {status: 200}); },
-      scope.location, setTimeout);
-  assert.ok(scope.handler, 'the worker answers fetches');
-
-  const ask = async url => {
-    let answer = null;
-    scope.handler({request: {url, method: 'GET'}, respondWith: promise => { answer = promise; }});
-    return answer ? (await answer).text() : null;
+/* How a new build gets here, and that the opening after a release has it, is in sw.test.mjs. Here is what the app
+   has to do with it: say that it has come up, let the next worker in, and give way to a newer build when nobody
+   would notice. `workers` is what the app talks to; it answers with whatever `news` says at the time. */
+function fakeWorkers(news) {
+  const said = [], heard = {}, let_in = [];
+  const on = (type, fn) => { (heard[type] ||= []).push(fn); };
+  const reg = {waiting: null, installing: null, addEventListener: on, update: async () => { reg.updated = (reg.updated || 0) + 1; }};
+  const next = () => ({state: 'installing', postMessage: data => let_in.push(data), addEventListener: on});
+  return {
+    said, reg, let_in, next, fire: (type, event = {}) => { for (const fn of heard[type] || []) fn(event); },
+    nav: {serviceWorker: {
+      controller: {postMessage: (data, [port]) => { said.push(data); port.postMessage(news(data)); }},
+      addEventListener: on, register: async () => reg, getRegistration: async () => reg
+    }}
   };
-  assert.equal(await ask('https://x.test/phone/app.js'), 'NEW', 'the app comes from the network');
-  assert.equal(await ask('https://x.test/phone/vendor/pdf.min.js'), 'LIB', 'pdf.js comes from this phone');
-  assert.ok(!asked.includes('https://x.test/phone/vendor/pdf.min.js'), 'and is not fetched again');
+}
+const buildOfThis = /const CACHE = '([^']+)'/.exec(read('sw.js'))[1];
+const minutesLater = async (minutes, run) => {
+  const real = Date.now;
+  Date.now = () => real() + minutes * 60_000;
+  try { return await run(); } finally { Date.now = real; }
+};
+
+test('the app says that it has come up, and only then lets the worker of a newer build in', async () => {
+  const workers = fakeWorkers(() => ({build: buildOfThis, failed: ''})), idb = fakeIndexedDB();
+  workers.reg.waiting = workers.next();
+  await (await boot({idb})).settle();
+  const calls = [];
+  const gate = {open: () => calls.push(document.querySelectorAll('#list .row').length), fail: error => calls.push(error)};
+  const open = await boot({nav: workers.nav, gate, idb});
+  assert.equal(gate.running, true, 'app.js has been read to its end');
+  await open.settle();
+  assert.deepEqual(calls, [3], 'once, with the library on the screen');
+  assert.deepEqual(workers.said[0], {ask: 'opened', build: buildOfThis}, 'the worker is told which build it was');
+  assert.deepEqual(workers.let_in, [], 'nobody takes over while the page may still be asking for its files');
+  open.window.dispatchEvent(new open.window.Event('load'));
+  await open.settle(5);
+  assert.deepEqual(workers.let_in, [{ask: 'take over'}], 'the one that was waiting is let in');
+
+  // And one that is found while the app is open, as soon as it has everything.
+  workers.reg.installing = workers.next();
+  workers.fire('updatefound');
+  workers.fire('statechange');
+  assert.equal(workers.let_in.length, 1, 'not before it does');
+  workers.reg.installing.state = 'installed';
+  workers.fire('statechange');
+  assert.equal(workers.let_in.length, 2);
+  // A new worker may not know the build on the screen as one that opens, so it is told as well.
+  workers.fire('controllerchange');
+  assert.equal(workers.said.filter(({ask}) => ask === 'opened').length, 2);
+});
+
+test('the setup screen of a new phone counts as the app having come up', async () => {
+  let opened = 0;
+  const open = await boot({stored: {}, gate: {open: () => { opened++; }, fail: error => { throw error; }}});
+  await open.settle();
+  assert.equal(opened, 1);
+});
+
+test('an app that cannot put itself on the screen says so, and does not leave the page blank', async () => {
+  const failed = [], quiet = console.error;
+  console.error = () => {};
+  try {
+    // This app.js with the page of another build, which has no place for the filters.
+    const open = await boot({page: html => html.replace('id="filters"', 'id="filters-of-old"'),
+      gate: {open: () => failed.push('opened'), fail: error => failed.push(error)}});
+    await open.settle();
+  } finally { console.error = quiet; }
+  assert.equal(failed.length, 1);
+  assert.ok(failed[0] instanceof TypeError, String(failed[0]));
+});
+
+test('brought back after a while, the app asks for news, and gives way to a newer build', async () => {
+  let build = buildOfThis;
+  const workers = fakeWorkers(() => ({build, failed: ''}));
+  const open = await boot({nav: workers.nav, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.version': '42'}});
+  await open.settle();
+  const {SWAP_AFTER} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const back = () => open.document.dispatchEvent(new open.window.Event('visibilitychange'));
+  const asked = () => workers.said.filter(({ask}) => ask === 'look').length;
+  const wait = () => new Promise(resolve => realAfter(resolve, SWAP_AFTER + 60));
+
+  back();
+  assert.equal(asked(), 0, 'it was opened a moment ago, and that asked already');
+  await minutesLater(11, async () => { back(); await open.settle(5); });
+  assert.equal(asked(), 1);
+  await wait();
+  assert.equal(open.location.reloads, 0, 'nothing new');
+
+  build = 'nonmun-v999';
+  await minutesLater(22, async () => { back(); await open.settle(5); });
+  assert.equal(open.location.reloads, 0, 'not in the same moment: a finger may be on its way');
+  // It was. What the reader is doing now is not taken away; the next time the app is brought back will do.
+  open.document.querySelector('#list .row').dispatchEvent(new open.window.Event('pointerdown', {bubbles: true}));
+  await wait();
+  assert.equal(open.location.reloads, 0);
+  back();
+  await wait();
+  assert.equal(open.location.reloads, 1, 'nobody has touched it, and there is nothing to lose');
+  back();
+  await wait();
+  assert.equal(open.location.reloads, 1, 'and should it come back as it was, it is left at that');
+});
+
+test('the app does not give way while there is anything to lose', async () => {
+  const signal = {on: true}, server = fakeServer({signal});
+  const open = await boot({server, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.version': '42'}});
+  await open.settle();
+  const {nothingToLose} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const $ = id => open.document.getElementById(id), click = node => node.dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  // Every step below is a touch, so the app is brought back after each to be asked what it would do now.
+  const asked = async () => { await open.settle(3); open.document.dispatchEvent(new open.window.Event('visibilitychange')); return nothingToLose(); };
+  assert.equal(await asked(), true, 'the list, as it opens');
+
+  Object.defineProperty(open.document, 'visibilityState', {value: 'hidden', configurable: true});
+  assert.equal(nothingToLose(), false, 'put away: it may be stopped half way through being loaded');
+  Object.defineProperty(open.document, 'visibilityState', {value: 'visible', configurable: true});
+
+  click(open.document.querySelector('#list .row'));
+  assert.equal(await asked(), false, 'a paper is open');
+  click($('back'));
+  await open.settle(5);
+  assert.equal(await asked(), true);
+
+  click($('btn-sort'));
+  assert.equal(await asked(), false, 'a menu');
+  click($('btn-sort'));
+
+  $('q').value = 'retron';
+  $('q').dispatchEvent(new open.window.Event('input'));
+  await open.settle(60);
+  assert.equal(await asked(), false, 'something looked for');
+  click($('q-clear'));
+  await open.settle(5);
+  assert.equal(await asked(), true);
+
+  click([...open.document.querySelectorAll('#filters button')][1]);
+  assert.equal(await asked(), false, 'the list narrowed');
+  click([...open.document.querySelectorAll('#filters button')][0]);
+  assert.equal(await asked(), true);
+
+  Object.defineProperty($('list'), 'scrollTop', {value: 900, configurable: true, writable: true});
+  assert.equal(await asked(), false, 'a place far down the list');
+  $('list').scrollTop = 0;
+
+  open.location.hash = '#k=secret&u=1';
+  assert.equal(await asked(), false, 'the key in the address, on its way to a home screen');
+  open.location.hash = '';
+  assert.equal(await asked(), true);
+
+  open.storage.set('np.version', '0');
+  assert.equal(await asked(), false, 'a first sync, which would start from the beginning');
+  open.storage.set('np.version', '42');
+
+  // A change that has left and has not been answered yet.
+  const {fetchImpl} = server;
+  let answer = null;
+  globalThis.fetch = (input, init = {}) => (init.method === 'PATCH'
+    ? new Promise(resolve => { answer = () => resolve(fetchImpl(input, init)); }) : fetchImpl(input, init));
+  click(open.document.querySelector('#list .row'));
+  await open.settle(5);
+  click([...open.document.querySelectorAll('#detail .rate button')][3]);
+  await open.settle(5);
+  click($('back'));
+  await open.settle(5);
+  assert.ok(answer, 'it is on its way');
+  assert.equal(await asked(), false, 'a change on its way to Zotero');
+  answer();
+  await open.settle(10);
+  assert.equal(await asked(), true);
+});
+
+test('a new build says so once, and one that does not open here is on the settings screen', async () => {
+  const short = buildOfThis.replace(/^nonmun-/, '');
+  const first = await boot();
+  await first.settle();
+  assert.ok(first.document.getElementById('toast').hidden, 'a phone that is new to all of it is told nothing');
+  assert.equal(first.storage.get('np.build'), buildOfThis);
+
+  const workers = fakeWorkers(({ask, again}) => (again ? {error: 'Load failed'} : {build: buildOfThis, failed: 'nonmun-v999', why: 'TypeError: x'}));
+  const open = await boot({nav: {...workers.nav, clipboard: {writeText: async text => { open.copied = text; }}},
+    stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.build': 'nonmun-v1'}});
+  await open.settle();
+  assert.equal(open.document.getElementById('toast').textContent, `업데이트했습니다 · ${short}`);
+  assert.equal(open.storage.get('np.build'), buildOfThis, 'and is not told again');
+
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  const rows = [...open.document.querySelectorAll('#settings-body .set-row')], row = name => rows.find(r => r.textContent === name);
+  assert.equal(rows.find(r => r.querySelector('.what')?.textContent === '버전').querySelector('.val').textContent, `${short} · v999 열리지 않음`);
+  row('진단 정보 복사').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.match(open.copied, new RegExp(`Zotero Link ${short} \\(v999 did not open: TypeError: x\\)`), 'with why, for whoever repairs it');
+
+  // Asked for by hand it is tried again. That it could not be is not the same as there being nothing new.
+  const toast = () => open.document.getElementById('toast').textContent;
+  row('업데이트 확인').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  assert.deepEqual(workers.said.at(-1), {ask: 'look', again: true});
+  assert.equal(workers.reg.updated, 1);
+  assert.equal(toast(), '확인하지 못했습니다');
+  assert.equal(open.location.reloads, 0);
+});
+
+test('checking for an update waits for all of the build, and then opens it', async () => {
+  let arrive = null;
+  const workers = fakeWorkers(() => ({build: buildOfThis, failed: ''}));
+  const open = await boot({nav: workers.nav});
+  await open.settle();
+  workers.nav.serviceWorker.controller = {postMessage: (_, [port]) => { arrive = news => port.postMessage(news); }};
+  open.document.getElementById('btn-settings-main').dispatchEvent(new open.window.Event('click'));
+  await open.settle();
+  const check = [...open.document.querySelectorAll('#settings-body .set-row')].find(r => r.textContent === '업데이트 확인');
+  check.dispatchEvent(new open.window.Event('click'));
+  await open.settle(300);
+  // It used to be opened again after a second whatever had come by then, which gave the old one back.
+  assert.equal(open.location.reloads, 0, 'half a minute of it coming down is half a minute');
+  assert.equal(check.disabled, true);
+  arrive({build: 'nonmun-v999', failed: ''});
+  await open.settle(5);
+  assert.match(open.document.getElementById('toast').textContent, /새 버전을 받았습니다/);
+  await open.settle(260);
+  assert.equal(open.location.reloads, 1);
 });
 
 /* A library of a few thousand is what this is for. Everything that matches has to be reachable:

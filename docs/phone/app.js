@@ -49,6 +49,7 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold', pinRatio: 'np.pin.ratio', colOpen: 'np.col.open',
               trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key', audioCloud: 'np.cloud.audio',
               held: 'np.held',        // changes waiting to be sent that the database would not take
+              build: 'np.build',      // the build that last came up here, so that a new one can say so
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip',
               inkColour: 'np.ink.colour', inkWidth: 'np.ink.width',
@@ -60,6 +61,8 @@ const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽
 const STATUS_TAG = {unread: '/unread', reading: '/reading', done: '/done'};
 const TAG_STATUS = {'/unread': 'unread', '/reading': 'reading', '/done': 'done'};
 
+/* The script at the top of index.html: what stands between a build that does not start and a blank page. */
+const gate = window.gate || {};
 const $ = id => document.getElementById(id);
 const SAYS = new Set(['text', 'title', 'aria-label', 'placeholder', 'aria-valuetext']);
 const el = (tag, attrs = {}, parent) => {
@@ -378,10 +381,17 @@ const account = {
   get ready() { return !!(this.user && this.key); }
 };
 
+/* How many changes are on their way to Zotero this moment. The page is not loaded again under one. */
+let writesOut = 0;
+async function api(path, options = {}) {
+  if ((options.method || 'GET') === 'GET') return askZotero(path, options);
+  writesOut++;
+  try { return await askZotero(path, options); } finally { writesOut--; }
+}
 /* A read is tried again when the server is busy or the request dies on the way out. A change is
    tried again only for the answers that mean it was not taken (429, 503); anything that may have
    been applied is left to the caller, which knows whether sending it twice would be harmless. */
-async function api(path, {method = 'GET', body = null, headers = {}, tries = null, auth = null} = {}) {
+async function askZotero(path, {method = 'GET', body = null, headers = {}, tries = null, auth = null} = {}) {
   const user = auth ? auth.user : account.user;
   const key = auth ? auth.key : account.key;
   const url = `${API}/users/${user}${path}`;
@@ -10378,7 +10388,7 @@ async function copyDiagnostics() {
   const refused = queued.filter(row => row.refused);
   const totalMb = (metaRows.reduce((s, r) => s + (r.size || 0), 0) / 1048576).toFixed(1);
   const lines = [
-    `Zotero Link ${BUILD.replace(/^nonmun-/, '')}`,
+    `Zotero Link ${buildName(BUILD)}${appCopy.failed ? ` (${buildName(appCopy.failed)} did not open: ${appCopy.why})` : ''}`,
     `Online: ${typeof navigator !== 'undefined' && navigator.onLine === false ? 'no' : 'yes'}`,
     `Library: ${state.items.length} items, ${state.collections.length} collections`,
     `Offline PDFs: ${countFiles(metaRows)} (${totalMb} MB)`,
@@ -10566,31 +10576,32 @@ function paintSettings() {
     });
   }
   requestAnimationFrame(() => slide(scheme));
-  setRow(about.card, t('버전'), BUILD.replace(/^nonmun-/, ''));
+  setRow(about.card, t('버전'), buildName(BUILD) + (appCopy.failed ? ` · ${T('{0} 열리지 않음', buildName(appCopy.failed))}` : ''));
+  /* The worker answers once the build is here, whole, or says that it is not. One that would not open on this phone
+     is fetched once more: being asked by hand is reason enough to give it another try. */
   const check = setGo(about.card, t('업데이트 확인'), async () => {
     check.disabled = true;
     try {
       const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
       if (!reg) { toast('이 브라우저에는 설치되어 있지 않습니다'); return; }
-      await reg.update();
-      if (reg.installing || reg.waiting) { toast('새 버전을 받았습니다. 다시 엽니다'); setTimeout(() => location.reload(), 900); }
+      toast('확인 중…');
+      const [news, asked] = await Promise.all([askWorker({ask: 'look', again: true}), reg.update().then(() => true, () => false)]);
+      if (news ? news.error : !asked) toast('확인하지 못했습니다');
+      else if (news && news.build && news.build !== BUILD) { toast('새 버전을 받았습니다. 다시 엽니다'); setTimeout(() => location.reload(), 900); }
       else toast('최신입니다');
-    } catch (error) { toast(error.message || '확인하지 못했습니다'); }
+    } catch (_) { toast('확인하지 못했습니다'); }
     finally { check.disabled = false; }
   });
   /* When a phone holds on to an old copy anyway — iOS can keep a home-screen app on its own shell for
-     days — this throws the shell away and fetches it again. The library is in IndexedDB and is not
-     touched; only the cached files are. Offline it would leave nothing to open, so it waits for signal. */
+     days — this throws the shell away and fetches it again (afresh, in index.html). The library is in IndexedDB and
+     is not touched; only the cached files are. With no answer from the site it would leave nothing to open, so then
+     nothing is thrown away. */
   const again = setGo(about.card, t('앱 새로 받기'), async () => {
     if (navigator.onLine === false) { toast('신호가 있을 때 눌러 주세요'); return; }
     again.disabled = true;
-    try {
-      if (self.caches) for (const name of await caches.keys()) await caches.delete(name);
-      const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
-      if (reg) await reg.unregister();
-      toast('다시 받는 중…');
-      setTimeout(() => location.reload(), 600);
-    } catch (error) { again.disabled = false; toast(error.message || '다시 받지 못했습니다'); }
+    toast('다시 받는 중…');
+    try { await gate.afresh(); location.reload(); }
+    catch (error) { again.disabled = false; toast('다시 받지 못했습니다'); }
   });
   setGo(about.card, t('단축키 보기'), openShortcutsModal);
   setNote(about.group, t('설정을 바꾸려면 듣는 화면 아래 ☰ 를 누르세요. 목소리, 소리 크기, 본문만 읽을지 캡션까지 읽을지가 그 안에 있습니다.'));
@@ -11972,8 +11983,12 @@ function wire() {
     } else {
       cameBack();
       restState();
+      askForNews();
     }
   });
+  for (const type of ['pointerdown', 'touchstart', 'wheel', 'keydown', 'click']) {
+    addEventListener(type, () => { appCopy.untouched = false; }, {capture: true, passive: true});
+  }
   addEventListener('pageshow', () => { listen.scrubbing = false; restState(); });
   // Whatever was changed with no signal goes out the moment there is some.
   addEventListener('online', () => { restState(); if (!flushWrites.busy) flushWrites({quiet: false}); });
@@ -12939,6 +12954,89 @@ function translatePage(root = document) {
   return done;
 }
 
+/* ---------- the app's own copy on this phone ---------- */
+/* sw.js keeps it, a whole build at a time, and an opening is given the newest there is. But on a home screen the app
+   is seldom opened: it is brought back the way it was left, for days on end. So being brought back asks for news as
+   well, and a build that has come in takes this one's place by the page being loaded again — while nobody has
+   touched it yet and there is nothing on it to lose. Failing that it waits: the next opening is given it anyway. */
+const NEWS_EVERY = 10 * 60_000;     // the site's servers may hold on to an old file for as long as that
+export const SWAP_AFTER = 1500;
+const appCopy = {build: '', failed: '', why: '', looked: Date.now(), untouched: true};
+const buildName = build => String(build || '').replace(/^nonmun-/, '');
+
+/* A question to the worker, and its answer; null when there is none to be had. A build may take a minute to come
+   down, but nobody waits for a worker that another has taken the place of. */
+function askWorker(message, ms = 90_000) {
+  const workers = navigator.serviceWorker, worker = workers && workers.controller;
+  if (!worker) return Promise.resolve(null);
+  return new Promise(resolve => {
+    const {port1, port2} = new MessageChannel();
+    const answered = said => { clearTimeout(clock); port1.onmessage = null; port1.close(); resolve(said || null); };
+    const clock = setTimeout(() => answered(null), ms);
+    port1.onmessage = event => answered(event.data);
+    for (const kept of [clock, port1]) if (kept && typeof kept.unref === 'function') kept.unref();
+    workers.addEventListener('controllerchange', () => answered(null), {once: true});
+    try { worker.postMessage(message, [port2]); } catch (_) { answered(null); }
+  });
+}
+/* What the worker says of the copies it has: the build it would give out now, and one that would not open here. */
+function heardOf(news) {
+  if (!news || news.error || !('build' in news)) return;
+  Object.assign(appCopy, {failed: news.failed || '', why: news.why || '', build: news.build && news.build !== BUILD ? news.build : ''});
+  if (appCopy.build) swapSoon();
+}
+/* The list as it is when the app is opened: no paper, menu or search over it, not scrolled down or narrowed, nothing on
+   its way to Zotero, no first sync half way — and no key in the address, waiting to be put on a home screen. */
+export const nothingToLose = () => document.visibilityState !== 'hidden' && appCopy.untouched && account.ready && account.version > 0
+  && !sheets.length && !floating && !state.picking && !writesOut && !location.hash && !(($('list').scrollTop || 0) > 40)
+  && ![state.q, state.status, state.collection, state.tag, state.minRating].some(Boolean);
+/* Once for each build. Should the page come back as this one all the same, that is left at that. */
+function onlyOnce(build) {
+  try {
+    if (sessionStorage.getItem('np.swap') === build) return false;
+    sessionStorage.setItem('np.swap', build);
+    return true;
+  } catch (_) { return false; }
+}
+function swapSoon() {
+  const clock = setTimeout(async () => {
+    if (!appCopy.build || !nothingToLose()) return;
+    await holding;                    // a change being put by on this phone is seen in first
+    if (nothingToLose() && onlyOnce(appCopy.build)) location.reload();
+  }, SWAP_AFTER);
+  if (clock && typeof clock.unref === 'function') clock.unref();
+}
+function askForNews() {
+  appCopy.untouched = true;
+  if (appCopy.build) { swapSoon(); return; }
+  if (Date.now() - appCopy.looked < NEWS_EVERY) return;
+  askWorker({ask: 'look'}).then(news => { if (news && !news.error) appCopy.looked = Date.now(); heardOf(news); });
+}
+/* The app is on the screen. The worker is told, so that this is a build it can go back to; and the one that goes
+   with a newer build, which waits so that no page gets half its files from each, is let in now. */
+function cameUp() {
+  if (gate.open) gate.open();
+  const was = localStorage.getItem(KEYS.build);
+  if (was !== BUILD) try { localStorage.setItem(KEYS.build, BUILD); } catch (_) {}
+  if (was && was !== BUILD) toast(T('업데이트했습니다 · {0}', buildName(BUILD)));
+  const workers = navigator.serviceWorker;
+  if (!workers || !workers.register) return;
+  const tell = () => { askWorker({ask: 'opened', build: BUILD}).then(heardOf); };
+  workers.addEventListener('message', event => heardOf(event.data));
+  workers.addEventListener('controllerchange', tell);
+  tell();
+  const letIn = worker => { if (worker) worker.postMessage({ask: 'take over'}); };
+  const register = () => workers.register('sw.js').then(reg => {
+    letIn(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const next = reg.installing;
+      if (next) next.addEventListener('statechange', () => { if (next.state === 'installed') letIn(next); });
+    });
+  }).catch(() => {});
+  // Not before the page has everything it needs itself.
+  if (document.readyState === 'complete') register(); else addEventListener('load', register);
+}
+
 async function start() {
   speakLanguage();
   try { document.documentElement.lang = using() === 'en' ? 'en' : 'ko'; } catch (_) {}
@@ -12956,6 +13054,7 @@ async function start() {
     $('setup-user').value = '';
     $('setup-why').hidden = !standalone();
     $('setup').hidden = false;
+    cameUp();
     return;
   }
   backupAuth();
@@ -12968,6 +13067,7 @@ async function start() {
      answer is no reason not to open, or there would be a blank page and nobody to say why. */
   await loadSynced().catch(() => {});
   render();
+  cameUp();
   restState();
   const syncClock = setInterval(restState, 60000);
   if (syncClock && typeof syncClock.unref === 'function') syncClock.unref();
@@ -12979,7 +13079,11 @@ async function start() {
   else offerPairing();
 }
 
-if ('serviceWorker' in navigator) {
-  addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
-}
-start();
+/* This file has been read to its end, and so has every one it asks for. Should the app not get as far as the screen
+   from here, that is said to the script at the top of index.html, which has something else to open. */
+gate.running = true;
+start().catch(error => {
+  if (!gate.fail) throw error;
+  console.error(error);
+  gate.fail(error);
+});
