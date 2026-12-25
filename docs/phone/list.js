@@ -9,12 +9,31 @@
 import {cleanPaperTitle} from './figures.js';
 
 const hayOf = new WeakMap();
+const chosungOfCache = new WeakMap();
+const CHOSEONG_LIST = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+const COMPOUND_JAMO = {
+  'ㄳ': 'ㄱㅅ', 'ㄵ': 'ㄴㅈ', 'ㄶ': 'ㄴㅎ', 'ㄺ': 'ㄹㄱ', 'ㄻ': 'ㄹㅁ',
+  'ㄼ': 'ㄹㅂ', 'ㄽ': 'ㄹㅅ', 'ㄾ': 'ㄹㅌ', 'ㄿ': 'ㄹㅍ', 'ㅀ': 'ㄹㅎ', 'ㅄ': 'ㅂㅅ'
+};
+const expandJamo = s => String(s ?? '').replace(/[ㄳㄵㄶㄺㄻㄼㄽㄾㄿㅀㅄ]/g, ch => COMPOUND_JAMO[ch] || ch);
+
+/* Extract Korean initial consonants (초성) while keeping ASCII/digits/spaces so "ㅋㄹㅅㅍ" finds "크리스퍼". */
+export function chosungOf(text) {
+  let out = '';
+  for (const ch of String(text ?? '').normalize('NFC')) {
+    const code = ch.codePointAt(0);
+    if (code >= 0xac00 && code <= 0xd7a3) out += CHOSEONG_LIST[Math.floor((code - 0xac00) / 588)];
+    else out += ch;
+  }
+  return out.toLowerCase();
+}
+const isChosungNeedle = word => /^[ㄱ-ㅎ]{2,}$/.test(word);
 
 /* Latin accents are folded, so Muller finds Müller; Hangul is composed, so a name typed on the
    phone matches one that came from a Mac. */
 export function fold(text) {
   return String(text ?? '')
-    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .normalize('NFC').toLowerCase();
 }
 
@@ -32,18 +51,97 @@ export function haystack(item) {
   return text;
 }
 
+function haystackChosung(item) {
+  const held = chosungOfCache.get(item);
+  if (held !== undefined) return held;
+  const c = chosungOf(haystack(item));
+  chosungOfCache.set(item, c);
+  return c;
+}
+
 /* Every word has to appear somewhere, so "seo 2026 science" narrows rather than widens. A word in
-   quotes is taken whole. */
+   quotes is taken whole. Supports smart field operators (author:, year:, journal:, tag:, doi:) and -exclude. */
 export function words(query) {
+  const norm = String(query ?? '').replace(/[“”„‟＂]/g, '"');
   const out = [];
-  for (const piece of String(query ?? '').match(/"[^"]*"|\S+/g) || []) {
-    const word = fold(piece.replace(/^"|"$/g, ''));
-    if (word) out.push(word);
+  for (const piece of norm.match(/-?(?:[a-zA-Z가-힣]+:)?(?:"[^"]*"|\S+)/g) || []) {
+    let cleaned = piece.replace(/^(-?(?:[a-zA-Z가-힣]+:)?)"(.*)"$/, '$1$2');
+    // Unclosed leading quote while typing: strip it so the list doesn't blank out mid-phrase.
+    cleaned = cleaned.replace(/^(-?(?:[a-zA-Z가-힣]+:)?)"/, '$1');
+    const word = expandJamo(fold(cleaned));
+    if (!word || word === '-') continue;
+    // Ignore half-typed bare operators like "author:" or "-tag:" until a value is entered.
+    if (/^-?(?:author|저자|year|연도|journal|저널|tag|태그|doi):$/.test(word)) continue;
+    out.push(word);
   }
   return out;
 }
 
-export const matches = (item, needles) => needles.every(word => haystack(item).includes(word));
+/* Return only positive non-operator words for text highlighting on rows. */
+export function highlightWords(query) {
+  return words(query)
+    .filter(w => !w.startsWith('-'))
+    .map(w => w.replace(/^(?:author|저자|year|연도|journal|저널|tag|태그|doi):/, ''))
+    .filter(w => w && !isChosungNeedle(w) && !/^[<>]=?\d{4}$/.test(w) && !/^\d{4}-\d{4}$/.test(w) && !/^\d{4}-$/.test(w) && !/^-\d{4}$/.test(w));
+}
+
+function matchYearExpr(year, expr) {
+  if (!/^\d|^[<>-]/.test(expr)) return true;   // ignore half-typed non-numeric expr like year:abc
+  if (!year) return false;
+  const range = /^(\d{4})-(\d{4})$/.exec(expr);
+  if (range) {
+    const a = Number(range[1]), b = Number(range[2]);
+    return year >= Math.min(a, b) && year <= Math.max(a, b);
+  }
+  const openStart = /^(\d{4})-$/.exec(expr);
+  if (openStart) return year >= Number(openStart[1]);
+  const openEnd = /^-(\d{4})$/.exec(expr);
+  if (openEnd) return year <= Number(openEnd[1]);
+  const cmp = /^(>=|<=|>|<)(\d{4})$/.exec(expr);
+  if (cmp) {
+    const n = Number(cmp[2]);
+    if (cmp[1] === '>=') return year >= n;
+    if (cmp[1] === '<=') return year <= n;
+    if (cmp[1] === '>') return year > n;
+    return year < n;
+  }
+  if (/^\d{4}$/.test(expr)) return year === Number(expr);
+  if (/^\d{1,3}$/.test(expr)) return String(year).startsWith(expr);
+  return true;
+}
+
+function matchOneToken(item, rawToken) {
+  const negated = rawToken.startsWith('-') && rawToken.length > 1;
+  const token = negated ? rawToken.slice(1) : rawToken;
+  const data = item.data || {};
+  let hit = false;
+  const op = /^(author|저자|year|연도|journal|저널|tag|태그|doi):(.+)$/.exec(token);
+  if (op) {
+    const [, field, val] = op;
+    const normField = s => fold(s).replace(/["“”„‟＂]/g, '').replace(/\s+/g, ' ').trim();
+    if (field === 'author' || field === '저자') {
+      const people = normField((data.creators || []).map(c => `${c.lastName || ''} ${c.firstName || ''} ${c.name || ''}`).join(' '));
+      hit = people.includes(val) || (isChosungNeedle(val) && chosungOf(people).includes(val));
+    } else if (field === 'year' || field === '연도') {
+      hit = matchYearExpr(yearOf(item), val);
+    } else if (field === 'journal' || field === '저널') {
+      const venue = normField([data.publicationTitle, data.bookTitle, data.repository, data.publisher].filter(Boolean).join(' '));
+      hit = venue.includes(val) || (isChosungNeedle(val) && chosungOf(venue).includes(val));
+    } else if (field === 'tag' || field === '태그') {
+      const tags = (data.tags || []).map(t => normField(t.tag || ''));
+      hit = tags.some(t => t.includes(val) || (isChosungNeedle(val) && chosungOf(t).includes(val)));
+    } else if (field === 'doi') {
+      const doi = fold(data.DOI || '');
+      hit = doi.includes(val) || haystack(item).includes(val);
+    }
+  } else {
+    const hay = haystack(item);
+    hit = hay.includes(token) || (isChosungNeedle(token) && haystackChosung(item).includes(token));
+  }
+  return negated ? !hit : hit;
+}
+
+export const matches = (item, needles) => needles.every(word => matchOneToken(item, word));
 
 export const SORTS = [
   ['added', '최근 추가'],
@@ -125,15 +223,17 @@ export function familyOf(collections, key) {
 }
 
 /* The library narrowed to what is being looked at. The original array is never touched. */
-export function filterRows(items, {collection = '', collections = null, status = '', tag = '', q = '', statusOf, minRating = 0, bakedOnly = false, isBaked = null} = {}) {
+export function filterRows(items, {collection = '', collections = null, unfiledOnly = false, status = '', tag = '', q = '', statusOf, minRating = 0, bakedOnly = false, isBaked = null, offlineOnly = false, isOffline = null} = {}) {
   const needles = words(q);
-  const family = collections || (collection ? new Set([collection]) : null);
+  const family = collections || (collection && collection !== '__unfiled__' ? new Set([collection]) : null);
   let rows = items;
-  if (family && family.size) rows = rows.filter(item => (item.data.collections || []).some(c => family.has(c)));
+  if (unfiledOnly || collection === '__unfiled__') rows = rows.filter(item => !(item.data.collections && item.data.collections.length));
+  else if (family && family.size) rows = rows.filter(item => (item.data.collections || []).some(c => family.has(c)));
   if (status) rows = rows.filter(item => statusOf(item) === status);
   if (tag) rows = rows.filter(item => (item.data.tags || []).some(t => t.tag === tag));
   if (minRating > 0) rows = rows.filter(item => ratingOf(item) >= minRating);
   if (bakedOnly && typeof isBaked === 'function') rows = rows.filter(item => isBaked(item));
+  if (offlineOnly && typeof isOffline === 'function') rows = rows.filter(item => isOffline(item));
   if (needles.length) rows = rows.filter(item => matches(item, needles));
   return rows === items ? rows.slice() : rows;
 }

@@ -1,5 +1,5 @@
 {
- "version": "0.59.65",
+ "version": "0.59.77",
  "minimumRequestedRounds": 10,
  "rounds": [
   {
@@ -4550,7 +4550,7 @@
     },
     {
      "file": "src/reader-assist.js",
-     "marker": "function applyFigureLayout(session)"
+     "marker": "function applyFigureLayout(session,"
     },
     {
      "file": "src/reader-assist.js",
@@ -4594,7 +4594,7 @@
     },
     {
      "file": "src/reader-assist.js",
-     "marker": "function drawFigureLinks(session)"
+     "marker": "function drawFigureLinks(session,"
     },
     {
      "file": "src/reader-assist.js",
@@ -4834,7 +4834,7 @@
     },
     {
      "file": "src/reader-assist.js",
-     "marker": "return {pressed:true,way:'pointerup',taken:!!(up&&up.defaultPrevented),at};"
+     "marker": "return {pressed:true,way:'pointerup',taken:!!up.defaultPrevented"
     },
     {
      "file": "src/selfcheck.js",
@@ -4921,6 +4921,122 @@
    ],
    "status": "verified",
    "review": "다섯 개의 최상위 오버레이 루트(.sc-ra, .sc-fig, .sc-pin, .sc-lb, .sc-cite-pop) 모두 자기 자신 [hidden]에 display:none !important를 적용하고 CSS 단위 테스트와 라이브 셀프체크(getComputedStyle display==='none')로 이중 검증했다. 그림 캡션이 0건이면 1쪽부터 최대 24쪽까지 텍스트를 훑어 정식 저널 본문 그림도 복구하도록 보강했다."
+  },
+  {
+   "round": "R184",
+   "title": "링크를 그릴 쪽에서 눈을 떼지 않는다 — 그리고 줌을 건드리는 단계보다 먼저 잰다",
+   "gap": "2026-11-28 13:09과 15:02 두 번의 실제 실행이 모두 '텍스트가 깔린 쪽 0개'라고 적었다. 바로 1분 전 render 단계는 같은 문서 1쪽을 span 45개로 눕혀 놓은 상태였다. 두 가지가 겹쳤다. (1) paintPages가 요청받은 세 쪽을 차례로 currentPageNumber로 옮겨 가며 그렸고, pdf.js는 더 이상 보고 있지 않은 쪽의 레이어를 놓아 버리므로, 링크를 그릴 때는 방금 눕혀 놓은 1쪽의 텍스트 레이어가 이미 없었다. (2) 텍스트 레이어를 읽는 세 단계(figures·pressLink·follow-along)가 push·fit 단계 뒤에 있었다. 줌이 바뀌면 pdf.js는 모든 텍스트 레이어를 숨기고 캔버스를 다시 그릴 때까지 돌려주지 않는데(viewer.mjs, hideTextLayer), 숨긴 창에는 다시 그릴 애니메이션 프레임이 없다(pdf.mjs InternalRenderTask._scheduleNext). 그래서 두 단계는 항상 비어 버린 레이어를 보고 '패널이 링크를 못 깔았다'고 적었다.",
+   "entryPoint": "리더 라이브 셀프체크",
+   "sources": [
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "paintPages([names || 1]"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "These three read pdf.js's text layer, so they come before anything that changes the zoom"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "One page at a time, and the one being waited for"
+    }
+   ],
+   "tests": [
+    {
+     "file": "test/selfcheck-reader.test.mjs",
+     "name": "the page whose text the links are drawn on is the one pdf.js is left looking at"
+    }
+   ],
+   "status": "verified",
+   "review": "언급은 본문에 있으니 본문 쪽 하나만 요청하고, 뷰어를 그 쪽에 남겨 둔다. 그리고 텍스트 레이어를 읽는 세 단계를 줌을 건드리는 어느 단계보다 앞으로 옮겼다 — 측정할 수 있는 순간에 측정한다. 되돌려서 실패를 확인했다: 세 쪽을 요청하도록 돌리면 '링크를 그릴 쪽에서 눈을 떼지 않는다' 테스트가 깨진다. 이 테스트는 세 번 고쳐 쓴 끝에 깨지게 됐다 — 처음엔 fake가 한 쪽만 요청해서, 다음엔 indexOf가 같은 쪽의 첫 위치를 집어서, 그 다음엔 다른 테스트가 rect를 스텁해 '이미 깔린 쪽'으로 보여서 통과할 수 없는 테스트였다. (R185에서 '본문 쪽'이 '그림을 부르는 쪽'으로 좁혀졌다 — 한 쪽만 요청하고 그 쪽에 남는다는 성질은 그대로다.)"
+  },
+  {
+   "round": "R185",
+   "title": "인용 링크를 그림 링크로 세고 통과했다 — 그림을 부르는 쪽에서, 그림 링크만, 그 쪽이 실제로 누웠을 때만 센다",
+   "gap": "2026-11-28 15:33 실제 실행에서 figures 단계가 '3 link(s) on the pages laid out'로 통과했는데, 그 셋 중 그림 링크는 하나도 없었다. drawFigureLinks는 자기가 그린 참고문헌 인용 링크(REF_LINK)를 같은 합계에 넣어 돌려주고, 단계는 그 합계만 봤다. 게다가 눕혀 놓은 쪽이 1쪽 — 제목과 초록 쪽 — 이어서 이 논문은 거기서 그림을 아예 부르지 않는다. 즉 기능이 하나도 동작하지 않아도 통과할 수 있는 단계였다. 누르는 쪽도 목록의 첫 그림(Fig. 1) 번호를 눌렀는데, 그 쪽에 Fig. 1 링크가 없으면 '손으로 열었다'는 대체 경로만 재고 끝났다. follow-along은 그림 창을 여닫는 단계 뒤에 있어서, 방금 깔린 1쪽 텍스트 레이어가 레이아웃 변경으로 사라진 뒤를 읽고 있었다. 그리고 그 판정을 고친 첫 판은 '어느 쪽이든 텍스트가 있으면'을 봤다: 15:48 실행에서 1쪽은 span 45개로 누워 있고 2쪽(그림을 처음 부르는 쪽)은 RUNNING으로 0개였는데 '2쪽이 그림을 부르는데 그림 링크가 없다'고 적었다 — 기능이 깨진 것처럼 읽히지만 실제로는 2쪽이 눕지 못한 것이었다.",
+   "entryPoint": "리더 라이브 셀프체크",
+   "sources": [
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "const NAMES_FIGURE ="
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "figure links are counted on their own"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "Press the figure a link on the laid-out page actually points to"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "Before the step that opens the figure window"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "function figureLinkProblems("
+    }
+   ],
+   "tests": [
+    {
+     "file": "test/selfcheck-reader.test.mjs",
+     "name": "three links that are all reference citations is not a figure link: the step says so instead of passing on the count"
+    },
+    {
+     "file": "test/selfcheck-reader.test.mjs",
+     "name": "a page never laid out, a page with no figure link, and a link with no size are three different answers"
+    }
+   ],
+   "status": "verified",
+   "review": "추출된 본문이 어느 쪽에서 처음 그림을 부르는지 말해 주므로(NAMES_FIGURE), 그 쪽을 눕히고 그 쪽의 그림 링크만 센다. 누르는 것도 그 쪽에 실제로 있는 링크가 가리키는 그림을 누른다. follow-along은 레이아웃을 건드리는 단계보다 앞으로 옮겼다. 되돌려서 실패를 확인했다 — 합계를 보는 옛 판정으로 돌리면 '인용 링크 세 개는 그림 링크가 아니다' 테스트가 깨진다. 판정은 순수 함수(figureLinkProblems)로 빼서 네 갈래를 모두 테스트한다 — 부를 그림이 없다 / 그 쪽이 눕지 못했다 / 누웠는데 링크가 없다(기능 고장) / 링크에 크기가 없다. 라이브 fake로는 닿을 수 없는 분기였으므로, 테스트할 수 없는 인라인 로직을 테스트되는 함수로 바꿨다. 되돌려 확인했다."
+  },
+  {
+   "round": "R186",
+   "title": "아무도 안 보는 탭에서는 pdf.js가 쪽을 눕히지 않는다 — 링크를 읽을 쪽에는 무대를 준다",
+   "gap": "라이브 체크는 자기 탭을 배경으로 연다. Zotero는 선택되지 않은(그리고 읽어 주지 않는) 리더 탭을 비활성화하므로(xpcom/reader.js) pdf.js에는 보이는 쪽이 없고 forceRendering()은 할 일을 못 찾는다. 1쪽은 문서가 열릴 때 어차피 눕기 때문에 지금까지 가려졌다 — 그 뒤에 요청한 쪽은 전부 RUNNING이나 INITIAL에서 멈췄다. 2026-11-28 15:48·15:59 실행이 그래서 '2쪽(그림을 처음 부르는 쪽)이 눕지 못했다'로 끝났고, 숨긴 창 탓으로만 읽혔다. render 단계의 'waited 4 ms'가 단서였다 — 1쪽은 우리 코드가 보기도 전에 이미 누워 있었다. 즉 프레임은 탭이 열릴 때 흐르고, 그 뒤 배경 탭에서는 흐르지 않는다.",
+   "entryPoint": "리더 라이브 셀프체크",
+   "sources": [
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "Zotero deactivates a reader tab nobody is looking at"
+    }
+   ],
+   "tests": [
+    {
+     "file": "test/selfcheck-reader.test.mjs",
+     "name": "a page the links are read from needs the tab selected, and only while Zotero has no focus"
+    }
+   ],
+   "status": "verified",
+   "review": "바로 위 단계가 1쪽을 위해 이미 쓰던 장치를 그대로 쓴다: Zotero에 포커스가 없을 때만 체크의 탭을 선택하고, 정리 단계가 원래 탭을 되돌린다. 창을 띄우지 않으므로 숨긴 Zotero는 그대로 숨어 있다. fake도 고쳤다 — select()가 selectedID를 실제로 바꾸지 않아서 '원래 탭으로 되돌린다'는 경로가 한 번도 실행되지 않았다. 되돌려서 실패를 확인했다."
+  },
+  {
+   "round": "R187",
+   "title": "누름이 새어 나갔는지는 defaultPrevented가 아니라 '창까지 갔는가'로 답한다",
+   "gap": "0.59.72 실제 실행에서 본문 그림 링크가 처음으로 측정됐다(2쪽 span 161개, 그림 링크 1개 32x14). 그런데 누름 단계가 'the pointerup was not taken, so Zotero navigates on the same press'로 실패했다. 같은 실행에서 그 누름으로 Fig. 1이 열렸으니 핸들러는 돌았고 stopIt()도 불렸다 — 즉 preventDefault()가 아무 일도 하지 않은 것이다. 원인은 이벤트를 만든 쪽: `new win.Event(type,{bubbles:true,cancelable:true})`에서 그 평범한 chrome 객체가 content 생성자로 가는 Xray를 건너가면 생성자에게는 아무 속성도 보이지 않는다. 그래서 이벤트는 bubbles는 되지만 cancelable이 아니었고, 취소할 수 없는 이벤트에 preventDefault()는 무음이다. 제품이 아니라 측정 도구의 결함이었다. toContent로 고친 0.59.73 실행은 cancelable:true, kind:PointerEvent로 제대로 만든 이벤트를 쐈고, 그 누름으로 Fig. 1이 열렸는데도 defaultPrevented는 여전히 false였다. 즉 그 깃발은 페이지를 지켜 주는 장치가 아니다. 페이지가 달아나지 않는 이유는 document의 캡처 리스너가 전파를 먼저 끊어서 Zotero의 리스너(뷰어 window, 버블 단계)가 그 이벤트를 아예 못 보는 것이다. 그러니 물어야 할 것은 '취소됐는가'가 아니라 '창까지 갔는가'다.",
+   "entryPoint": "리더 라이브 셀프체크",
+   "sources": [
+    {
+     "file": "src/reader-assist.js",
+     "marker": "The options have to be a CONTENT object"
+    },
+    {
+     "file": "src/reader-assist.js",
+     "marker": "did the window see it?"
+    },
+    {
+     "file": "src/selfcheck-reader.js",
+     "marker": "the press reached the viewer's window"
+    }
+   ],
+   "tests": [
+    {
+     "file": "test/reader-assist.test.mjs",
+     "name": "셀프체크가 누르는 방식도 진짜 손가락과 같다 — click만 보내면 안 깨지는 쪽만 본다"
+    }
+   ],
+   "status": "verified",
+   "review": "options를 toContent(Cu.cloneInto)로 넘기고, 좌표를 나중에 defineProperty로 붙이는 대신 PointerEvent의 생성 인자로 준다(PointerEvent → MouseEvent → Event 순으로 떨어진다). 그리고 cancelable 여부를 따로 보고해서, '누름이 새어 나갔다'와 '새어 나갔는지 판정할 수 없었다'를 구별한다 — 후자는 도구를 가리키는 실패다. linkedom에는 Xray가 없으니 테스트는 cancelable을 요구했는지까지만 짚는다; dict에서 cancelable을 빼면 깨진다(확인했다). 그리고 판정을 바꿨다: pressLink가 뷰어 window의 버블 단계에 일회용 리스너를 걸어 그 누름이 거기까지 갔는지 본다(reachedWindow). cancelable과 defaultPrevented는 정보로 함께 적지만 판정하지 않는다. 되돌려서 확인했다 — stopPropagation을 빼면 reachedWindow가 참이 되어 테스트가 깨진다."
   }
  ],
  "introducedInVersion": "0.6.0"

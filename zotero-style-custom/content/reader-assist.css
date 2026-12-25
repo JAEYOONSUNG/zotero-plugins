@@ -104,6 +104,8 @@
 .sc-fig-note{padding:4px 0}
 .sc-fig-active-actions{display:flex;flex-wrap:wrap;gap:6px}
 .sc-fig-caption{margin:0;max-height:130px;overflow:auto;padding-top:6px;font-size:12px;line-height:1.5;color:var(--sc-muted);border-top:1px solid var(--sc-line);-moz-user-select:text;user-select:text}
+.sc-cap-title{font-weight:700;color:var(--sc-ink)}
+.sc-cap-panel{font-weight:700;color:var(--sc-ink);white-space:nowrap}
 /* Grouped Manuscript AI Studio–style thumbnail gallery */
 .sc-fig-group{display:flex;flex-direction:column;gap:8px}
 .sc-fig-group-h{margin:2px 2px 0;font-size:11px;font-weight:700;letter-spacing:0.02em;color:var(--sc-muted);text-transform:uppercase;display:flex;align-items:center;justify-content:space-between}
@@ -200,7 +202,7 @@
 .sc-lb-stage{flex:1;min-height:0;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;cursor:grab;padding:10px}
 .sc-lb-stage.is-panning{cursor:grabbing}
 .sc-lb-canvas{display:block;max-width:none;background:#fff;border-radius:8px;box-shadow:0 16px 48px rgba(0,0,0,0.48);transform-origin:center center;will-change:transform;transition:opacity 160ms ease}
-.sc-lb-cap{flex:none;margin:0;max-height:116px;overflow:auto;padding:8px 16px;background:var(--sc-card);color:var(--sc-ink);border-top:1px solid var(--sc-line);font-size:12.5px;line-height:1.5;cursor:pointer;-moz-user-select:text;user-select:text}
+.sc-lb-cap{flex:none;margin:0;max-height:116px;overflow:auto;padding:8px 16px;background:var(--sc-card);color:var(--sc-muted);border-top:1px solid var(--sc-line);font-size:12.5px;line-height:1.5;cursor:pointer;-moz-user-select:text;user-select:text}
 
 /* ---- Inline Citation Popover ---- */
 .sc-cite-pop{

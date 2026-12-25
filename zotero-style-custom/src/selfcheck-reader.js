@@ -213,7 +213,7 @@
     try { if (win && win.Zotero_Tabs && win.Zotero_Tabs.getTabIDByItemID(itemID)) return 'unloaded'; } catch (ignored) {}
     return 'none';
   }
-  async function pickAttachment(Zotero, {io = null, win = null, limit = 400} = {}) {
+  async function pickAttachment(Zotero, {io = null, win = null, limit = 400, preferKey = ''} = {}) {
     let items = Zotero.Items.getAll(Zotero.Libraries.userLibraryID);
     if (items && typeof items.then === 'function') items = await items;
     const pdfs = (Array.isArray(items) ? items : []).filter(it => {
@@ -234,7 +234,11 @@
         doi: doiOf(parent), pages: pages.get(it.id) || 0, tab: tabStateOf(Zotero, win, it.id), title: truncate(title, 120)});
     }
     let tried = 0;
-    for (const row of orderCandidates(rows)) {
+    // A paper the developer named (selfCheckReaderKey) is tried first, if it can be opened without selecting a tab.
+    const ordered = orderCandidates(rows);
+    const wanted = preferKey ? ordered.findIndex(r => r.key === preferKey) : -1;
+    if (wanted > 0) ordered.unshift(ordered.splice(wanted, 1)[0]);
+    for (const row of ordered) {
       if (tried++ >= limit) break;
       let path = false, exists = false;
       try { path = await row.item.getFilePathAsync(); } catch (ignored) {}
@@ -458,6 +462,21 @@
     try { return !!(doc && doc.querySelector(`.page[data-page-number="${number}"] .textLayer span`)); } catch (ignored) { return false; }
   }
   // Leaf spans of a page's text layer, with their boxes.
+  /* What is wrong with a page's figure links, if anything. Four outcomes, and telling them apart is
+     the whole point: the body never names a figure (nothing to link); the page that names one was
+     never laid out (nothing to draw on — in a hidden window pdf.js stops mid-render and no page
+     finishes); the page IS laid out and got no figure link (the feature is broken); or a link was
+     drawn with no size. The run of 2026-11-28 15:48 reported the third while the truth was the
+     second, because it asked whether ANY page had text rather than the page it had asked for. */
+  function figureLinkProblems({names, laid, figureLinks = [], drawn = 0, hidden = false} = {}) {
+    const problems = [];
+    if (!names) problems.push('the extracted body never names a figure, so no link could be drawn from it');
+    else if (!figureLinks.length && !laid) problems.push(`p. ${names} is the first to name a figure and pdf.js never finished laying it out${hidden ? ' (the window is hidden: no animation frames, so a page that pauses once never resumes)' : ''}, so no link could be drawn on it`);
+    else if (!figureLinks.length) problems.push(`page ${names} is laid out (${laid} spans) and got no figure link (${drawn} link(s) of any kind)`);
+    for (const one of figureLinks) if (!(one.w > 2 && one.h > 2)) problems.push(`a link to figure ${one.figure} has no size (${one.w}x${one.h})`);
+    return problems;
+  }
+
   function textSpans(pageEl) {
     if (!pageEl) return [];
     return [...pageEl.querySelectorAll('.textLayer span')].filter(s => !s.querySelector('span'))
@@ -585,7 +604,7 @@
 
       /* 1. the PDF */
       const t1 = now();
-      picked = await pickAttachment(Zotero, {io, win});
+      picked = await pickAttachment(Zotero, {io, win, preferKey: opts.readerKey || ''});
       report.timings.pick = Math.round(now() - t1);
       if (!picked) { add('a test PDF with a local file is found', false, 'no PDF attachment of a regular item has a local file'); return; }
       report.attachment = {itemID: picked.id, key: picked.key, parentKey: picked.parentKey, title: picked.title, doi: picked.doi || null, indexedPages: picked.pages || null, file: picked.file, rank: picked.rank, tab: picked.tab, scanned: picked.scanned, tried: picked.tried};
@@ -732,19 +751,54 @@
           waitedForWindow = Math.round(now() - t);
           report.waitedForWindow = waitedForWindow;
         }
+        /* One page at a time, and the one being waited for is the one pdf.js is looking at. The first
+           run of this asked for four pages at once: it scrolled to each in turn, which left the first
+           three reset to INITIAL and only the last one RUNNING, and then waited for all four together.
+           The report said "0 pages with text" on a document whose page 1 had been laid out with 45
+           spans a minute earlier. A page is started, waited for, and only then is the next one asked
+           for — so a page that CAN be laid out is, and the budget is not spent on three that cannot. */
+        const t = now();
+        /* Zotero deactivates a reader tab nobody is looking at (xpcom/reader.js: the unselected,
+           non-speaking tabs), so pdf.js has no visible page to render and forceRendering() finds
+           nothing to do. Page 1 is laid out anyway when the document loads; every page asked for
+           afterwards needs the tab to be the selected one. This is the step above's own trick, under
+           the same guard: only while Zotero has no focus, and the check's cleanup puts the reader's
+           own tab back. It opens no window — a hidden Zotero stays hidden. */
+        if (own && !selectedForRender && tabs && reader.tabID && want.length) {
+          let focused = true;
+          try { focused = !!win.document.hasFocus(); } catch (ignored) {}
+          if (!focused) {
+            try { tabs.select(reader.tabID); selectedForRender = true;
+              report.notes.push('the check\u2019s tab was selected while Zotero had no focus so pdf.js would lay out the pages the links are read from; the previous tab was put back');
+              await sleep(300);
+            } catch (ignored) {}
+          }
+        }
         for (const n of want) {
           try { const v = viewer(), pv = pageView(n);
             if (v && pv && !pv.pdfPage && app.pdfDocument) { const page = await app.pdfDocument.getPage(n); if (!pv.pdfPage) pv.setPdfPage(page); }
-            if (own && v) v.currentPageNumber = n;
+            if (own && v && Number(v.currentPageNumber) !== n) v.currentPageNumber = n;
             if (v && v.renderingQueue && pv && Number(pv.renderingState) !== RENDERED) v.renderingQueue.renderView(pv);
           } catch (ignored) {}
+          for (let i = 0; i < tries && !spansOn(n); i++) {
+            try { const v = viewer(); if (v && typeof v.forceRendering === 'function') v.forceRendering(); } catch (ignored) {}
+            await sleep(each);
+          }
         }
-        const t = now();
-        for (let i = 0; i < tries && want.some(n => !spansOn(n)); i++) {
-          try { const v = viewer(); if (v && typeof v.forceRendering === 'function') v.forceRendering(); } catch (ignored) {}
-          await sleep(each);
+        return {...renderState(), waitedMs: Math.round(now() - t), waitedForWindow, asked: want,
+                got: want.map(n => ({page: n, spans: spansOn(n)}))};
+      };
+
+      /* Which page first names a figure, from the text the plugin extracted rather than from the page
+         pdf.js happens to have painted. "Fig. 1", "Figure 2", "Figs. 1-3", "\uadf8\ub9bc 1". */
+      const NAMES_FIGURE = /(?:fig(?:s|ures?|\.)?|\uadf8\ub9bc)\s*\.?\s*\d/i;
+      const mentionPage = () => {
+        if (!extraction || !Array.isArray(extraction.units)) return null;
+        for (const unit of extraction.units) {
+          const page = handle.pageNumberOf(unit);
+          if (page && NAMES_FIGURE.test(String(unit.text || ''))) return page;
         }
-        return {...renderState(), waitedMs: Math.round(now() - t), waitedForWindow, asked: want, got: want.map(n => ({page: n, spans: spansOn(n)}))};
+        return null;
       };
 
       handle.open();
@@ -761,6 +815,119 @@
             + `document.hidden ${state.hidden} · ${state.finished} of ${state.pages.length} page(s) finished, ${state.withText} with a text layer · waited ${state.waitedMs} ms · `
             + state.pages.slice(0, 6).map(p => `p${p.page} state ${p.state}${p.spans ? ' ' + p.spans + ' spans' : ''}`).join(', ')};
       }, WINDOW_WAIT_MS + 20000);
+      /* These three read pdf.js's text layer, so they come before anything that changes the zoom.
+         A zoom change makes pdf.js hide every text layer until it has redrawn the canvas, and a
+         hidden window gives it no animation frame to redraw with (pdf.mjs
+         InternalRenderTask._scheduleNext): run after the push and fit steps, the two of them read a
+         page that had 45 spans a minute earlier and found none, and called the links broken. */
+      await check('figures: the paper\u2019s figures are found and the text links to them', async () => {
+        /* The reader pointed at "(Fig. 1B)" in a preprint and nothing happened, because the figure
+           window was reachable only through a button in a panel they had not opened. The links are on
+           the page itself now, so this measures the page: how many mentions became links, how wide
+           they are, and whether pressing one opens the figure it names. */
+        if (!handle.figures) return {pass: true, detail: 'this build has no figure window'};
+        const found = await handle.figures();
+        if (!found.list.length) return {pass: true, detail: 'this paper has no figure captions to link to'};
+        /* A link can only be drawn over text pdf.js has laid out. The body pages come first (a
+           preprint names its figures there), then the pages the figures themselves are on. */
+        /* The page that has to be laid out is the page that NAMES a figure, which the run of 15:33
+           got wrong: it laid out page 1 — the title and abstract — where this paper names no figure
+           at all, drew three links over the reference citations there, and passed on a count of
+           three while not one of them was a figure link. The extracted text says which page first
+           says "Fig. 1", so that is the page asked for, and figure links are counted on their own. */
+        const names = mentionPage();
+        const paint = await paintPages([names || 1], {tries: 18});
+        const drawn = await handle.drawLinks();
+        const sample = handle.linkSample();
+        const problems = [];
+        const laid = Number((paint.got.find(g => g.page === (names || 1)) || {}).spans) || 0;
+        problems.push(...figureLinkProblems({names, laid, figureLinks: sample, drawn, hidden: paint.hidden}));
+        return {pass: !problems.length, data: {figures: found.list, atEnd: found.atEnd, drawn, figureLinks: sample.length, sample, paint, names},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
+            + `${found.list.length} figure(s) (${found.list.map(f => f.label + ' p.' + f.page).join(', ')})`
+            + `${found.atEnd ? ', kept at the end as a preprint does' : ''}`
+            + ` · p. ${names === null ? '?' : names} is the first to name one and has ${laid} span(s) laid out`
+            + ` · ${sample.length} figure link(s) of ${drawn} link(s) in all`
+            + (sample.length ? ` · ${sample.map(x => 'fig ' + x.figure + ' ' + x.w + 'x' + x.h).join(', ')}` : '')};
+      });
+
+      /* Before the step that opens the figure window: opening it narrows the view, pdf.js hides every
+         text layer until it has redrawn the canvas, and a hidden window never redraws. Run after it,
+         this read a page whose 45 spans had just been taken away. */
+      await check('follow-along: the mark lies on the sentence in the text layer', async () => {
+        if (!extraction) throw new Error('no extraction');
+        const unit = extraction.units.find(u => Array.isArray(u.rects) && u.rects.length && handle.pageNumberOf(u));
+        if (!unit) throw new Error('no body sentence with positions');
+        const page = handle.pageNumberOf(unit);
+        let box = pageBox(page), spans = textSpans(box && box.el);
+        if (!spans.length && viewer()) {
+          // Ask pdf.js for the page and wait for its text layer; on the check's own tab it is scrolled to as well.
+          await paintPages([page], {tries: 60});
+          box = pageBox(page); spans = textSpans(box && box.el);
+        }
+        if (!box || !box.el) throw new Error(`page ${page} has no element`);
+        if (!spans.length) {
+          // A hidden Zotero (started in the background) paints no page at all: say so, it is not the overlay's fault.
+          let hidden = false; try { hidden = !!(box.el.ownerDocument && box.el.ownerDocument.hidden); } catch (ignored) {}
+          throw new Error(`page ${page}'s text layer has no spans (not rendered${hidden ? ': the reader is hidden, pdf.js paints nothing until Zotero is shown' : ''})`);
+        }
+        const pad = paddingBox(box.el);
+        const o = handle.overlay(unit, extraction.sizes);
+        const px = percentToPx(o.boxes, pad);
+        const inside = px.every(b => within(b, pad, 1));
+        const agree = overlayAgreement(px, spans, unit.text);
+        const pass = px.length > 0 && inside && agree.coverage >= 0.5 && agree.recall >= 0.5;
+        return {pass, data: {page, sentence: truncate(unit.text, 120), boxes: px.map(b => [b.left, b.top, b.width, b.height].map(Math.round)), page: pad && [pad.left, pad.top, pad.width, pad.height].map(Math.round), ...agree},
+          detail: `p. ${page} "${truncate(unit.text, 50)}": ${px.length} box(es) ${inside ? 'inside' : 'OUTSIDE'} the page, ${Math.round(agree.coverage * 100)}% on text-layer spans, ${Math.round(agree.recall * 100)}% of its words in the ${agree.spans} spans it touches (need 50%/50%)`};
+      });
+
+      await check('figures: pressing a link opens the figure beside the text, not over it', async () => {
+        if (!handle.figures || !handle.pressLink) return {pass: true, detail: 'this build has no figure window'};
+        const found = await handle.figures();
+        if (!found.list.length) return {pass: true, detail: 'this paper has no figures'};
+        /* Press the figure a link on the laid-out page actually points to, not the first in the list:
+           the page that names a figure need not name Fig. 1, and pressing a number with no link on
+           the page measured nothing but the fallback. */
+        await paintPages([mentionPage() || found.list[0].page], {tries: 18});
+        await handle.drawLinks();
+        const onPage = handle.linkSample();
+        const want = (onPage.length && found.list.find(f => String(f.number) === String(onPage[0].figure)))
+          || found.list.find(f => f.number > 0) || found.list[0];
+        const pressed = onPage.length ? handle.pressLink(onPage[0].figure) : false;
+        if (!pressed) {
+          /* No link on a page pdf.js has laid out is not a failure of the window: the figure may be
+             named only on pages that are not on screen. The window itself is opened and measured. */
+          handle.figureOpen(true);
+        }
+        await sleep(900);
+        const state = handle.figureState();
+        const views = handle.viewContainers().map(node => rectOf(node)).filter(Boolean);
+        const problems = [];
+        if (!state.open) problems.push('the figure window did not open');
+        if (!(state.pushed > 0)) problems.push('the view gave up no column for it');
+        if (state.rect && views.length) {
+          for (const v of views) if (v.width > 0 && v.left < state.rect.right - 2) problems.push(`the view starts at ${Math.round(v.left)}px, under the figure window ending at ${Math.round(state.rect.right)}px`);
+        }
+        if (pressed && state.held && want.number > 0 && state.held.label !== want.label) problems.push(`pressing ${want.label} showed ${state.held.label}`);
+        /* The pointerup must be taken here, or the same one reaches Zotero's listener on the viewer's
+           window and the paper scrolls to whatever was under the finger instead. An event that was
+           never cancelable cannot answer that question, and saying so is not the same as saying the
+           press leaked: the run of 16:09 reported a leak that was a flaw in this probe. */
+        if (pressed && pressed.reachedWindow) problems.push(`the press reached the viewer's window, where Zotero's own listener navigates the reader on it (defaultPrevented ${pressed.atWindow ? pressed.atWindow.defaultPrevented : '?'} there)`);
+        handle.figureOpen(false);
+        await sleep(600);
+        const after = handle.figureState();
+        if (after.pushed > 0) problems.push('closing left the column taken');
+        if (after.start.some(value => value)) problems.push(`closing left a start margin: ${after.start.join(', ')}`);
+        return {pass: !problems.length, data: {state, after, pressed, want, onPage},
+          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
+            + `${pressed ? 'pressed a link in the text with a real ' + (pressed.kind || 'event') + ' ' + (pressed.way || 'press')
+                 + (pressed.reachedWindow ? ' — and it REACHED the viewer window' : ' — stopped before the viewer window, so Zotero never navigates on it')
+                 + ` (cancelable ${pressed.cancelable}, defaultPrevented ${pressed.taken})` : 'no link on a laid-out page, opened it by hand'}`
+            + ` · showed ${state.held ? state.held.label + ' (p. ' + state.held.page + ')' : 'nothing'}`
+            + ` · column ${state.pushed}px, window ${state.rect ? state.rect.width : '?'}px, back to ${after.pushed}px on close`};
+      });
+
       await check('re-fit: page 1 fits the viewer narrowed by the panel', async () => {
         const mode = before.scaleValue;
         if (!/^(?:page-width|page-fit|auto)$/.test(String(mode))) return {pass: true, detail: `zoom is fixed at ${mode} (${before.scale}); a fixed zoom is not re-fitted`};
@@ -847,6 +1014,79 @@
         return {pass: !problems.length, data: {width: pr && Math.round(pr.width), buttons: buttons.length, checked: m.checked},
           detail: problems.length ? problems.slice(0, 6).join(' ; ') : `rail ${Math.round(pr.width)}px with ${buttons.length} buttons, ${m.checked} elements measured`};
       });
+
+      await check('toolbar: split view, preprint line numbers and an outline without equations', async () => {
+        const problems = [], data = {};
+        const group = handle.doc.querySelector('.sc-toolbar-group');
+        const buttons = group ? [...group.querySelectorAll('button')] : [];
+        data.buttons = buttons.map(b => ({label: b.getAttribute('aria-label'), hidden: !!b.hidden, pressed: b.getAttribute('aria-pressed')}));
+        if (buttons.length < 6) problems.push(`the toolbar holds ${buttons.length} of our buttons, not 6`);
+        // What this Zotero offers for split view, by name, so a missing method is named rather than guessed at.
+        const splitNames = o => { const out = new Set(); try { for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) if (/split/i.test(k)) out.add(k); } catch (ignored) {} return [...out]; };
+        const core = reader && reader._internalReader;
+        data.readerSplitAPI = splitNames(reader);
+        data.coreSplitAPI = splitNames(core);
+        const splitType = () => { try { return (core && (core.splitType || (core._state && core._state.splitType))) || null; } catch (ignored) { return null; } };
+        data.splitBefore = splitType();
+        const [, , , splitV, splitH, lineNums] = buttons;
+        if (splitV && splitV.hidden) problems.push(`the split buttons are hidden: no split method found (reader: ${data.readerSplitAPI.join(',') || 'none'}; core: ${data.coreSplitAPI.join(',') || 'none'})`);
+        // Pressed on the user's own reader too, and put back exactly as it was afterwards (the window is hidden while the check runs).
+        if (splitV && !splitV.hidden && splitH) {
+          const original = data.splitBefore;
+          if (original) { (original === 'vertical' ? splitV : splitH).click(); await sleep(700); }
+          splitV.click(); await sleep(900);
+          data.afterVertical = splitType();
+          if (data.afterVertical !== 'vertical') problems.push(`side-by-side split pressed, split is now ${data.afterVertical}`);
+          if (splitV.getAttribute('aria-pressed') !== 'true') problems.push('the side-by-side button does not show itself pressed');
+          splitH.click(); await sleep(900);
+          data.afterHorizontal = splitType();
+          if (data.afterHorizontal !== 'horizontal') problems.push(`top-and-bottom split pressed, split is now ${data.afterHorizontal}`);
+          if (splitH.getAttribute('aria-pressed') !== 'true') problems.push('the top-and-bottom button does not show itself pressed');
+          splitH.click(); await sleep(700);
+          data.afterClose = splitType();
+          if (data.afterClose) problems.push(`pressing it again left the split as ${data.afterClose}`);
+          if (original) { (original === 'vertical' ? splitV : splitH).click(); await sleep(700); data.restored = splitType(); }
+        }
+        // Line numbers: what the page text says, then what the toggle draws.
+        const FIGS = root.CustomStyleReaderFigures;
+        const unwrap = o => (o && o.wrappedJSObject) || o;
+        const app = unwrap(handle.viewerApp());
+        const pdf = app && unwrap(app.pdfDocument);
+        data.lineNumberBoxes = [];
+        if (pdf && FIGS && typeof FIGS.findLineNumberBoxes === 'function') {
+          for (let n = 1; n <= Math.min(3, Number(pdf.numPages) || 0); n++) {
+            try {
+              const page = unwrap(await pdf.getPage(n)), tc = unwrap(await page.getTextContent());
+              const items = Array.from(tc.items || []).map(raw => { const it = unwrap(raw); return {str: String(it.str || ''), width: Number(it.width) || 0, height: Number(it.height) || 0, transform: it.transform ? Array.from(it.transform).map(Number) : null}; });
+              data.lineNumberBoxes.push(FIGS.findLineNumberBoxes(items, Array.from(page.view || [0, 0, 612, 792]).map(Number)).length);
+            } catch (error) { data.lineNumberBoxes.push('threw: ' + message(error)); }
+          }
+        } else problems.push('no pdf.js document or no line-number finder');
+        // Legends: the title and panel labels are bold where a caption is shown.
+        data.boldTitles = handle.doc.querySelectorAll('.sc-fig-caption strong.sc-cap-title, .sc-thumb-cap strong.sc-cap-title').length;
+        data.boldPanels = handle.doc.querySelectorAll('.sc-fig-caption strong.sc-cap-panel, .sc-thumb-cap strong.sc-cap-panel').length;
+        if (lineNums) {
+          const was = lineNums.getAttribute('aria-pressed') === 'true';
+          if (!was) { lineNums.click(); await sleep(1500); }
+          const vdoc = handle.viewerDoc();
+          data.covers = vdoc ? vdoc.querySelectorAll('[data-sc-ln]').length : -1;
+          const expected = data.lineNumberBoxes.some(n => typeof n === 'number' && n > 0);
+          if (expected && !(data.covers > 0)) problems.push(`line numbers were found on the first pages but nothing covers them (${data.covers})`);
+          if (!was) {
+            lineNums.click(); await sleep(400);
+            data.coversAfterOff = vdoc ? vdoc.querySelectorAll('[data-sc-ln]').length : -1;
+            if (data.coversAfterOff > 0) problems.push(`turning it off left ${data.coversAfterOff} covers`);
+          }
+        }
+        // The outline: no equation lines and no glyph boxes.
+        const session = handle.session;
+        const outline = (session && session.outline) || [];
+        data.outline = outline.length;
+        const bad = outline.filter(o => /(?:^|\s)=(?:\s|$)|[\uE000-\uF8FF\uFFFD\u25CC]/.test(String(o.heading || '')));
+        if (bad.length) problems.push('outline still shows: ' + bad.slice(0, 3).map(o => truncate(o.heading, 40)).join(' | '));
+        return {pass: !problems.length, data, detail: problems.length ? problems.join(' ; ')
+          : `6 buttons · split ${data.afterVertical || '-'}→${data.afterHorizontal || '-'}→${data.afterClose || 'closed'} · line numbers ${data.lineNumberBoxes.join('/')} found, ${data.covers} covered, ${data.coversAfterOff} after off · bold legend titles ${data.boldTitles}, panels ${data.boldPanels} · outline ${data.outline} entries, no equations`};
+      }, 30000);
 
       await check('close: the view inset and the zoom come back exactly', async () => {
         handle.close();
@@ -989,98 +1229,6 @@
             + (stalled ? 'the window is hidden: pdf.js has painted no page and is not told its own window changed size, so a named zoom is never worked out again · ' : '')
             + `page-width: view ${r(a0.right - a0.left)} → ${r(a1.right - a1.left)}px, page ${r(p0.right - p0.left)} → ${r(p1.right - p1.left)}px, ends at ${r(p1.right)} with the panel from ${r(pr.left)}`
             + ` · document.hidden ${split0 ? split0.hidden : '?'}`};
-      });
-
-      await check('figures: the paper\u2019s figures are found and the text links to them', async () => {
-        /* The reader pointed at "(Fig. 1B)" in a preprint and nothing happened, because the figure
-           window was reachable only through a button in a panel they had not opened. The links are on
-           the page itself now, so this measures the page: how many mentions became links, how wide
-           they are, and whether pressing one opens the figure it names. */
-        if (!handle.figures) return {pass: true, detail: 'this build has no figure window'};
-        const found = await handle.figures();
-        if (!found.list.length) return {pass: true, detail: 'this paper has no figure captions to link to'};
-        /* A link can only be drawn over text pdf.js has laid out. The body pages come first (a
-           preprint names its figures there), then the pages the figures themselves are on. */
-        const body = extraction && extraction.units ? [...new Set(extraction.units.map(u => handle.pageNumberOf(u)).filter(Boolean))] : [];
-        const paint = await paintPages([...body.slice(0, 3), ...found.list.map(f => f.page)].slice(0, 5));
-        const drawn = await handle.drawLinks();
-        const sample = handle.linkSample();
-        const problems = [];
-        if (!drawn && paint.hidden && !paint.withText) problems.push('pdf.js laid out no text at all (the window is hidden: no animation frames, so no page finishes)');
-        else if (!drawn) problems.push('no mention in the text became a link');
-        for (const one of sample) if (!(one.w > 2 && one.h > 2)) problems.push(`a link to figure ${one.figure} has no size (${one.w}x${one.h})`);
-        return {pass: !problems.length, data: {figures: found.list, atEnd: found.atEnd, drawn, sample, paint},
-          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
-            + `${paint.withText} page(s) with text laid out · `
-            + `${found.list.length} figure(s) (${found.list.map(f => f.label + ' p.' + f.page).join(', ')})`
-            + `${found.atEnd ? ', kept at the end as a preprint does' : ''} · ${drawn} link(s) on the pages laid out`
-            + (sample.length ? ` · first ${sample.map(x => 'fig ' + x.figure + ' ' + x.w + 'x' + x.h).join(', ')}` : '')};
-      });
-
-      await check('figures: pressing a link opens the figure beside the text, not over it', async () => {
-        if (!handle.figures || !handle.pressLink) return {pass: true, detail: 'this build has no figure window'};
-        const found = await handle.figures();
-        if (!found.list.length) return {pass: true, detail: 'this paper has no figures'};
-        const want = found.list.find(f => f.number > 0) || found.list[0];
-        const body = extraction && extraction.units ? [...new Set(extraction.units.map(u => handle.pageNumberOf(u)).filter(Boolean))] : [];
-        await paintPages([...body.slice(0, 3), want.page].slice(0, 4));
-        await handle.drawLinks();
-        const pressed = handle.pressLink(want.number);
-        if (!pressed) {
-          /* No link on a page pdf.js has laid out is not a failure of the window: the figure may be
-             named only on pages that are not on screen. The window itself is opened and measured. */
-          handle.figureOpen(true);
-        }
-        await sleep(900);
-        const state = handle.figureState();
-        const views = handle.viewContainers().map(node => rectOf(node)).filter(Boolean);
-        const problems = [];
-        if (!state.open) problems.push('the figure window did not open');
-        if (!(state.pushed > 0)) problems.push('the view gave up no column for it');
-        if (state.rect && views.length) {
-          for (const v of views) if (v.width > 0 && v.left < state.rect.right - 2) problems.push(`the view starts at ${Math.round(v.left)}px, under the figure window ending at ${Math.round(state.rect.right)}px`);
-        }
-        if (pressed && state.held && want.number > 0 && state.held.label !== want.label) problems.push(`pressing ${want.label} showed ${state.held.label}`);
-        /* The pointerup must be taken here, or the same one reaches Zotero's listener on the viewer's
-           window and the paper scrolls to whatever was under the finger instead. */
-        if (pressed && pressed.taken === false) problems.push('the pointerup was not taken, so Zotero navigates on the same press');
-        handle.figureOpen(false);
-        await sleep(600);
-        const after = handle.figureState();
-        if (after.pushed > 0) problems.push('closing left the column taken');
-        if (after.start.some(value => value)) problems.push(`closing left a start margin: ${after.start.join(', ')}`);
-        return {pass: !problems.length, data: {state, after, pressed, want},
-          detail: (problems.length ? problems.join(' ; ') + ' · ' : '')
-            + `${pressed ? 'pressed a link in the text with a real ' + (pressed.way || 'press') + (pressed.taken ? ' (taken, so Zotero does not navigate)' : '') : 'no link on a laid-out page, opened it by hand'}`
-            + ` · showed ${state.held ? state.held.label + ' (p. ' + state.held.page + ')' : 'nothing'}`
-            + ` · column ${state.pushed}px, window ${state.rect ? state.rect.width : '?'}px, back to ${after.pushed}px on close`};
-      });
-
-      await check('follow-along: the mark lies on the sentence in the text layer', async () => {
-        if (!extraction) throw new Error('no extraction');
-        const unit = extraction.units.find(u => Array.isArray(u.rects) && u.rects.length && handle.pageNumberOf(u));
-        if (!unit) throw new Error('no body sentence with positions');
-        const page = handle.pageNumberOf(unit);
-        let box = pageBox(page), spans = textSpans(box && box.el);
-        if (!spans.length && viewer()) {
-          // Ask pdf.js for the page and wait for its text layer; on the check's own tab it is scrolled to as well.
-          await paintPages([page], {tries: 50});
-          box = pageBox(page); spans = textSpans(box && box.el);
-        }
-        if (!box || !box.el) throw new Error(`page ${page} has no element`);
-        if (!spans.length) {
-          // A hidden Zotero (started in the background) paints no page at all: say so, it is not the overlay's fault.
-          let hidden = false; try { hidden = !!(box.el.ownerDocument && box.el.ownerDocument.hidden); } catch (ignored) {}
-          throw new Error(`page ${page}'s text layer has no spans (not rendered${hidden ? ': the reader is hidden, pdf.js paints nothing until Zotero is shown' : ''})`);
-        }
-        const pad = paddingBox(box.el);
-        const o = handle.overlay(unit, extraction.sizes);
-        const px = percentToPx(o.boxes, pad);
-        const inside = px.every(b => within(b, pad, 1));
-        const agree = overlayAgreement(px, spans, unit.text);
-        const pass = px.length > 0 && inside && agree.coverage >= 0.5 && agree.recall >= 0.5;
-        return {pass, data: {page, sentence: truncate(unit.text, 120), boxes: px.map(b => [b.left, b.top, b.width, b.height].map(Math.round)), page: pad && [pad.left, pad.top, pad.width, pad.height].map(Math.round), ...agree},
-          detail: `p. ${page} "${truncate(unit.text, 50)}": ${px.length} box(es) ${inside ? 'inside' : 'OUTSIDE'} the page, ${Math.round(agree.coverage * 100)}% on text-layer spans, ${Math.round(agree.recall * 100)}% of its words in the ${agree.spans} spans it touches (need 50%/50%)`};
       });
 
       await check('speech: a voice is available without speaking', async () => {
@@ -1315,7 +1463,7 @@
     }
   }
 
-  const api = {run, safeJSON, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
+  const api = {run, safeJSON, figureLinkProblems, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
     percentToPx, overlayAgreement, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
     createSpies, guards, guardSpeech, isLocalURL, listenersOf, paddingBox, textSpans, truncate};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

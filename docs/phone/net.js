@@ -62,9 +62,23 @@ export function queueKey(write) { return `${write.kind}:${write.key}`; }
 /* One change per kind per paper: marking a paper read and then unread leaves one change, not two
    fighting each other. Some are different — every note written is its own, and so is every mark
    drawn on a page: two highlights on one paper are two highlights, not one that won. */
-export const EACH_ITS_OWN = new Set(['note', 'mark']);
+export const EACH_ITS_OWN = new Set(['note', 'mark', 'tagAdd', 'tagRemove', 'colAdd', 'colRemove', 'noteDelete']);
+const OPPOSITE_KIND = {tagAdd: 'tagRemove', tagRemove: 'tagAdd', colAdd: 'colRemove', colRemove: 'colAdd'};
 export function mergeQueue(queue, write) {
-  const out = queue.filter(held => EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
+  let out = queue.filter(held => EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
+  if (write.kind === 'noteDelete') {
+    out = out.filter(held => !((held.kind === 'noteEdit' || held.kind === 'noteDelete') && held.key === write.key));
+  }
+  const opp = OPPOSITE_KIND[write.kind];
+  if (opp) {
+    // Drop identical duplicate and cancel an earlier opposite write on the same item+value.
+    out = out.filter(held => !(held.kind === write.kind && held.key === write.key && held.value === write.value));
+    const oppIdx = out.findIndex(held => held.kind === opp && held.key === write.key && held.value === write.value);
+    if (oppIdx >= 0) {
+      out.splice(oppIdx, 1);
+      return out;
+    }
+  }
   out.push(write);
   return out;
 }

@@ -25,18 +25,18 @@ import {fileSource, createDropbox, createGoogleDrive, returningCode, returningGo
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, INK_WIDTHS, DEFAULT_INK_WIDTH, isColour,
         annotationBody, inkAnnotationBody, asItem, markText} from './marks.js';
-import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel, normalizeRun,
+import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabel, normalizeRun, parseCaptionRuns,
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
-import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words} from './list.js';
-import {withRetry, isOffline, mergeQueue, queueKey} from './net.js';
+import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words, highlightWords} from './list.js';
+import {withRetry, isOffline, mergeQueue, queueKey, EACH_ITS_OWN} from './net.js';
 import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText,
         providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v54';
+export const BUILD = 'nonmun-v55';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -49,7 +49,11 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key', audioCloud: 'np.cloud.audio',
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip',
-              inkColour: 'np.ink.colour', inkWidth: 'np.ink.width'};
+              inkColour: 'np.ink.colour', inkWidth: 'np.ink.width',
+              // v55 convenience preferences & lightweight local indices
+              offlineOnly: 'np.offline.only', cachedPapers: 'np.cached.papers',
+              bookmarks: 'np.bm.', pdfCrop: 'np.pdf.crop', pdfLineNums: 'np.pdf.linenums', readFont: 'np.read.font', readLead: 'np.read.lead',
+              trLang: 'np.tr.lang.', inkPos: 'np.ink.pos', recentViewed: 'np.recent.viewed'};
 const STATUSES = [['', '전체'], ['reading', '읽는 중'], ['unread', '안 읽음'], ['done', '완료']];
 const STATUS_TAG = {unread: '/unread', reading: '/reading', done: '/done'};
 const TAG_STATUS = {'/unread': 'unread', '/reading': 'reading', '/done': 'done'};
@@ -74,11 +78,15 @@ let toastTimer = null;
    it back, for as long as the line is up. A shelf of papers marked by one tap is exactly the
    thing worth being able to undo. */
 export const TOAST = 2600, TOAST_UNDO = 6000;
+function haptic(ms = 10) {
+  try { if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') navigator.vibrate(ms); } catch (_) {}
+}
 function toast(text, {undo = null} = {}) {
   const node = $('toast');
   node.textContent = '';
   el('span', {text}, node);
   if (undo) {
+    haptic(10);
     const back = el('button', {class: 'undo', type: 'button', text: '되돌리기'}, node);
     back.addEventListener('click', () => {
       node.hidden = true;
@@ -405,15 +413,39 @@ const state = {items: [], collections: [], status: '', collection: '', tag: '', 
                sort: localStorage.getItem('np.sort') || 'added',
                sortDir: localStorage.getItem('np.sort.dir') || '',
                bakedOnly: localStorage.getItem('np.baked.only') === 'on',
+               offlineOnly: localStorage.getItem('np.offline.only') === 'on',
                minRating: 0, resumeDismissed: false,
                shown: 0, busy: false, at: 0,
                picking: false, picked: new Set()};
 const PAGE = 60;
 
+/* Track paper keys that have an offline cached PDF on this device for O(1) filtering & row badges. */
+const cachedPapers = new Set();
+function loadCachedPapers() {
+  cachedPapers.clear();
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEYS.cachedPapers) || '[]');
+    if (Array.isArray(raw)) for (const k of raw) if (typeof k === 'string' && k) cachedPapers.add(k);
+  } catch (_) {}
+}
+function saveCachedPapers() {
+  try { localStorage.setItem(KEYS.cachedPapers, JSON.stringify([...cachedPapers].slice(0, 2000))); } catch (_) {}
+}
+function noteCachedPaper(paperKey) {
+  if (!paperKey) return;
+  if (!cachedPapers.has(paperKey)) { cachedPapers.add(paperKey); saveCachedPapers(); }
+}
+function dropCachedPaper(paperKey) {
+  if (!paperKey) return;
+  if (cachedPapers.delete(paperKey)) saveCachedPapers();
+}
+const isOfflinePaper = item => !!(item && item.key && cachedPapers.has(item.key));
+loadCachedPapers();
+
 /* ---------- sync ---------- */
 function pruneStaleScope() {
   if (!account.version || !state.items.length) return;
-  if (state.collection && state.collections.length && !state.collections.some(c => c.key === state.collection)) {
+  if (state.collection && state.collection !== '__unfiled__' && !state.collections.some(c => c.key === state.collection)) {
     state.collection = '';
   }
   if (state.tag && !state.items.some(i => (i.data?.tags || []).some(t => t.tag === state.tag))) {
@@ -422,9 +454,24 @@ function pruneStaleScope() {
 }
 
 async function loadCache() {
+  loadCachedPapers();
   const [items, collections] = await Promise.all([DB.all('items'), DB.all('collections')]);
   state.items = items.filter(isPaper);
-  state.collections = collections;
+  state.collections = collections.filter(c => !c.data?.deleted);
+  const liveKeys = new Set(state.items.map(i => i.key));
+  allFileMeta().then(meta => {
+    const fresh = new Set();
+    for (const m of meta) {
+      if (m && m.paperKey && (!liveKeys.size || liveKeys.has(m.paperKey))) fresh.add(m.paperKey);
+    }
+    let changed = fresh.size !== cachedPapers.size || [...fresh].some(k => !cachedPapers.has(k));
+    if (changed) {
+      cachedPapers.clear();
+      for (const k of fresh) cachedPapers.add(k);
+      saveCachedPapers();
+      if (state.offlineOnly) render({keep: true});
+    }
+  }).catch(() => {});
 }
 
 /* The button says, by turning, that the library is being fetched — the one place the app has to
@@ -550,7 +597,24 @@ const INTENT = {
     const lines = String(item.data.extra || '').split('\n').filter(line => !/^\s*Rating:\s*[0-5]\s*$/i.test(line));
     if (value > 0) lines.unshift(`Rating: ${value}`);
     return {extra: lines.join('\n').replace(/^\n+|\n+$/g, '')};
-  }
+  },
+  tagAdd: (item, tag) => {
+    const cleanTag = clean(tag);
+    const prev = (item.data.tags || []).slice();
+    if (!cleanTag || prev.some(x => x.tag.toLowerCase() === cleanTag.toLowerCase())) return {tags: prev};
+    return {tags: [...prev, {tag: cleanTag}]};
+  },
+  tagRemove: (item, tag) => ({
+    tags: (item.data.tags || []).filter(x => x.tag !== tag)
+  }),
+  colAdd: (item, colKey) => {
+    const prev = (item.data.collections || []).slice();
+    if (!colKey || prev.includes(colKey)) return {collections: prev};
+    return {collections: [...prev, colKey]};
+  },
+  colRemove: (item, colKey) => ({
+    collections: (item.data.collections || []).filter(c => c !== colKey)
+  })
 };
 
 async function patchItem(item, data) {
@@ -589,34 +653,71 @@ function applyLocally(key, kind, value) {
   DB.put('items', [next]).catch(() => {});
 }
 
-async function writeIntent(key, kind, value) {
-  const item = liveItem(key);
-  if (!item) throw new Error('이 논문을 찾을 수 없습니다.');
-  const targetKey = queueKey({kind, key});
-  try {
-    const saved = await patchItem(item, INTENT[kind](item, value));
-    await dropQueued(row => queueKey(row) === targetKey);
-    return saved;
-  } catch (error) {
-    if (error.status === 412) {
-      // Changed elsewhere since this phone last looked: take what is there now and mean the same thing.
-      const fresh = await freshItem(key);
-      const saved = await patchItem(fresh, INTENT[kind](fresh, value));
-      await dropQueued(row => queueKey(row) === targetKey);
-      return saved;
-    }
-    if (error.offline || error.busy) {
-      applyLocally(key, kind, value);
-      await holdWrite({kind, key, value});
-      toast(error.offline ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '서버가 바빠 저장해 두었습니다');
-      return liveItem(key);
-    }
-    throw error;
-  }
+const itemWriteLock = new Map();
+let lastWriteOfflineAt = 0;
+function serializeItemWrite(key, fn) {
+  const prev = itemWriteLock.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.finally(() => { if (itemWriteLock.get(key) === tail) itemWriteLock.delete(key); });
+  itemWriteLock.set(key, tail);
+  return next;
 }
 
-const setStatus = (item, status) => writeIntent(item.key, 'status', status);
-const setRating = (item, rating) => writeIntent(item.key, 'rating', rating);
+async function writeIntent(key, kind, value, {quiet = false, queueDirect = false} = {}) {
+  return serializeItemWrite(key, async () => {
+    const item = liveItem(key);
+    if (!item) throw new Error('이 논문을 찾을 수 없습니다.');
+    const holdIt = async (offline = false) => {
+      if (offline) lastWriteOfflineAt = Date.now();
+      applyLocally(key, kind, value);
+      await holdWrite({kind, key, value});
+      if (!quiet) toast(offline ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '서버가 바빠 저장해 두었습니다');
+      return {item: liveItem(key), held: true, offline};
+    };
+    if (queueDirect) return holdIt(true);
+    const targetKey = queueKey({kind, key});
+    // If other queued writes already exist for this item, append in order so older intents cannot overwrite newer ones.
+    const pendingOther = (await heldWrites()).some(row => row.key === key && (EACH_ITS_OWN.has(kind) || queueKey(row) !== targetKey));
+    if (pendingOther) {
+      applyLocally(key, kind, value);
+      await holdWrite({kind, key, value});
+      if (!flushWrites.busy && navigator.onLine !== false && (Date.now() - lastWriteOfflineAt > 5000)) {
+        void flushWrites({quiet: true});
+      }
+      return {item: liveItem(key), held: true, offline: false};
+    }
+    try {
+      const saved = await patchItem(item, INTENT[kind](item, value));
+      if (!EACH_ITS_OWN.has(kind)) await dropQueued(row => queueKey(row) === targetKey);
+      return {item: saved, held: false};
+    } catch (error) {
+      if (error.status === 412) {
+        try {
+          const fresh = await freshItem(key);
+          const saved = await patchItem(fresh, INTENT[kind](fresh, value));
+          if (!EACH_ITS_OWN.has(kind)) await dropQueued(row => queueKey(row) === targetKey);
+          return {item: saved, held: false};
+        } catch (retryErr) {
+          if (retryErr.offline || retryErr.busy || (Number(retryErr.status) || 0) >= 500) {
+            return holdIt(!!retryErr.offline);
+          }
+          throw retryErr;
+        }
+      }
+      if (error.offline || error.busy || (Number(error.status) || 0) >= 500) {
+        return holdIt(!!error.offline);
+      }
+      throw error;
+    }
+  });
+}
+
+const setStatus = (item, status, opts) => writeIntent(item.key, 'status', status, opts);
+const setRating = (item, rating, opts) => writeIntent(item.key, 'rating', rating, opts);
+const addTagToItem = (item, tag, opts) => writeIntent(item.key, 'tagAdd', tag, opts);
+const removeTagFromItem = (item, tag, opts) => writeIntent(item.key, 'tagRemove', tag, opts);
+const addColToItem = (item, colKey, opts) => writeIntent(item.key, 'colAdd', colKey, opts);
+const removeColFromItem = (item, colKey, opts) => writeIntent(item.key, 'colRemove', colKey, opts);
 
 /* ---------- changes waiting for signal ---------- */
 async function heldWrites() {
@@ -724,6 +825,8 @@ async function flushWrites({quiet = true} = {}) {
         else if (write.kind === 'unmark') await forgetMark(write.value);
         else if (write.kind === 'recolour') await repaintMark(write.value);
         else if (write.kind === 'comment') await patchMarkComment(write.value);
+        else if (write.kind === 'noteEdit') await patchNoteItem(write.value);
+        else if (write.kind === 'noteDelete') await deleteNoteItem(write.value);
         else if (INTENT[write.kind]) {
           const item = liveItem(write.key) || await freshItem(write.key);
           try { await patchItem(item, INTENT[write.kind](item, write.value)); }
@@ -749,6 +852,15 @@ async function flushWrites({quiet = true} = {}) {
         const keepWaiting = Boolean(error.offline || error.busy || status === 412 || status >= 500);
         if (keepWaiting) break;                                   // transient 5xx / 412 / offline: keep waiting
         await DB.remove('queue', [write.id]);                     // permanently refused or malformed: drop so rest can flush
+        if (INTENT[write.kind] && write.key) {
+          if (status === 404) {
+            state.items = state.items.filter(x => x.key !== write.key);
+            await DB.remove('items', [write.key]).catch(() => {});
+          } else {
+            await freshItem(write.key).catch(() => {});
+          }
+          render({keep: true});
+        }
         toast(T('보내지 못한 변경 하나를 버렸습니다 — {0}', error.message || ''));
       }
     }
@@ -813,11 +925,54 @@ async function patchMarkComment({key, version, comment} = {}) {
   return at(Number(row.version || 0));
 }
 
+const HTML_ENTITIES = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '};
+function decodeHtmlEntities(s) {
+  return String(s ?? '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, ent) => {
+    const low = ent.toLowerCase();
+    if (HTML_ENTITIES[low] !== undefined) return HTML_ENTITIES[low];
+    if (low.startsWith('#x')) {
+      const cp = parseInt(low.slice(2), 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    if (low.startsWith('#')) {
+      const cp = parseInt(low.slice(1), 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    }
+    return m;
+  });
+}
+
+function htmlToNoteText(rawHtml) {
+  const withBreaks = String(rawHtml ?? '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|blockquote|tr)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeHtmlEntities(withBreaks)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isSimpleNoteHtml(rawHtml) {
+  const s = String(rawHtml ?? '');
+  if (/<(?!\/?(?:p|br|div)\b)[a-z]/i.test(s)) return false;
+  if (/data-(?:citation|annotation|schema)/i.test(s)) return false;
+  return true;
+}
+
+function noteTextToHtml(text) {
+  const body = String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n').map(line => line.replace(/[ \t]+$/g, '')).join('\n')
+    .trim();
+  if (!body) return '';
+  return body.split(/\n{2,}/).map(p => `<p>${p.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]).replace(/\n/g, '<br>')}</p>`).join('');
+}
+
 async function postNote(key, text, {token = ''} = {}) {
   // Trimmed, but the line breaks are the writer's: clean() would run the paragraphs together.
-  const body = String(text ?? '').replace(/[ \t]+/g, ' ').replace(/[ \t]*\n/g, '\n').trim();
-  if (!body) return null;
-  const html = body.split(/\n{2,}/).map(p => `<p>${p.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]).replace(/\n/g, '<br>')}</p>`).join('');
+  const html = noteTextToHtml(text);
+  if (!html) return null;
   const response = await api('/items', {
     method: 'POST',
     headers: {'Zotero-Write-Token': token || writeTokenFor()},
@@ -827,6 +982,84 @@ async function postNote(key, text, {token = ''} = {}) {
   const failed = result.failed && Object.values(result.failed)[0];
   if (failed) throw Object.assign(new Error('메모를 저장하지 못했습니다'), {status: Number(failed.code) || 400});
   return result;
+}
+
+async function patchNoteItem({key, version = 0, text = '', baseHtml = '', parentKey = ''} = {}) {
+  const html = noteTextToHtml(text);
+  if (!key || !html) return;
+  try {
+    await api(`/items/${key}`, {
+      method: 'PATCH', body: {note: html},
+      headers: version ? {'If-Unmodified-Since-Version': String(version)} : {}
+    });
+  } catch (error) {
+    if (error.status === 404) return;
+    if (error.status !== 412) throw error;
+    try {
+      const res = await api(`/items/${key}`);
+      const fresh = await res.json();
+      const remoteHtml = String(fresh.data?.note || '');
+      // If desktop edited the note since this edit began, preserve remote text as a separate note instead of clobbering it.
+      if (baseHtml && remoteHtml && remoteHtml !== baseHtml && parentKey) {
+        await postNote(parentKey, text);
+        return;
+      }
+      await api(`/items/${key}`, {
+        method: 'PATCH', body: {note: html},
+        headers: {'If-Unmodified-Since-Version': String(fresh.version || 0)}
+      });
+    } catch (retryErr) {
+      if (retryErr.status === 404) return;
+      throw retryErr;
+    }
+  }
+}
+
+async function deleteNoteItem({key, version = 0} = {}) {
+  if (!key) return;
+  try {
+    await api(`/items/${key}`, {
+      method: 'PATCH', body: {deleted: 1},
+      headers: version ? {'If-Unmodified-Since-Version': String(version)} : {}
+    });
+  } catch (error) {
+    if (error.status === 404) return;
+    if (error.status !== 412) throw error;
+    try {
+      const res = await api(`/items/${key}`);
+      const fresh = await res.json();
+      await api(`/items/${key}`, {
+        method: 'PATCH', body: {deleted: 1},
+        headers: {'If-Unmodified-Since-Version': String(fresh.version || 0)}
+      });
+    } catch (retryErr) {
+      if (retryErr.status === 404) return;
+      throw retryErr;
+    }
+  }
+}
+
+async function saveEditedNote(note, text, {parentKey = ''} = {}) {
+  const payload = {key: note.key, version: note.version || 0, text, baseHtml: String(note.data?.note || ''), parentKey};
+  try {
+    await patchNoteItem(payload);
+    return {held: false};
+  } catch (error) {
+    if (!error.offline && !error.busy && (Number(error.status) || 0) < 500) throw error;
+    await holdWrite({kind: 'noteEdit', key: note.key, value: payload});
+    return {held: true};
+  }
+}
+
+async function removeNote(note) {
+  try {
+    await deleteNoteItem({key: note.key, version: note.version || 0});
+    return {held: false};
+  } catch (error) {
+    if (!error.offline && !error.busy && (Number(error.status) || 0) < 500) throw error;
+    await holdWrite({kind: 'noteDelete', key: note.key, value: {key: note.key, version: note.version || 0}});
+    return {held: true};
+  }
 }
 
 async function addNote(item, text) {
@@ -992,7 +1225,10 @@ function paintCurrentRow() {
   if (!list) return;
   const want = hasSplitDetail() ? activeDetailKey : '';
   for (const row of list.querySelectorAll('.row[data-key]')) {
-    row.classList.toggle('current', !!want && row.dataset.key === want);
+    const on = !!want && row.dataset.key === want;
+    row.classList.toggle('current', on);
+    if (on) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
   }
 }
 function syncMasterDetail() {
@@ -1152,11 +1388,15 @@ function buildFilters() {
 /* ---------- the list ---------- */
 const seenAt = key => Number(localStorage.getItem(KEYS.seen + key)) || 0;
 const visible = () => sortRows(filterRows(state.items, {
-  collections: familyOf(state.collections, state.collection),
+  collection: state.collection,
+  collections: state.collection && state.collection !== '__unfiled__' ? familyOf(state.collections, state.collection) : null,
+  unfiledOnly: state.collection === '__unfiled__',
   status: state.status, tag: state.tag, q: state.q, statusOf,
   minRating: state.minRating,
   bakedOnly: state.bakedOnly && bakedState === 'ready',
-  isBaked: paperHasBaked
+  isBaked: paperHasBaked,
+  offlineOnly: state.offlineOnly,
+  isOffline: isOfflinePaper
 }), state.sort, {seenAt, factsFor, dir: state.sortDir});
 
 function paintBakedBtn() {
@@ -1210,31 +1450,60 @@ const MARK_WORD = {
 function paintScope(total) {
   const bar = $('scope');
   bar.textContent = '';
+  let activeCount = 0;
   if (state.collection) {
-    const name = state.collections.find(c => c.key === state.collection)?.data?.name || '컬렉션';
-    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': `${name} 해제`}, bar);
+    activeCount++;
+    const name = state.collection === '__unfiled__'
+      ? t('미분류')
+      : (state.collections.find(c => c.key === state.collection)?.data?.name || t('컬렉션'));
+    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': T('{0} 해제', name)}, bar);
     el('span', {text: name}, chip);
-    el('span', {class: 'x', text: '×'}, chip);
+    el('span', {class: 'x', text: '×', 'aria-hidden': 'true'}, chip);
     chip.addEventListener('click', () => { state.collection = ''; showing(); });
   }
   if (state.tag) {
-    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': `${state.tag} 해제`}, bar);
+    activeCount++;
+    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': T('{0} 해제', state.tag)}, bar);
     el('span', {text: '#' + state.tag}, chip);
-    el('span', {class: 'x', text: '×'}, chip);
+    el('span', {class: 'x', text: '×', 'aria-hidden': 'true'}, chip);
     chip.addEventListener('click', () => { state.tag = ''; showing(); });
   }
   if (state.minRating > 0) {
+    activeCount++;
     const label = T('별점 {0}+', state.minRating);
-    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': `${label} 해제`}, bar);
+    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': T('{0} 해제', label)}, bar);
     el('span', {text: label}, chip);
-    el('span', {class: 'x', text: '×'}, chip);
+    el('span', {class: 'x', text: '×', 'aria-hidden': 'true'}, chip);
     chip.addEventListener('click', () => { state.minRating = 0; showing(); });
+  }
+  if (state.offlineOnly) {
+    activeCount++;
+    const label = t('오프라인 PDF');
+    const chip = el('button', {class: 'scope-chip', type: 'button', 'aria-label': T('{0} 해제', label)}, bar);
+    el('span', {text: label}, chip);
+    el('span', {class: 'x', text: '×', 'aria-hidden': 'true'}, chip);
+    chip.addEventListener('click', () => {
+      state.offlineOnly = false;
+      localStorage.setItem(KEYS.offlineOnly, 'off');
+      showing();
+    });
+  }
+  if (activeCount + (state.bakedOnly ? 1 : 0) + (state.status ? 1 : 0) >= 2 && activeCount >= 1) {
+    const reset = el('button', {class: 'scope-chip scope-reset', type: 'button', text: '초기화'}, bar);
+    reset.addEventListener('click', () => {
+      state.collection = ''; state.tag = ''; state.minRating = 0;
+      state.bakedOnly = false; state.offlineOnly = false;
+      localStorage.setItem(KEYS.bakedOnly, 'off');
+      localStorage.setItem(KEYS.offlineOnly, 'off');
+      paintBakedBtn();
+      showing();
+    });
   }
   // Nothing to say about what is being looked at is itself worth a row of the screen.
   bar.hidden = !bar.firstChild;
   const colBtn = $('btn-collections');
   if (colBtn) {
-    const scoped = !!(state.collection || state.tag || state.minRating > 0 || state.bakedOnly);
+    const scoped = !!(state.collection || state.tag || state.minRating > 0 || state.bakedOnly || state.offlineOnly);
     if (scoped) colBtn.setAttribute('data-scoped', 'on'); else colBtn.removeAttribute('data-scoped');
     colBtn.setAttribute('aria-label', scoped ? t('컬렉션 · 필터 적용 중') : t('컬렉션'));
   }
@@ -1342,46 +1611,161 @@ function paintPicked() {
   const tabs = $('statusbar');
   if (tabs) tabs.hidden = on;
   const all = $('pick-all');
+  const visibleRows = render.rows || [];
+  const allVisiblePicked = visibleRows.length > 0 && visibleRows.every(r => state.picked.has(r.key));
   if (all) {
-    if (n && n >= total) all.textContent = t('해제');
+    if (allVisiblePicked) all.textContent = t('해제');
     else if (total > PICK_CAP && n >= PICK_CAP) all.textContent = T('모두 {0} 선택', total.toLocaleString());
     else all.textContent = total ? T('모두 ({0})', total.toLocaleString()) : t('모두');
   }
-  for (const id of ['pick-mark', 'pick-rate']) { const node = $(id); if (node) node.disabled = !n; }
+  for (const id of ['pick-col', 'pick-tag', 'pick-cite', 'pick-mark', 'pick-rate']) { const node = $(id); if (node) node.disabled = !n || batchApplying; }
   paintTopBtn();
   if (!on) return;
   const count = $('count');
-  if (count) count.textContent = n ? T('{0}편 선택', n.toLocaleString()) : t('선택');
+  if (count && !batchApplying) count.textContent = n ? T('{0}편 선택', n.toLocaleString()) : t('선택');
 }
 /* Marked one after another rather than all at once: each write is its own intention against the
    paper as it stands on the server, which is what keeps a change made on the Mac meanwhile. */
+let batchApplying = false;
 async function applyPicked(what, value, said) {
+  if (batchApplying) return;
   const keys = [...state.picked];
   if (!keys.length) return;
-  // What each of them was, so the whole shelf can be put back the way it was.
+  // Record exact prior state / eligible keys so Undo never strips pre-existing tags or collections.
   const was = new Map();
-  for (const key of keys) {
-    const item = liveItem(key);
-    if (item) was.set(key, what === 'status' ? statusOf(item) : ratingOf(item));
-  }
-  const done = await applyMany(what, value, keys);
-  setPicking(false);
-  toast(T('{0}편을 {1}', done.toLocaleString(), said), {undo: async () => {
-    let back = 0;
-    for (const [key, before] of was) back += await applyMany(what, before, [key]);
-    toast(T('{0}편을 되돌렸습니다', back.toLocaleString()));
-  }});
-}
-async function applyMany(what, value, keys) {
-  let done = 0;
+  const targetKeys = [];
   for (const key of keys) {
     const item = liveItem(key);
     if (!item) continue;
-    try { await (what === 'status' ? setStatus(item, value) : setRating(item, value)); done++; }
-    catch (error) { toast(error.message); break; }
+    if (what === 'status' || what === 'rating') {
+      was.set(key, what === 'status' ? statusOf(item) : ratingOf(item));
+      targetKeys.push(key);
+    } else if (what === 'colAdd') {
+      if (!(item.data?.collections || []).includes(value)) targetKeys.push(key);
+    } else if (what === 'tagAdd') {
+      const cleanTag = clean(value);
+      if (cleanTag && !(item.data?.tags || []).some(x => x.tag === cleanTag)) targetKeys.push(key);
+    } else {
+      targetKeys.push(key);
+    }
+  }
+  if (!targetKeys.length) {
+    setPicking(false);
+    toast('이미 모두 반영되어 있습니다');
+    return;
+  }
+  batchApplying = true;
+  paintPicked();
+  let result;
+  try {
+    result = await applyMany(what, value, targetKeys, {
+      onProgress: (done, total) => {
+        const count = $('count');
+        if (count) count.textContent = `${done} / ${total}`;
+      }
+    });
+  } finally {
+    batchApplying = false;
+  }
+  if (result.error) {
+    state.picked = new Set(result.remaining);
+    render({keep: true});
+    paintPicked();
+    toast(result.done
+      ? `${result.done}/${targetKeys.length} · ${result.error.message || t('일부 항목을 저장하지 못했습니다')}`
+      : (result.error.message || t('저장하지 못했습니다')));
+    return;
+  }
+  setPicking(false);
+  const doneKeys = result.applied;
+  const undoFn = (what === 'status' || what === 'rating')
+    ? async () => {
+        let back = 0, wentOff = false;
+        for (const key of doneKeys) {
+          const item = liveItem(key);
+          if (!item || !was.has(key)) continue;
+          try {
+            const res = await writeIntent(item.key, what, was.get(key), {quiet: true, queueDirect: wentOff});
+            if (res && res.offline) wentOff = true;
+            back++;
+          } catch (error) { toast(error.message); break; }
+        }
+        if (back) render({keep: true});
+        toast(T('{0}편을 되돌렸습니다', back.toLocaleString()));
+      }
+    : (what === 'colAdd' || what === 'tagAdd')
+      ? async () => {
+          const rev = what === 'colAdd' ? 'colRemove' : 'tagRemove';
+          const r = await applyMany(rev, value, doneKeys);
+          toast(T('{0}편을 되돌렸습니다', r.done.toLocaleString()));
+        }
+      : null;
+  toast(result.held
+    ? T('{0}편을 저장해 두었습니다. 연결되면 보냅니다', result.done.toLocaleString())
+    : T('{0}편을 {1}', result.done.toLocaleString(), said), {undo: undoFn});
+}
+async function applyMany(what, value, keys, {onProgress = null} = {}) {
+  let done = 0, held = 0, wentOffline = false, err = null;
+  const applied = [], remaining = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const item = liveItem(key);
+    if (!item) continue;
+    try {
+      const res = await writeIntent(item.key, what, value, {quiet: true, queueDirect: wentOffline});
+      if (res && res.held) { held++; if (res.offline) wentOffline = true; }
+      done++;
+      applied.push(key);
+      if (onProgress) onProgress(done, keys.length);
+    } catch (error) {
+      err = error;
+      remaining.push(...keys.slice(i));
+      break;
+    }
   }
   if (done) render({keep: true});
-  return done;
+  return {done, held, applied, remaining, error: err};
+}
+function pickColMenu() {
+  const byKey = new Map(state.collections.map(c => [c.key, c]));
+  const labelOf = c => {
+    const p = c.data?.parentCollection ? byKey.get(c.data.parentCollection) : null;
+    const name = clean(c.data?.name);
+    return p ? `${clean(p.data?.name)} / ${name}` : name;
+  };
+  const cols = state.collections.slice().sort((a, b) => labelOf(a).localeCompare(labelOf(b), 'ko'));
+  if (!cols.length) { toast('컬렉션이 없습니다'); return; }
+  floatMenu($('pick-col'), cols.map(c => ({
+    id: `pc-${c.key}`, label: labelOf(c),
+    run: () => applyPicked('colAdd', c.key, T('{0} 컬렉션에 넣었습니다', clean(c.data?.name)))
+  })));
+}
+function pickTagMenu() {
+  const top = usefulTags(state.items, {limit: 16});
+  const items = [
+    ...top.map(({tag}) => ({
+      id: `pt-${tag}`, label: `#${tag}`,
+      run: () => applyPicked('tagAdd', tag, T('#{0} 태그를 달았습니다', tag))
+    })),
+    ...(top.length ? [{sep: true}] : []),
+    {id: 'pt-new', label: '새 태그 입력…', run: () => {
+      const val = typeof prompt === 'function' ? clean(prompt(t('추가할 태그 이름')) || '') : '';
+      if (val) applyPicked('tagAdd', val, T('#{0} 태그를 달았습니다', val));
+    }}
+  ];
+  floatMenu($('pick-tag'), items);
+}
+async function copyPickedCitations() {
+  const order = new Map((render.rows || []).map((r, i) => [r.key, i]));
+  const keys = [...state.picked].sort((a, b) => (order.has(a) ? order.get(a) : 1e9) - (order.has(b) ? order.get(b) : 1e9));
+  const rows = keys.map(liveItem).filter(Boolean);
+  if (!rows.length) return;
+  const text = rows.map(citationOf).join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    setPicking(false);
+    toast(T('인용 {0}편을 복사했습니다', rows.length.toLocaleString()));
+  } catch (_) { toast('복사하지 못했습니다'); }
 }
 function pickMarkMenu() {
   floatMenu($('pick-mark'), [
@@ -1410,14 +1794,21 @@ function wireRows(list) {
   let answered = 0;
   const RECENT = 700;
   const paper = () => liveItem(key);
+  const liveRow = () => {
+    if (row && row.isConnected) return row;
+    if (key) row = list.querySelector(`.row.paper[data-key="${key}"]`);
+    return row;
+  };
   const slide = x => {
     at = x;
-    const face = row && row.querySelector('.face');
+    const cur = liveRow();
+    const face = cur && cur.querySelector('.face');
     if (face) face.style.transform = x ? `translateX(${Math.round(x)}px)` : '';
   };
   const paint = way => {
-    const act = row && row.querySelector('.act');
-    plan = way && row ? SWIPE_PLAN(statusOf(paper() || {data: {}}), way) : null;
+    const cur = liveRow();
+    const act = cur && cur.querySelector('.act');
+    plan = way && cur ? SWIPE_PLAN(statusOf(paper() || {data: {}}), way) : null;
     if (!act) return;
     act.className = plan ? `act on ${plan.tone} ${way}` : 'act';
     act.textContent = '';
@@ -1434,7 +1825,9 @@ function wireRows(list) {
      out of it — the two screens it leads to, the two things worth copying, and the marks. */
   const askStatus = () => {
     const item = paper();
-    if (!row || !item || state.picking) return;
+    const cur = liveRow();
+    if (!cur || !item || state.picking) return;
+    answered = Date.now();
     learned();
     const marks = [
       {id: 'unread', label: '안 읽음'}, {id: 'reading', label: '읽는 중'},
@@ -1443,7 +1836,7 @@ function wireRows(list) {
       try { await mark(paper() || item, choice.id, choice.label); }
       catch (error) { toast(error.message); }
     }}));
-    floatMenu(row, [
+    floatMenu(cur, [
       {label: '본문 듣기', icon: ICON.listen, run: () => openListen(paper() || item)},
       {label: 'PDF 보기', icon: ICON.pdf, run: () => openPaper(paper() || item)},
       {label: '인용 복사', icon: ICON.cite, run: () => copyCitation(paper() || item)},
@@ -1452,7 +1845,7 @@ function wireRows(list) {
       ...marks,
       {sep: true},
       {label: '여러 개 선택', icon: ICON.pick, run: () => setPicking(true, item.key)}
-    ], {chosen: statusOf(item), lift: row});
+    ], {chosen: statusOf(item), lift: cur});
   };
   const mark = async (item, id, label) => {
     const was = statusOf(item);
@@ -1468,6 +1861,7 @@ function wireRows(list) {
 
   list.addEventListener('touchstart', event => {
     give();
+    if (row) { slide(0); paint(''); row.classList.remove('swiping'); }
     row = null; key = ''; from = null; axis = ''; at = 0; plan = null;
     const touch = event.touches && event.touches[0];
     const on = rowAt(event);
@@ -1476,7 +1870,7 @@ function wireRows(list) {
     key = on.getAttribute('data-key') || '';
     if (!paper()) { row = null; return; }
     from = {x: touch.clientX, y: touch.clientY};
-    timer = setTimeout(() => { timer = null; answered = Date.now(); askStatus(); }, HOLD);
+    if (!state.picking) timer = setTimeout(() => { timer = null; askStatus(); }, HOLD);
   }, {passive: true});
 
   list.addEventListener('touchmove', event => {
@@ -1558,7 +1952,7 @@ function wireRows(list) {
    so an index into the folded text still points at a character of the original: an accent folds
    away to nothing and the Turkish dotted I folds into two, so one-for-one cannot be assumed. */
 export function markTerms(parent, text, terms) {
-  const whole = String(text ?? '');
+  const whole = String(text ?? '').normalize('NFC');
   const plain = () => { parent.appendChild(document.createTextNode(whole)); return parent; };
   if (!terms || !terms.length || !whole) return plain();
   let folded = '';
@@ -1645,8 +2039,9 @@ function drawRow(item, list) {
   /* Whether the Mac has already read this one aloud. It is the thing a reader picks a paper by
      when the next hour is spent driving, and it was invisible until the paper was opened. */
   const voiced = paperHasBaked(item);
+  const offline = isOfflinePaper(item);
   // The third line is only drawn for a paper that has something to say on it.
-  if (rating || tag || part || fact || voiced) {
+  if (rating || tag || part || fact || voiced || offline) {
     const foot = el('div', {class: 'foot'}, face);
     /* A paper marked by hand on the Mac wears that colour here as a dot — never as a bar down the
        edge of the row, which on a rounded card reads as a painted fingernail. */
@@ -1661,6 +2056,7 @@ function drawRow(item, list) {
     }
     if (voiced) el('span', {class: 'voiced', title: '맥 음성 있음', 'aria-label': '맥 음성 있음',
                             html: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><path d="M4 14h2.5v5H5.5A1.5 1.5 0 0 1 4 17.5zM20 14h-2.5v5h1A1.5 1.5 0 0 0 20 17.5z"/></svg>'}, foot);
+    if (offline) el('span', {class: 'offline-tag', title: '이 폰에 저장됨', text: 'PDF'}, foot);
     if (fact && fact.cited) el('span', {class: 'muted small', text: T('인용 {0}', fact.cited.toLocaleString())}, foot);
     if (fact && fact.from && fact.from.length) {
       const flags = fact.from.map(flagOf).filter(Boolean).join('');
@@ -1785,7 +2181,7 @@ function resumeSlots() {
   return slots;
 }
 function drawResume(list) {
-  if (state.resumeDismissed || state.q || state.collection || state.tag || state.minRating || state.status === 'done' || state.picking) return null;
+  if (state.resumeDismissed || state.q || state.collection || state.tag || state.minRating || state.status || state.bakedOnly || state.offlineOnly || state.picking) return null;
   const slots = resumeSlots();
   if (!slots.length) return null;
   const primary = slots[0];
@@ -1795,10 +2191,13 @@ function drawResume(list) {
   const dismiss = () => {
     state.resumeDismissed = true;
     card.remove();
+    const nextFocus = ($('list') && $('list').querySelector('.row .face')) || $('list');
+    if (nextFocus && typeof nextFocus.focus === 'function') try { nextFocus.focus(); } catch (_) {}
   };
   // Swipe left on the resume card dismisses it for this session.
   let sx = 0, sy = 0, sAxis = '', sDx = 0;
   card.addEventListener('touchstart', event => {
+    if (event.target && typeof event.target.closest === 'function' && event.target.closest('.resume-hist')) return;
     const touch = event.touches && event.touches[0];
     if (!touch || event.touches.length !== 1) return;
     sx = touch.clientX; sy = touch.clientY; sAxis = ''; sDx = 0;
@@ -1875,6 +2274,18 @@ function drawResume(list) {
     el('span', {class: 'sub-at', text: subtitleFor(secondary).replace(/^[^·]+·\s*/, '')}, sub);
     sub.addEventListener('click', () => openSlot(secondary));
   }
+  const histItems = recentViewedKeys()
+    .filter(k => k !== primary.key && (!secondary || k !== secondary.key))
+    .map(k => liveItem(k)).filter(Boolean).slice(0, 3);
+  if (histItems.length) {
+    const hist = el('div', {class: 'resume-hist', role: 'group', 'aria-label': t('최근 본 논문')}, card);
+    for (const hItem of histItems) {
+      const hTitle = displayTitleOf(hItem) || t('(제목 없음)');
+      const hBtn = el('button', {class: 'pill', type: 'button', 'aria-label': hTitle}, hist);
+      el('span', {class: 'chip-text', text: hTitle}, hBtn);
+      hBtn.addEventListener('click', () => openDetail(hItem.key));
+    }
+  }
   return card;
 }
 
@@ -1938,6 +2349,33 @@ function drawRecent() {
     state.minRating = state.minRating >= 4 ? 0 : 4;
     $('q').blur();
     $('q-cancel').hidden = !clean(state.q);
+    drawRecent();
+    showing();
+  });
+  if (cachedPapers.size > 0 || state.offlineOnly) {
+    const offChip = el('button', {
+      class: 'recent-chip', type: 'button', 'aria-pressed': String(state.offlineOnly),
+      text: '오프라인 PDF'
+    }, chips);
+    offChip.addEventListener('click', () => {
+      state.offlineOnly = !state.offlineOnly;
+      localStorage.setItem(KEYS.offlineOnly, state.offlineOnly ? 'on' : 'off');
+      $('q').blur();
+      $('q-cancel').hidden = !clean(state.q);
+      drawRecent();
+      showing();
+    });
+  }
+  const thisYear = new Date().getFullYear();
+  const yearChip = el('button', {
+    class: 'recent-chip', type: 'button', text: T('{0}년 논문', thisYear)
+  }, chips);
+  yearChip.addEventListener('click', () => {
+    const expr = `year:${thisYear}`;
+    $('q').value = expr;
+    state.q = expr;
+    $('q').blur();
+    $('q-cancel').hidden = false;
     drawRecent();
     showing();
   });
@@ -2010,10 +2448,14 @@ function paintTopBtn() {
 /* Whatever narrowed the library down to nothing is also the way back out of it. */
 function clearNarrowing() {
   state.q = ''; state.collection = ''; state.tag = ''; state.status = ''; state.minRating = 0;
-  state.bakedOnly = false;
+  state.bakedOnly = false; state.offlineOnly = false;
   localStorage.setItem(KEYS.bakedOnly, 'off');
+  localStorage.setItem(KEYS.offlineOnly, 'off');
   const box = $('q');
   if (box) box.value = '';
+  const cancel = $('q-cancel');
+  if (cancel) cancel.hidden = true;
+  drawRecent();
   buildFilters();
   paintBakedBtn();
   showing();
@@ -2044,6 +2486,7 @@ function drawMore() {
   list.insertBefore(batch, more || null);
   state.shown = to;
   if (more && state.shown >= rows.length) { more.remove(); more = null; }
+  paintCurrentRow();
 }
 
 const EN_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
@@ -2179,21 +2622,21 @@ function render({keep = false} = {}) {
   render.rows = rows;
   render.group = '';
   render.sizes = countGroups(rows);
-  render.terms = words(state.q);        // so every row can show what matched
+  render.terms = highlightWords(state.q);        // so every row can show what matched
   list.textContent = '';
   more = null;
   const waitingBaked = state.bakedOnly && cloudLinked() && bakedState === 'loading';
+  const bakedApplied = state.bakedOnly && bakedState === 'ready';
   if (!state.picking) {
     if (waitingBaked) $('count').textContent = t('맥 음성 확인 중…');
     else if (!rows.length) $('count').textContent = '';
-    else $('count').textContent = state.bakedOnly
+    else $('count').textContent = bakedApplied
       ? T('{0}편 · 맥 음성', rows.length.toLocaleString())
       : T('{0}편', rows.length.toLocaleString());
   }
   sayCount(rows.length);
   paintScope(rows.length);
   paintBakedBtn();
-  paintCurrentRow();
 
   drawTip(list);
   drawResume(list);
@@ -2223,7 +2666,8 @@ function render({keep = false} = {}) {
     } else {
       /* A dead end is a screen with nothing on it and nothing to press: whatever emptied the
          list is also the way out of it, so the way out is put here. */
-      const narrowed = !!(state.q || state.collection || state.tag || state.status || state.minRating || state.bakedOnly);
+      const hasScope = !!(state.collection || state.tag || state.status || state.minRating || state.bakedOnly || state.offlineOnly);
+      const narrowed = !!(state.q || hasScope);
       const empty = el('div', {class: 'empty'}, list);
       el('span', {class: 'empty-mark', 'aria-hidden': 'true', html: narrowed
         ? '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'
@@ -2232,8 +2676,19 @@ function render({keep = false} = {}) {
         ? (state.items.length ? '찾는 논문이 없습니다.' : '논문이 없습니다.')
         : '아직 받은 논문이 없습니다.'}, empty);
       if (narrowed) {
-        const out = el('button', {class: 'pill', type: 'button', text: '검색과 필터 지우기'}, empty);
+        const acts = el('div', {class: 'empty-actions'}, empty);
+        const out = el('button', {class: 'pill', type: 'button', text: '검색과 필터 지우기'}, acts);
         out.addEventListener('click', clearNarrowing);
+        if (state.q && hasScope) {
+          const wide = el('button', {class: 'pill', type: 'button', text: '전체에서 검색'}, acts);
+          wide.addEventListener('click', () => {
+            state.collection = ''; state.tag = ''; state.status = ''; state.minRating = 0;
+            state.bakedOnly = false; state.offlineOnly = false;
+            localStorage.setItem(KEYS.bakedOnly, 'off');
+            localStorage.setItem(KEYS.offlineOnly, 'off');
+            buildFilters(); paintBakedBtn(); showing();
+          });
+        }
       } else {
         const again = el('button', {class: 'pill', type: 'button', text: '새로 고침'}, empty);
         again.addEventListener('click', () => sync());
@@ -2249,6 +2704,8 @@ function render({keep = false} = {}) {
   // A sentinel at the end: when it comes into view there is more to draw.
   more = el('div', {class: 'more', 'aria-hidden': 'true'}, list);
   while (state.shown < want) { const before = state.shown; drawMore(); if (state.shown === before) break; }
+  paintCurrentRow();
+  if (activeDetailKey && $('detail') && !$('detail').hidden) paintDetailNav(activeDetailKey);
   paintRail(railMarks(rows));
   if (was) { list.scrollTop = was; requestAnimationFrame(() => { list.scrollTop = was; }); }
   watchEnd();
@@ -2285,8 +2742,32 @@ export function marksAsText(item, placed) {
   });
   return [citationOf(item), '', ...lines].join('\n');
 }
+const mdEscLabel = s => String(s ?? '').replace(/([\\[\]])/g, '\\$1');
+const mdEscText = s => String(s ?? '').replace(/([\\`*_<>#[\]])/g, '\\$1');
+const mdWrapHref = u => /[\s()]/.test(u) ? `<${u}>` : u;
+
+export function marksAsMarkdown(item, placed) {
+  const title = displayTitleOf(item) || 'Paper';
+  const href = linkOf(item);
+  const head = href ? `# [${mdEscLabel(title)}](${mdWrapHref(href)})` : `# ${mdEscText(title)}`;
+  const lines = placed.map(({mark, place}) => {
+    const page = place ? place.page : Number(mark.data.annotationPageLabel) || 0;
+    const text = mdEscText(clean(mark.data.annotationText || ''));
+    const note = mdEscText(clean(mark.data.annotationComment || ''));
+    const tag = page ? ` (p.${page})` : '';
+    if (text && note) return `> ${text}${tag}\n- ${note}`;
+    if (text) return `> ${text}${tag}`;
+    if (note) return `- ${note}${tag}`;
+    return `- ${mark.data.annotationType === 'ink' ? '(ink)' : '(image)'}${tag}`;
+  });
+  return [head, citationOf(item), ...lines].join('\n\n');
+}
 async function copyMarks(item, placed) {
   try { await navigator.clipboard.writeText(marksAsText(item, placed)); toast(T('주석 {0}개를 복사했습니다', placed.length)); }
+  catch (_) { toast('복사하지 못했습니다'); }
+}
+async function copyMarksMarkdown(item, placed) {
+  try { await navigator.clipboard.writeText(marksAsMarkdown(item, placed)); toast(T('주석 {0}개를 Markdown으로 복사했습니다', placed.length)); }
   catch (_) { toast('복사하지 못했습니다'); }
 }
 
@@ -2317,20 +2798,24 @@ async function shareItem(item) {
 const BIB_TYPE = {journalArticle: 'article', book: 'book', bookSection: 'incollection',
                   conferencePaper: 'inproceedings', thesis: 'phdthesis', report: 'techreport',
                   preprint: 'misc', webpage: 'misc'};
-const bibSafe = text => clean(text).replace(/[{}\\]/g, '');
+const bibSafe = text => clean(text).replace(/[{}\\]/g, '').replace(/[&%$#_]/g, '\\$&');
 export function bibtexOf(item) {
   const data = item.data || {};
   const title = displayTitleOf(item);
   const doi = doiOf(item);
-  const people = (data.creators || []).filter(c => c.creatorType === 'author' || c.creatorType === 'editor');
-  const names = people.map(c => c.lastName ? `${bibSafe(c.lastName)}, ${bibSafe(c.firstName || '')}`.replace(/, $/, '')
-                                           : bibSafe(c.name || '')).filter(Boolean);
+  const authors = (data.creators || []).filter(c => c.creatorType === 'author');
+  const editors = (data.creators || []).filter(c => c.creatorType === 'editor');
+  const fmtCreator = c => c.lastName ? `${bibSafe(c.lastName)}, ${bibSafe(c.firstName || '')}`.replace(/, $/, '') : bibSafe(c.name || '');
+  const authorNames = authors.map(fmtCreator).filter(Boolean);
+  const editorNames = editors.map(fmtCreator).filter(Boolean);
+  const lead = authors[0] || editors[0] || null;
   const year = yearOf(item);
-  const first = clean(people[0] ? people[0].lastName || people[0].name || '' : '').toLowerCase().replace(/[^a-z]/g, '');
+  const first = clean(lead ? lead.lastName || lead.name || '' : '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z]/g, '');
   const word = (title.toLowerCase().match(/[a-z]{4,}/) || [''])[0];
   const key = [first || 'paper', year || '', word].filter(Boolean).join('');
   const fields = [
-    ['author', names.join(' and ')],
+    ['author', authorNames.join(' and ')],
+    ['editor', editorNames.join(' and ')],
     ['title', title ? `{${bibSafe(title)}}` : ''],
     ['journal', bibSafe(data.publicationTitle || '')],
     ['booktitle', bibSafe(data.bookTitle || data.proceedingsTitle || '')],
@@ -2339,12 +2824,54 @@ export function bibtexOf(item) {
     ['number', bibSafe(data.issue || '')],
     ['pages', bibSafe(data.pages || '').replace(/\s*[-–—]+\s*/, '--')],
     ['year', year ? String(year) : ''],
-    ['doi', doi],
-    ['url', doi ? '' : clean(data.url)]
+    ['doi', clean(doi).replace(/[{}]/g, '')],
+    ['url', doi ? '' : clean(data.url).replace(/[{}]/g, '')]
   ].filter(([, value]) => value);
   const lines = fields.map(([name, value]) => `  ${name} = {${value.replace(/^\{(.*)\}$/, '$1')}}`);
   const body = lines.length ? `,\n${lines.join(',\n')}` : '';
   return `@${BIB_TYPE[data.itemType] || 'misc'}{${key}${body}\n}`;
+}
+
+export function markdownLinkOf(item) {
+  const title = displayTitleOf(item) || 'Paper';
+  const href = linkOf(item);
+  const by = authorsOf(item), yr = yearOf(item);
+  const who = [by, yr].filter(Boolean).join(', ');
+  const label = who ? `${title} (${who})` : title;
+  return href ? `[${mdEscLabel(label)}](${mdWrapHref(href)})` : label;
+}
+
+const RIS_TYPE = {journalArticle: 'JOUR', book: 'BOOK', bookSection: 'CHAP',
+                  conferencePaper: 'CONF', thesis: 'THES', report: 'RPRT',
+                  preprint: 'UNPB', webpage: 'ELEC'};
+export function risOf(item) {
+  const data = item.data || {};
+  const lines = [`TY  - ${RIS_TYPE[data.itemType] || 'GEN'}`];
+  const title = displayTitleOf(item);
+  if (title) lines.push(`TI  - ${title}`);
+  for (const c of (data.creators || [])) {
+    if (c.creatorType !== 'author' && c.creatorType !== 'editor') continue;
+    const nm = c.lastName ? `${clean(c.lastName)}, ${clean(c.firstName || '')}`.replace(/, $/, '') : clean(c.name || '');
+    if (nm) lines.push(`${c.creatorType === 'editor' ? 'A2' : 'AU'}  - ${nm}`);
+  }
+  const yr = yearOf(item);
+  if (yr) lines.push(`PY  - ${yr}`);
+  if (clean(data.publicationTitle)) lines.push(`JO  - ${clean(data.publicationTitle)}`);
+  else if (clean(data.bookTitle || data.proceedingsTitle)) lines.push(`T2  - ${clean(data.bookTitle || data.proceedingsTitle)}`);
+  if (clean(data.publisher)) lines.push(`PB  - ${clean(data.publisher)}`);
+  if (clean(data.volume)) lines.push(`VL  - ${clean(data.volume)}`);
+  if (clean(data.issue)) lines.push(`IS  - ${clean(data.issue)}`);
+  const pg = clean(data.pages);
+  if (pg) {
+    const parts = pg.split(/\s*[-–—]+\s*/);
+    if (parts[0]) lines.push(`SP  - ${parts[0]}`);
+    if (parts[1]) lines.push(`EP  - ${parts[1]}`);
+  }
+  const doi = doiOf(item);
+  if (doi) lines.push(`DO  - ${doi}`);
+  if (clean(data.url)) lines.push(`UR  - ${clean(data.url)}`);
+  lines.push('ER  - ');
+  return lines.join('\r\n');
 }
 
 export function citationOf(item) {
@@ -2428,13 +2955,15 @@ async function resolvePaperMeta(item) {
 
   const task = (async () => {
     const authors = (item.data && item.data.creators) || [];
+    let doiFromText = false;
+    let doiConfirmed = !!doi;
     // Step 1: check page 1 of Zotero fulltext for an explicit preprint/publisher DOI stamp.
     if (!doi) {
       try {
         const {text} = await bodyToRead(item);
         if (text) {
           const foundDoi = extractDoiFromText(text);
-          if (foundDoi) doi = foundDoi;
+          if (foundDoi) { doi = foundDoi; doiFromText = true; }
         }
       } catch (_) {}
     }
@@ -2445,7 +2974,7 @@ async function resolvePaperMeta(item) {
       const check = confirmRemoteMetadata({localTitle: rawTitle, authors, doi}, cand, {fromExactDoi});
       if (!check.confirmed) return false;
       if (check.title) title = check.title;
-      if (check.doi) doi = check.doi;
+      if (check.doi) { doi = check.doi; doiConfirmed = true; }
       if (cand.affs && cand.affs.length && !affCache.has(item.key)) affCache.set(item.key, cand.affs);
       return true;
     };
@@ -2502,8 +3031,9 @@ async function resolvePaperMeta(item) {
       }
     }
 
-    if (doi || (title && title !== rawTitle)) saveCachedMeta(item.key, {title, doi});
-    return {title: title || displayTitleOf(item), doi: doi || doiOf(item)};
+    const finalDoi = doiFromText && !doiConfirmed ? '' : doi;
+    if (finalDoi || (title && title !== rawTitle)) saveCachedMeta(item.key, {title, doi: finalDoi});
+    return {title: title || displayTitleOf(item), doi: finalDoi || doiOf(item)};
   })().finally(() => { metaInFlight.delete(item.key); });
 
   metaInFlight.set(item.key, task);
@@ -2576,13 +3106,38 @@ function renderAffiliationRows(list, panel) {
   }
 }
 
+function recentViewedKeys() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEYS.recentViewed) || '[]');
+    return Array.isArray(raw) ? raw.filter(k => typeof k === 'string' && k) : [];
+  } catch (_) { return []; }
+}
+function recordRecentViewed(key) {
+  if (!key) return;
+  const next = [key, ...recentViewedKeys().filter(k => k !== key)].slice(0, 6);
+  try { localStorage.setItem(KEYS.recentViewed, JSON.stringify(next)); } catch (_) {}
+}
+function paintDetailNav(key) {
+  const prevBtn = $('detail-prev'), nextBtn = $('detail-next');
+  if (!prevBtn || !nextBtn) return;
+  const rows = render.rows || [];
+  const idx = rows.findIndex(r => r.key === key);
+  const show = rows.length > 1 && idx >= 0;
+  prevBtn.hidden = !show;
+  nextBtn.hidden = !show;
+  prevBtn.disabled = idx <= 0;
+  nextBtn.disabled = idx < 0 || idx >= rows.length - 1;
+}
+
 async function openDetail(key) {
   const item = state.items.find(x => x.key === key);
   if (!item) return;
   activeDetailKey = key;
   localStorage.setItem(KEYS.seen + key, String(Date.now()));
+  recordRecentViewed(key);
   const initTitle = displayTitleOf(item);
   $('detail-title').textContent = initTitle || '논문';
+  paintDetailNav(key);
   const body = $('detail-body');
   body.textContent = '';
   body.dataset.key = key;
@@ -2591,50 +3146,115 @@ async function openDetail(key) {
   body.scrollTop = 0;
   followScroll(body, $('detail').querySelector('.top'), {after: 112});
 
+  const filterByQuery = expr => {
+    state.q = expr;
+    state.at = 0; state.drawn = 0;
+    if ($('q')) $('q').value = expr;
+    if ($('q-cancel')) $('q-cancel').hidden = !expr;
+    if (!isMasterDetail()) closeSheet('detail');
+    showing();
+  };
+
   /* The top of a paper is read like a title page — the name, who wrote it, where it came out —
      rather than as a form with a label against every line. */
   const head = el('section', {class: 'card hero'}, body);
   const nameEl = el('h2', {class: 'name', text: initTitle || '(제목 없음)'}, head);
-  const by = (item.data.creators || []).filter(c => c.creatorType === 'author')
-    .map(c => clean(`${c.lastName || c.name || ''}${c.firstName ? `, ${c.firstName}` : ''}`)).filter(Boolean);
-  if (by.length) {
+  const authorRows = (item.data.creators || []).filter(c => c.creatorType === 'author')
+    .map(c => ({
+      label: clean(`${c.lastName || c.name || ''}${c.firstName ? `, ${c.firstName}` : ''}`),
+      search: clean(c.lastName || c.name || '')
+    })).filter(a => a.label);
+  if (authorRows.length) {
     const byLine = el('p', {class: 'by'}, head);
-    if (by.length <= 3) {
-      byLine.textContent = by.join(' · ');
-    } else {
-      let expanded = false;
-      const paintAuthors = () => {
-        byLine.textContent = '';
-        byLine.appendChild(document.createTextNode((expanded ? by : by.slice(0, 3)).join(' · ')));
+    let expanded = authorRows.length <= 3;
+    const paintAuthors = () => {
+      byLine.textContent = '';
+      const shown = expanded ? authorRows : authorRows.slice(0, 3);
+      shown.forEach((a, i) => {
+        if (i > 0) byLine.appendChild(document.createTextNode(' · '));
+        const btn = el('button', {class: 'meta-link', type: 'button', text: a.label}, byLine);
+        btn.addEventListener('click', () => {
+          const safe = a.search.replace(/["“”„‟＂]/g, '');
+          const q = /\s/.test(safe) ? `author:"${safe}"` : `author:${safe}`;
+          filterByQuery(q);
+        });
+      });
+      if (authorRows.length > 3) {
         const more = el('button', {
           class: 'by-more', type: 'button', 'aria-expanded': String(expanded),
-          text: expanded ? '접기' : T('외 {0}명', by.length - 3)
+          text: expanded ? '접기' : T('외 {0}명', authorRows.length - 3)
         }, byLine);
         more.addEventListener('click', () => { expanded = !expanded; paintAuthors(); });
-      };
-      paintAuthors();
+      }
+    };
+    paintAuthors();
+  }
+  const venueStr = venueOf(item), yearNum = yearOf(item);
+  if (venueStr || yearNum) {
+    const wLine = el('p', {class: 'where'}, head);
+    if (venueStr) {
+      const vb = el('button', {class: 'meta-link', type: 'button', text: venueStr}, wLine);
+      const safeVenue = venueStr.replace(/["“”„‟＂]/g, '');
+      vb.addEventListener('click', () => filterByQuery(/\s/.test(safeVenue) ? `journal:"${safeVenue}"` : `journal:${safeVenue}`));
+    }
+    if (venueStr && yearNum) wLine.appendChild(document.createTextNode(' · '));
+    if (yearNum) {
+      const yb = el('button', {class: 'meta-link', type: 'button', text: String(yearNum)}, wLine);
+      yb.addEventListener('click', () => filterByQuery(`year:${yearNum}`));
     }
   }
-  const where = [venueOf(item), yearOf(item)].filter(Boolean).join(' · ');
-  if (where) el('p', {class: 'where', text: where}, head);
   const link = clean(item.data.url);
   let curDoi = doiOf(item);
   const doiLine = el('p', {class: 'doi', text: curDoi ? `doi:${curDoi}` : '', hidden: !curDoi}, head);
-  const inside = (item.data.collections || [])
-    .map(c => ({key: c, name: state.collections.find(x => x.key === c)?.data?.name || ''}))
-    .filter(c => c.name);
-  if (inside.length) {
-    const filed = el('div', {class: 'tags'}, head);
+  const filed = el('div', {class: 'tags'}, head);
+  const paintCollectionsRow = () => {
+    const live = liveItem(key) || item;
+    filed.textContent = '';
+    const inside = (live.data.collections || [])
+      .map(c => ({key: c, name: state.collections.find(x => x.key === c)?.data?.name || ''}))
+      .filter(c => c.name);
     for (const col of inside) {
       const btn = el('button', {class: 'chip chip-btn', type: 'button', text: col.name}, filed);
       btn.addEventListener('click', () => {
         state.collection = col.key;
-        closeSheet('detail');
+        state.at = 0; state.drawn = 0;
+        if (!isMasterDetail()) closeSheet('detail');
         showing();
       });
     }
-  }
-  // Out to the publisher, for the things only the real page has, and the two kinds of copy.
+    if (state.collections.length) {
+      const addColBtn = el('button', {class: 'chip chip-btn chip-add', type: 'button', text: '+ 컬렉션'}, filed);
+      addColBtn.addEventListener('click', () => {
+        const curLive = liveItem(key) || item;
+        const curSet = new Set(curLive.data.collections || []);
+        const byKey = new Map(state.collections.map(c => [c.key, c]));
+        const labelOf = c => {
+          const p = c.data?.parentCollection ? byKey.get(c.data.parentCollection) : null;
+          const nm = clean(c.data?.name);
+          return p ? `${clean(p.data?.name)} / ${nm}` : nm;
+        };
+        const sorted = state.collections.slice().sort((a, b) => labelOf(a).localeCompare(labelOf(b), 'ko'));
+        floatMenu(addColBtn, sorted.map(c => {
+          const has = curSet.has(c.key);
+          const cname = clean(c.data?.name);
+          const disp = labelOf(c);
+          return {
+            id: `dc-${c.key}`, label: has ? `✓ ${disp}` : disp,
+            run: async () => {
+              try {
+                if (has) { await removeColFromItem(curLive, c.key); toast(T('{0}에서 뺐습니다', cname)); }
+                else { await addColToItem(curLive, c.key); toast(T('{0}에 넣었습니다', cname)); }
+                paintCollectionsRow(); render({keep: true});
+              } catch (error) { toast(error.message); }
+            }
+          };
+        }));
+      });
+    }
+    filed.hidden = !filed.firstChild;
+  };
+  paintCollectionsRow();
+  // Out to the publisher, for the things only the real page has, and the multi-format exports.
   const out = el('div', {class: 'pills'}, head);
   const doiBar = el('div', {class: 'doi-bar', hidden: true}, head);
   const copyText = async (value, okMsg) => {
@@ -2658,6 +3278,10 @@ async function openDetail(key) {
     // The same paper as a reference manager wants it, for the half of writing that is not reading.
     const bib = el('button', {class: 'pill', type: 'button', text: 'BibTeX'}, out);
     bib.addEventListener('click', () => copyText(bibtexOf(item), t('BibTeX를 복사했습니다')));
+    const md = el('button', {class: 'pill', type: 'button', text: 'Markdown'}, out);
+    md.addEventListener('click', () => copyText(markdownLinkOf(item), t('Markdown 링크를 복사했습니다')));
+    const ris = el('button', {class: 'pill', type: 'button', text: 'RIS'}, out);
+    ris.addEventListener('click', () => copyText(risOf(item), t('RIS를 복사했습니다')));
 
     doiBar.textContent = '';
     if (curDoi) {
@@ -2724,6 +3348,7 @@ async function openDetail(key) {
       if (meta.title && meta.title !== nameEl.textContent) {
         nameEl.textContent = meta.title;
         $('detail-title').textContent = meta.title;
+        render({keep: true});
       }
       paintLinks(meta.doi || curDoi, {checking: false});
       const freshAffs = affCache.get(key);
@@ -2760,6 +3385,7 @@ async function openDetail(key) {
     ? (ofPages > 1 ? T('{1}쪽 중 {0}쪽까지', onPage, ofPages) : T('{0}쪽까지', onPage)) : '';
   const paperSub = el('span', {class: 'cta-sub', text: pageHint}, paperText);
   paperButton.addEventListener('click', () => openPaper(state.items.find(x => x.key === key) || item));
+  const pdfOfflineBtn = el('button', {class: 'pill pdf-offline-btn', type: 'button', hidden: true}, listenCard);
 
   // Status and rating: the same three tags and the same Rating line the desktop plugin reads.
   const statusCard = el('section', {class: 'card'}, body);
@@ -2810,31 +3436,128 @@ async function openDetail(key) {
     const card = el('section', {class: 'card'}, body);
     el('h3', {text: '초록'}, card);
     const text = el('p', {class: 'note clipped', text: abstract}, card);
+    const absTr = el('p', {class: 'note abs-tr', hidden: true}, card);
+    const absActs = el('div', {class: 'abs-actions'}, card);
     // Long abstracts are folded away, so the things below them are reachable without a long scroll.
     if (abstract.length > 320) {
-      const more = el('button', {class: 'link-btn', type: 'button', text: '더 보기'}, card);
+      const more = el('button', {class: 'link-btn', type: 'button', 'aria-expanded': 'false', text: '더 보기'}, absActs);
       more.addEventListener('click', () => {
         const open = text.classList.toggle('clipped');
+        more.setAttribute('aria-expanded', String(!open));
         more.textContent = open ? t('더 보기') : t('접기');
       });
     } else text.classList.remove('clipped');
+    let absTranslated = '';
+    const trBtn = el('button', {class: 'pill', type: 'button', text: '초록 번역'}, absActs);
+    trBtn.addEventListener('click', async () => {
+      if (absTranslated) {
+        absTr.hidden = !absTr.hidden;
+        trBtn.textContent = absTr.hidden ? t('초록 번역') : t('번역 숨기기');
+        return;
+      }
+      trBtn.disabled = true;
+      trBtn.textContent = t('번역 중…');
+      try {
+        const target = detectTargetLang(abstract);
+        const apiKey = localStorage.getItem(KEYS.trKey) || '';
+        const res = await translateText(abstract, {target, apiKey});
+        if ($('detail').hidden || body.dataset.key !== key) return;
+        absTranslated = clean(res && res.text);
+        if (absTranslated) {
+          absTr.lang = target;
+          absTr.textContent = absTranslated;
+          absTr.hidden = false;
+          trBtn.textContent = t('번역 숨기기');
+        } else {
+          trBtn.textContent = t('초록 번역');
+          toast('초록을 번역하지 못했습니다');
+        }
+      } catch (error) {
+        if ($('detail').hidden || body.dataset.key !== key) return;
+        trBtn.textContent = t('초록 번역');
+        toast(error && error.message && /[가-힣]/.test(error.message) ? error.message : '초록을 번역하지 못했습니다');
+      } finally { trBtn.disabled = false; }
+    });
+    const cpAbs = el('button', {class: 'pill', type: 'button', text: '초록 복사'}, absActs);
+    cpAbs.addEventListener('click', () => copyText(absTr.hidden ? abstract : `${abstract}\n\n${absTranslated}`, t('복사했습니다')));
   }
 
-  const tags = (item.data.tags || []).filter(tag => !TAG_STATUS[tag.tag] && !/^style-custom:/.test(tag.tag));
-  if (tags.length) {
-    const card = el('section', {class: 'card'}, body);
-    el('h3', {text: '태그'}, card);
-    const wrap = el('div', {class: 'tags'}, card);
+  const tagCard = el('section', {class: 'card'}, body);
+  el('h3', {text: '태그'}, tagCard);
+  const tagWrap = el('div', {class: 'tags'}, tagCard);
+  const tagAddRow = el('div', {class: 'tag-add-row', hidden: true}, tagCard);
+  const tagInp = el('input', {
+    class: 'tag-input', type: 'text', placeholder: '새 태그 입력', 'aria-label': t('새 태그 입력'),
+    autocomplete: 'off', autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false'
+  }, tagAddRow);
+  const tagSaveBtn = el('button', {class: 'pill', type: 'button', text: '추가'}, tagAddRow);
+  let tagBusy = false;
+  const commitTag = async rawVal => {
+    const val = clean(rawVal);
+    if (!val || tagBusy) return;
+    if (TAG_STATUS[val] || /^style-custom:/i.test(val)) { toast('예약된 시스템 태그는 추가할 수 없습니다'); return; }
+    const curLive = liveItem(key) || item;
+    if ((curLive.data.tags || []).some(x => x.tag.toLowerCase() === val.toLowerCase())) {
+      toast('이미 등록된 태그입니다');
+      tagInp.value = '';
+      return;
+    }
+    tagBusy = true;
+    tagSaveBtn.disabled = true;
+    tagInp.disabled = true;
+    try {
+      await addTagToItem(curLive, val);
+      tagInp.value = '';
+      tagAddRow.hidden = true;
+      paintTagsCard();
+      render({keep: true});
+      toast(T('#{0} 태그를 달았습니다', val));
+    } catch (error) { toast(error.message); }
+    finally { tagBusy = false; tagSaveBtn.disabled = false; tagInp.disabled = false; }
+  };
+  tagSaveBtn.addEventListener('click', () => commitTag(tagInp.value));
+  tagInp.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); commitTag(tagInp.value); }
+  });
+  const paintTagsCard = () => {
+    const curLive = liveItem(key) || item;
+    const tags = (curLive.data.tags || []).filter(tag => !TAG_STATUS[tag.tag] && !/^style-custom:/.test(tag.tag));
+    tagWrap.textContent = '';
     for (const tag of tags) {
       const label = clean(tag.tag);
-      const btn = el('button', {class: 'chip chip-btn', type: 'button', text: label}, wrap);
+      const pill = el('span', {class: 'chip-wrap'}, tagWrap);
+      const btn = el('button', {class: 'chip chip-btn', type: 'button', text: label}, pill);
       btn.addEventListener('click', () => {
         state.tag = tag.tag;
-        closeSheet('detail');
+        state.at = 0; state.drawn = 0;
+        if (!isMasterDetail()) closeSheet('detail');
         showing();
       });
+      const del = el('button', {class: 'chip-x', type: 'button', 'aria-label': T('{0} 해제', label), text: '×'}, pill);
+      del.addEventListener('click', async () => {
+        if (del.disabled) return;
+        del.disabled = true;
+        try {
+          await removeTagFromItem(liveItem(key) || item, tag.tag);
+          paintTagsCard(); render({keep: true});
+          toast(T('#{0} 태그를 지웠습니다', label), {undo: async () => {
+            await addTagToItem(liveItem(key) || item, tag.tag);
+            if (!$('detail').hidden && body.dataset.key === key) paintTagsCard();
+            render({keep: true});
+          }});
+        } catch (error) { del.disabled = false; toast(error.message); }
+      });
     }
-  }
+    const addBtn = el('button', {
+      class: 'chip chip-btn chip-add', type: 'button', 'aria-expanded': String(!tagAddRow.hidden), text: '+ 태그'
+    }, tagWrap);
+    addBtn.addEventListener('click', () => {
+      tagAddRow.hidden = !tagAddRow.hidden;
+      addBtn.setAttribute('aria-expanded', String(!tagAddRow.hidden));
+      if (!tagAddRow.hidden) tagInp.focus();
+    });
+  };
+  paintTagsCard();
 
   // Notes and annotations live as child items; they are fetched only when a paper is opened.
   const childCard = el('section', {class: 'card'}, body);
@@ -2860,6 +3583,12 @@ async function openDetail(key) {
     else localStorage.removeItem(draftKey);
     syncNoteBox();
   });
+  noteBox.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && clean(noteBox.value)) {
+      e.preventDefault();
+      save.click();
+    }
+  });
   save.addEventListener('click', async () => {
     const text = noteBox.value;
     if (!clean(text)) return;
@@ -2878,41 +3607,194 @@ async function openDetail(key) {
   // Created once so saving a note refreshes annotations in place rather than stacking duplicate cards.
   const markCard = el('section', {class: 'card', hidden: true}, body);
 
+  const safeMarkColor = c => (/^#[0-9a-f]{3,8}$/i.test(String(c || '').trim()) ? String(c).trim() : 'var(--warm)');
+  const colourLabel = hex => ({
+    '#ffd400': '노랑', '#ff6666': '빨강', '#5fb236': '녹색', '#2ea8e5': '파랑',
+    '#a28ae5': '보라', '#e56eee': '분홍', '#f19837': '주황', '#aaaaaa': '회색'
+  }[hex] || hex);
+
+  const wireOfflineBtn = (att, initialCached) => {
+    const attKey = typeof att === 'string' ? att : (att && att.key);
+    const attObj = typeof att === 'object' ? att : null;
+    if (!attKey) return;
+    const paintOfflineBtn = held => {
+      if ($('detail').hidden || body.dataset.key !== key) return;
+      const cached = !!(held && (held === true || held.byteLength));
+      if (cached) noteCachedPaper(key);
+      const bits = [pageHint, cached ? t('이 폰에 저장됨') : ''].filter(Boolean);
+      paperSub.textContent = bits.join(' · ');
+      pdfOfflineBtn.hidden = !cached && !attObj;
+      pdfOfflineBtn.disabled = false;
+      pdfOfflineBtn.textContent = cached ? t('저장된 PDF 삭제') : t('PDF 오프라인 저장');
+      pdfOfflineBtn.onclick = async () => {
+        pdfOfflineBtn.disabled = true;
+        if (cached) {
+          try {
+            await DB.remove('files', [attKey]);
+            await DB.remove('file_meta', [attKey]).catch(() => {});
+            dropCachedPaper(key);
+            paintOfflineBtn(null);
+            render({keep: true});
+            toast('저장된 PDF를 지웠습니다');
+          } catch (_) {
+            pdfOfflineBtn.disabled = false;
+            toast('저장하지 못했습니다');
+          }
+        } else if (attObj) {
+          pdfOfflineBtn.textContent = t('받는 중…');
+          try {
+            let storedOk = false;
+            const pinnedCache = {
+              get: fileCache.get,
+              touch: fileCache.touch,
+              put: async (k, b) => { storedOk = await keepFile(k, b, key, {pinned: true}); return storedOk; }
+            };
+            const bytes = await paperFile({
+              attachment: attObj, base: dropbox.base, gdriveBase: gdrive.base, cache: pinnedCache, dropbox, gdrive,
+              onStep: step => { pdfOfflineBtn.textContent = step; },
+              zoteroFile: async k => (await api(`/items/${k}/file`)).arrayBuffer()
+            });
+            if (bytes && bytes.byteLength) {
+              if (!storedOk) storedOk = await keepFile(attKey, bytes, key, {pinned: true});
+              if (!storedOk) {
+                paintOfflineBtn(null);
+                toast('저장 공간이 부족합니다');
+                return;
+              }
+              paintOfflineBtn(bytes);
+              render({keep: true});
+              toast('PDF를 오프라인 저장했습니다');
+            }
+          } catch (err) {
+            paintOfflineBtn(null);
+            toast(err.message || 'PDF를 받지 못했습니다');
+          }
+        }
+      };
+    };
+    paintOfflineBtn(initialCached);
+  };
+
+  // Pre-check local cache so offline PDF removal is available even without network access.
+  allFileMeta().then(meta => {
+    if ($('detail').hidden || body.dataset.key !== key) return;
+    const hit = meta.find(m => m && m.paperKey === key);
+    if (hit) wireOfflineBtn(hit.key, true);
+  }).catch(() => {});
+
   async function loadChildren() {
     try {
       const response = await api(`/items/${key}/children?limit=100`);
-      const rows = await response.json();
+      const rows = (await response.json()).filter(r => !r.data?.deleted);
       if ($('detail').hidden || body.dataset.key !== key) return;
-      // Check offline PDF cache without making an extra Zotero request.
-      const pdfAtt = rows.find(r => r.data?.itemType === 'attachment' &&
-        (PDF_TYPES.test(r.data.contentType || '') || PDF_TYPES.test(r.data.filename || '') || PDF_TYPES.test(r.data.path || '')));
+      // Pick the same ranked attachment that openPaper uses, and offer 1-tap offline save/remove.
+      const pdfAtt = pickAttachment(rows);
       if (pdfAtt && pdfAtt.key) {
         fileCache.get(pdfAtt.key).then(held => {
-          if (!held || !held.byteLength || $('detail').hidden || body.dataset.key !== key) return;
-          const bits = [pageHint, t('이 폰에 저장됨')].filter(Boolean);
-          paperSub.textContent = bits.join(' · ');
+          if ($('detail').hidden || body.dataset.key !== key) return;
+          if (held && held.byteLength) {
+            DB.get('file_meta', pdfAtt.key).then(m => {
+              if (m && !m.paperKey) DB.put('file_meta', [{...m, paperKey: key}]).catch(() => {});
+            }).catch(() => {});
+          }
+          wireOfflineBtn(pdfAtt, held);
         }).catch(() => {});
       }
 
+      const queued = await heldWrites().catch(() => []);
+      const queuedEdits = new Map();
+      const queuedDeletes = new Set();
+      for (const q of queued) {
+        if (q.kind === 'noteEdit' && q.value && q.value.key) queuedEdits.set(q.value.key, q.value.text);
+        if (q.kind === 'noteDelete' && q.value && q.value.key) queuedDeletes.add(q.value.key);
+      }
+
       childBody.textContent = '';
-      const notes = rows.filter(r => r.data.itemType === 'note');
+      const notes = rows.filter(r => r.data.itemType === 'note' && !queuedDeletes.has(r.key));
       const marks = rows.filter(r => r.data.itemType === 'annotation');
       const userNotes = notes.filter(r => !isTranslation(r.data.note));
       const trNotes = notes.filter(r => isTranslation(r.data.note));
-      if (!userNotes.length && !trNotes.length) el('p', {class: 'muted small', text: '메모가 없습니다.'}, childBody);
+      const ensureEmptyNoteMsg = () => {
+        if (!childBody.querySelector('.note-item, .tr-note-row')) {
+          el('p', {class: 'muted small', text: '메모가 없습니다.'}, childBody);
+        }
+      };
+      if (!userNotes.length && !trNotes.length) ensureEmptyNoteMsg();
       for (const note of userNotes) {
         const rawHtml = String(note.data.note || '');
-        const stripped = rawHtml.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n\n').replace(/<[^>]+>/g, '');
-        const text = stripped.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
         const hasImg = /<img\b/i.test(rawHtml);
-        const shown = text
-          ? (text.length > 1200 ? `${text.slice(0, 1200)}…` : text)
-          : (hasImg ? t('(그림 메모)') : t('(빈 메모)'));
+        const canEdit = Boolean(note.key && !hasImg && isSimpleNoteHtml(rawHtml));
+        let text = queuedEdits.has(note.key) ? String(queuedEdits.get(note.key)) : htmlToNoteText(rawHtml);
+        let noteExpanded = text.length <= 420;
         const wrap = el('div', {class: 'note-item'}, childBody);
-        el('p', {class: 'note', text: shown}, wrap);
+        const noteP = el('p', {class: 'note'}, wrap);
+        const acts = el('div', {class: 'note-acts'}, wrap);
+        const paintNoteView = () => {
+          const isLong = text.length > 420;
+          noteP.textContent = text ? (!noteExpanded && isLong ? `${text.slice(0, 420)}…` : text) : (hasImg ? t('(그림 메모)') : t('(빈 메모)'));
+          if (toggleBtn) {
+            toggleBtn.hidden = !isLong;
+            toggleBtn.setAttribute('aria-expanded', String(noteExpanded));
+            toggleBtn.textContent = noteExpanded ? t('접기') : t('전체 보기');
+          }
+        };
+        const toggleBtn = el('button', {class: 'note-copy', type: 'button', 'aria-expanded': String(noteExpanded), hidden: text.length <= 420, text: '전체 보기'}, acts);
+        toggleBtn.addEventListener('click', () => { noteExpanded = !noteExpanded; paintNoteView(); });
+        paintNoteView();
         if (text) {
-          const cp = el('button', {class: 'note-copy', type: 'button', text: '복사'}, wrap);
+          const cp = el('button', {class: 'note-copy', type: 'button', text: '복사'}, acts);
           cp.addEventListener('click', () => copyText(text, t('복사했습니다')));
+        }
+        if (canEdit) {
+          const editBtn = el('button', {class: 'note-copy', type: 'button', text: '수정'}, acts);
+          editBtn.addEventListener('click', () => {
+            if (wrap.querySelector('.note-edit-box')) return;
+            noteP.hidden = true; acts.hidden = true;
+            const ed = el('textarea', {class: 'note-box note-edit-box', rows: '4', 'aria-label': t('메모 수정')}, wrap);
+            ed.value = text;
+            const edRow = el('div', {class: 'actions'}, wrap);
+            const ok = el('button', {class: 'secondary', type: 'button', text: '저장'}, edRow);
+            const no = el('button', {class: 'pill quiet', type: 'button', text: '취소'}, edRow);
+            const closeEdit = () => {
+              ed.remove(); edRow.remove(); noteP.hidden = false; acts.hidden = false;
+              try { editBtn.focus(); } catch (_) {}
+            };
+            no.addEventListener('click', closeEdit);
+            ok.addEventListener('click', async () => {
+              const nextText = ed.value;
+              if (!clean(nextText)) return;
+              ok.disabled = true;
+              try {
+                const {held} = await saveEditedNote(note, nextText, {parentKey: key});
+                text = nextText;
+                closeEdit();
+                paintNoteView();
+                if (held) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+                else { toast('메모를 수정했습니다'); loadChildren(); }
+              } catch (err) { ok.disabled = false; toast(err.message); }
+            });
+            ed.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); ok.click(); } });
+            ed.focus();
+          });
+        }
+        if (note.key) {
+          let delArmed = false;
+          const delBtn = el('button', {class: 'note-copy bad', type: 'button', text: '삭제'}, acts);
+          delBtn.addEventListener('click', async () => {
+            if (!delArmed) {
+              delArmed = true;
+              delBtn.textContent = t('정말 삭제');
+              setTimeout(() => { if (delArmed) { delArmed = false; delBtn.textContent = t('삭제'); } }, 6000);
+              return;
+            }
+            delBtn.disabled = true;
+            try {
+              const {held} = await removeNote(note);
+              wrap.remove();
+              ensureEmptyNoteMsg();
+              toast(held ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '메모를 지웠습니다');
+            } catch (err) { delBtn.disabled = false; delArmed = false; delBtn.textContent = t('삭제'); toast(err.message); }
+          });
         }
       }
       for (const tr of trNotes) {
@@ -2931,28 +3813,84 @@ async function openDetail(key) {
       markCard.textContent = '';
       markCard.hidden = !marks.length;
       if (marks.length) {
-        el('h3', {text: T('주석 {0}개', marks.length)}, markCard);
+        const markHead = el('h3', {text: T('주석 {0}개', marks.length)}, markCard);
         const placed = marks
           .map(mark => ({mark, place: markPlace(mark)}))
           .sort((a, b) => String(a.mark.data.annotationSortIndex || '').localeCompare(String(b.mark.data.annotationSortIndex || '')));
+        let filterColour = '';
+        let filterKind = '';
+        const filteredPlaced = () => placed.filter(({mark}) => {
+          if (filterColour && String(mark.data.annotationColor || '').toLowerCase() !== filterColour) return false;
+          if (filterKind === 'ink' && mark.data.annotationType !== 'ink') return false;
+          if (filterKind === 'text' && mark.data.annotationType === 'ink') return false;
+          return true;
+        });
         /* The marks are the part of a paper that gets written about, so they come out of it in
            one tap — in the order they appear, each with the page it is on. */
         const out = el('div', {class: 'pills'}, markCard);
         const all = el('button', {class: 'pill', type: 'button', text: '주석 모두 복사'}, out);
-        all.addEventListener('click', () => copyMarks(item, placed));
-        for (const {mark, place} of placed.slice(0, 200)) {
-          const line = el('button', {class: 'mark-row', type: 'button'}, markCard);
-          el('span', {class: 'swatch', style: `background:${mark.data.annotationColor || 'var(--warm)'}`}, line);
-          const text = el('span', {class: 'mark-text'}, line);
-          const quote = clean(mark.data.annotationText || '');
-          const comment = clean(mark.data.annotationComment || '');
-          const fallbackLabel = mark.data.annotationType === 'ink' ? t('(필기 주석)') : t('(그림 주석)');
-          el('span', {text: quote || comment || fallbackLabel}, text);
-          if (quote && comment) el('span', {class: 'mark-comment', text: comment}, text);
-          const page = place ? place.page : Number(mark.data.annotationPageLabel) || 0;
-          if (page) el('span', {class: 'muted small', text: T('{0}쪽', page)}, line);
-          line.addEventListener('click', () => openPaper(liveItem(key) || item, {at: page || 0}));
-        }
+        all.addEventListener('click', () => copyMarks(item, filteredPlaced()));
+        const mdAll = el('button', {class: 'pill', type: 'button', text: 'Markdown 복사'}, out);
+        mdAll.addEventListener('click', () => copyMarksMarkdown(item, filteredPlaced()));
+        const distinctColours = [...new Set(placed.map(({mark}) => String(mark.data.annotationColor || '').toLowerCase()).filter(c => /^#[0-9a-f]{3,8}$/i.test(c)))];
+        const hasInk = placed.some(({mark}) => mark.data.annotationType === 'ink');
+        const hasText = placed.some(({mark}) => mark.data.annotationType !== 'ink');
+        const filterHost = el('div', {class: 'mark-filters', hidden: !(distinctColours.length > 1 || (hasInk && hasText))}, markCard);
+        const listHost = el('div', {class: 'mark-list'}, markCard);
+        const paintMarkList = () => {
+          filterHost.textContent = '';
+          if (distinctColours.length > 1 || (hasInk && hasText)) {
+            const allBtn = el('button', {
+              class: `pill${!filterColour && !filterKind ? ' on' : ''}`, type: 'button',
+              'aria-pressed': String(!filterColour && !filterKind), text: '전체'
+            }, filterHost);
+            allBtn.addEventListener('click', () => { filterColour = ''; filterKind = ''; paintMarkList(); });
+            if (hasInk && hasText) {
+              const tBtn = el('button', {
+                class: `pill${filterKind === 'text' ? ' on' : ''}`, type: 'button',
+                'aria-pressed': String(filterKind === 'text'), text: '형광펜'
+              }, filterHost);
+              tBtn.addEventListener('click', () => { filterKind = filterKind === 'text' ? '' : 'text'; paintMarkList(); });
+              const iBtn = el('button', {
+                class: `pill${filterKind === 'ink' ? ' on' : ''}`, type: 'button',
+                'aria-pressed': String(filterKind === 'ink'), text: '필기'
+              }, filterHost);
+              iBtn.addEventListener('click', () => { filterKind = filterKind === 'ink' ? '' : 'ink'; paintMarkList(); });
+            }
+            for (const hex of distinctColours) {
+              const d = el('button', {
+                class: `mark-filter-dot${filterColour === hex ? ' on' : ''}`, type: 'button',
+                style: `--mark:${safeMarkColor(hex)}`, 'aria-pressed': String(filterColour === hex), 'aria-label': t(colourLabel(hex))
+              }, filterHost);
+              d.addEventListener('click', () => { filterColour = filterColour === hex ? '' : hex; paintMarkList(); });
+            }
+          }
+          const shownMarks = filteredPlaced();
+          all.disabled = !shownMarks.length;
+          mdAll.disabled = !shownMarks.length;
+          markHead.textContent = (filterColour || filterKind)
+            ? `${T('주석 {0}개', shownMarks.length)} / ${marks.length}`
+            : T('주석 {0}개', marks.length);
+          listHost.textContent = '';
+          if (!shownMarks.length) {
+            el('p', {class: 'muted small', text: '해당 주석이 없습니다.'}, listHost);
+            return;
+          }
+          for (const {mark, place} of shownMarks.slice(0, 200)) {
+            const line = el('button', {class: 'mark-row', type: 'button'}, listHost);
+            el('span', {class: 'swatch', style: `background:${safeMarkColor(mark.data.annotationColor)}`}, line);
+            const text = el('span', {class: 'mark-text'}, line);
+            const quote = clean(mark.data.annotationText || '');
+            const comment = clean(mark.data.annotationComment || '');
+            const fallbackLabel = mark.data.annotationType === 'ink' ? t('(필기 주석)') : t('(그림 주석)');
+            el('span', {text: quote || comment || fallbackLabel}, text);
+            if (quote && comment) el('span', {class: 'mark-comment', text: comment}, text);
+            const page = place ? place.page : Number(mark.data.annotationPageLabel) || 0;
+            if (page) el('span', {class: 'muted small', text: T('{0}쪽', page)}, line);
+            line.addEventListener('click', () => openPaper(liveItem(key) || item, {at: page || 0}));
+          }
+        };
+        paintMarkList();
       }
     } catch (error) {
       if ($('detail').hidden || body.dataset.key !== key) return;
@@ -2968,15 +3906,19 @@ async function openDetail(key) {
    (GET /items/<attachment>/fulltext), cleaned by read.js down to the body, and spoken by the
    phone's own voices. The text is kept so a paper opened once can be listened to with no signal. */
 const PDF_TYPES = /pdf|epub/i;
-async function attachmentOf(itemKey) {
-  const response = await api(`/items/${itemKey}/children?limit=100`);
-  const rows = await response.json();
-  const files = rows.filter(r => r.data.itemType === 'attachment' && (PDF_TYPES.test(r.data.contentType || '') || PDF_TYPES.test(r.data.filename || '') || PDF_TYPES.test(r.data.path || '')));
+function pickAttachment(rows) {
+  const files = (rows || []).filter(r => r && r.data && !r.data.deleted && r.data.itemType === 'attachment' &&
+    (PDF_TYPES.test(r.data.contentType || '') || PDF_TYPES.test(r.data.filename || '') || PDF_TYPES.test(r.data.path || '')));
   // A PDF before anything else, and among PDFs the one whose bytes this phone can actually reach.
   const prefer = gdrive.linked && !dropbox.linked ? 'gdrive' : 'dropbox';
   const rank = row => (/pdf/i.test(row.data.contentType || row.data.filename || '') ? 0 : 1)
     + (fileSource(row, dropbox.base, {gdriveBase: gdrive.base, prefer}).kind === 'none' ? 2 : 0);
   return files.sort((a, b) => rank(a) - rank(b))[0] || null;
+}
+async function attachmentOf(itemKey) {
+  const response = await api(`/items/${itemKey}/children?limit=100`);
+  const rows = await response.json();
+  return pickAttachment(rows);
 }
 const TEXT_KEEP = 300;   // papers whose indexed text is kept; each is tens of kilobytes
 
@@ -3594,11 +4536,48 @@ function paintDrivingControls() {
   const prev = $('listen-prev'), next = $('listen-next');
   if (prev) prev.setAttribute('aria-label', t(on ? '15초 뒤로' : '이전 문장'));
   if (next) next.setAttribute('aria-label', t(on ? '15초 앞으로' : '다음 문장'));
+  const nextPaper = nextAfter(render.rows || [], listen.item?.key);
   const skipBtn = $('listen-skip-paper');
   if (skipBtn) {
     const show = on && chaining();
     skipBtn.hidden = !show;
-    if (show) skipBtn.disabled = !nextAfter(render.rows || [], listen.item?.key);
+    if (show) skipBtn.disabled = !nextPaper;
+  }
+  const upnext = $('listen-upnext');
+  if (upnext) {
+    if (on && chaining() && nextPaper) {
+      upnext.textContent = T('다음 논문: {0}', displayTitleOf(nextPaper) || t('(제목 없음)'));
+      upnext.hidden = false;
+    } else {
+      upnext.hidden = true;
+    }
+  }
+}
+
+function stepListenRate(delta) {
+  if (!listen.player) return;
+  const cur = readRate();
+  let idx = RATES.findIndex(r => Math.abs(r - cur) < 0.01);
+  if (idx < 0) idx = RATES.indexOf(1);
+  const nextIdx = Math.max(0, Math.min(RATES.length - 1, idx + delta));
+  const rate = RATES[nextIdx];
+  listen.player.setRate(rate);
+  localStorage.setItem(KEYS.rate, String(rate));
+  buildRates(rate);
+  toast(T('재생 속도 {0}×', rate));
+}
+
+async function saveSentenceNote(unit) {
+  if (!listen.item || !unit) { toast('저장할 문장이 없습니다'); return; }
+  const text = clean(unit.text || '');
+  if (!text) { toast('저장할 문장이 없습니다'); return; }
+  const line = unit.page ? `“${text}” (p. ${unit.page})` : `“${text}”`;
+  haptic(10);
+  try {
+    const saved = await addNote(listen.item, line);
+    if (saved) toast('현재 문장을 메모에 저장했습니다');
+  } catch (err) {
+    toast(err && err.message ? err.message : '메모를 저장하지 못했습니다');
   }
 }
 
@@ -4099,12 +5078,14 @@ async function loadBaked({refresh = false} = {}) {
     bakedState = bakedNames ? 'ready' : cloudErrorState(err);
     paintBakedBtn();
     restState();
+    if (state.bakedOnly) render({keep: true});
     return bakedNames;
   }
   if (!list || (bakedList.error && !bakedNames)) {
     bakedState = bakedNames ? 'ready' : cloudErrorState(bakedList.error);
     paintBakedBtn();
     restState();
+    if (state.bakedOnly) render({keep: true});
     return bakedNames;
   }
   const next = new Set(list.filter(entry => /\.m4b$/i.test(entry.name)).map(entry => String(entry.name).normalize('NFC')));
@@ -4662,27 +5643,42 @@ const PDF_ASSETS = {
   standardFontDataUrl: new URL('vendor/standard_fonts/', import.meta.url).href
 };
 
-async function keepFile(key, bytes) {
+async function keepFile(key, bytes, paperKey = '', {pinned = false} = {}) {
   try {
     const now = Date.now(), size = bytes.byteLength;
     const before = await allFileMeta();
+    const prev = before.find(row => row.key === key);
+    const pKey = paperKey || (prev && prev.paperKey) || '';
+    const isPinned = Boolean(pinned || (prev && prev.pinned));
+    const entry = {key, size, at: now, ...(pKey ? {paperKey: pKey} : {}), ...(isPinned ? {pinned: true} : {})};
     await DB.put('files', [{key, bytes, size, at: now}]);
-    await DB.put('file_meta', [{key, size, at: now}]);
-    const rows = [...before.filter(row => row.key !== key), {key, size, at: now}];
+    await DB.put('file_meta', [entry]);
+    if (pKey) noteCachedPaper(pKey);
+    const rows = [...before.filter(row => row.key !== key), entry];
     let total = rows.reduce((sum, row) => sum + (row.size || 0), 0);
-    if (total <= FILE_CAP) return;
-    // The oldest ones go first, and the one just fetched is never the one thrown away.
+    if (total <= FILE_CAP) return true;
+    // Evict unpinned incidental files first, then oldest pinned files; never drop the one just stored.
     const drop = [];
-    for (const row of rows.sort((a, b) => (a.at || 0) - (b.at || 0))) {
+    const droppedRows = [];
+    const order = rows.sort((a, b) => (Number(!!a.pinned) - Number(!!b.pinned)) || ((a.at || 0) - (b.at || 0)));
+    for (const row of order) {
       if (total <= FILE_CAP || row.key === key) continue;
       drop.push(row.key);
+      droppedRows.push(row);
       total -= row.size || 0;
     }
     if (drop.length) {
       await DB.remove('files', drop);
       await DB.remove('file_meta', drop).catch(() => {});
+      const keptPapers = new Set(rows.filter(r => !drop.includes(r.key) && r.paperKey).map(r => r.paperKey));
+      let droppedAny = false;
+      for (const r of droppedRows) if (r.paperKey && !keptPapers.has(r.paperKey)) { dropCachedPaper(r.paperKey); droppedAny = true; }
+      if (droppedAny) render({keep: true});
     }
-  } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 /* The file for a paper: from this phone, from Zotero, or from cloud storage — in that order. */
@@ -4764,7 +5760,7 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                // What the mark bar is showing, if anything: words held ('picked') or a mark tapped ('made').
                picked: null, tapped: null, mode: '',
                // Apple Pencil / freehand ink drawing mode in PDF view.
-               inkOn: false, inkUndo: [],
+               inkOn: false, inkUndo: [], inkRedo: [], lastZoom: 1, finishDismissed: false,
                // Auto-converted mobile article reader ('read') vs original PDF ('pdf').
                viewMode: 'read', article: null, articlePages: null, pageSizes: null, articlePage: 1, initialPage: 1,
                artObserver: null, renderedFigs: new Set(), figQueue: [], figBusy: false, pdfError: false,
@@ -4794,6 +5790,168 @@ export function nightWanted(held, dark) {
 }
 const nightOn = () => nightWanted(localStorage.getItem(NIGHT), darkWanted(localStorage.getItem(KEYS.theme), phoneIsDark()));
 const sepiaOn = () => localStorage.getItem(KEYS.sepia) === 'on' && !nightOn();
+const pdfCropOn = () => localStorage.getItem(KEYS.pdfCrop) === 'on';
+const lineNumsHidden = () => localStorage.getItem(KEYS.pdfLineNums) === 'hide';
+const readFont = () => (localStorage.getItem(KEYS.readFont) === 'serif' ? 'serif' : 'sans');
+const READ_LEADS = [['tight', '좁게', '1.52'], ['normal', '보통', '1.72'], ['wide', '넓게', '1.96']];
+const readLead = () => {
+  const v = localStorage.getItem(KEYS.readLead) || 'normal';
+  return READ_LEADS.find(([id]) => id === v) || READ_LEADS[1];
+};
+function applyPaperPrefs() {
+  const serif = readFont() === 'serif';
+  const [, leadName, leadVal] = readLead();
+  const crop = pdfCropOn();
+  const art = $('paper-article'), view = $('paper-view'), trPane = $('paper-tr-pane');
+  if (art) {
+    art.classList.toggle('serif', serif);
+    art.style.setProperty('--art-lead', leadVal);
+  }
+  if (trPane) {
+    trPane.classList.toggle('serif', serif);
+    trPane.style.setProperty('--art-lead', leadVal);
+  }
+  if (view) view.classList.toggle('crop', crop);
+  if ($('paper-font')) $('paper-font').setAttribute('aria-pressed', String(serif));
+  if ($('paper-lead-label')) $('paper-lead-label').textContent = `${t('줄간격')} · ${t(leadName)}`;
+  if ($('paper-crop')) $('paper-crop').setAttribute('aria-pressed', String(crop));
+  if ($('paper-linenums')) $('paper-linenums').setAttribute('aria-pressed', String(lineNumsHidden()));
+  if (paper.viewer && typeof paper.viewer.setHideLineNumbers === 'function') paper.viewer.setHideLineNumbers(lineNumsHidden());
+}
+function bookmarksOf(key) {
+  if (!key) return [];
+  try {
+    const raw = JSON.parse(localStorage.getItem(KEYS.bookmarks + key) || '[]');
+    return Array.isArray(raw) ? raw.map(Number).filter(n => n >= 1).sort((a, b) => a - b) : [];
+  } catch (_) { return []; }
+}
+function saveBookmarks(key, list) {
+  if (!key) return false;
+  const cleanList = [...new Set(list.map(Number).filter(n => n >= 1))].sort((a, b) => a - b);
+  try {
+    if (cleanList.length) localStorage.setItem(KEYS.bookmarks + key, JSON.stringify(cleanList));
+    else localStorage.removeItem(KEYS.bookmarks + key);
+    return true;
+  } catch (_) { return false; }
+}
+function currentPaperPage() {
+  return paper.viewMode === 'pdf' && paper.viewer ? paper.viewer.page() : (paper.articlePage || 1);
+}
+function paintBookmarkUI({force = false} = {}) {
+  const btn = $('paper-bookmark');
+  const key = paper.item ? paper.item.key : '';
+  const bms = key ? bookmarksOf(key) : [];
+  const cur = currentPaperPage();
+  const on = bms.includes(cur);
+  if (btn) {
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  }
+  const host = $('paper-jump-bms');
+  if (!host) return;
+  const sig = `${key}:${bms.join(',')}`;
+  host.hidden = !bms.length;
+  if (force || paper.bmSig !== sig) {
+    paper.bmSig = sig;
+    host.textContent = '';
+    for (const p of bms) {
+      const chip = el('button', {
+        class: `pill${p === cur ? ' on' : ''}`, type: 'button', 'data-page': String(p),
+        'aria-current': p === cur ? 'page' : null, text: T('{0}쪽', p)
+      }, host);
+      chip.addEventListener('click', () => gotoPaperPage(p, {preferPdf: paper.viewMode === 'pdf'}));
+    }
+    return;
+  }
+  for (const chip of host.querySelectorAll('button[data-page]')) {
+    const isCur = Number(chip.dataset.page) === cur;
+    chip.classList.toggle('on', isCur);
+    if (isCur) chip.setAttribute('aria-current', 'page');
+    else chip.removeAttribute('aria-current');
+  }
+}
+function toggleBookmark() {
+  if (!paper.item) return;
+  const cur = currentPaperPage();
+  const list = bookmarksOf(paper.item.key);
+  const had = list.includes(cur);
+  const ok = saveBookmarks(paper.item.key, had ? list.filter(n => n !== cur) : [...list, cur]);
+  if (!ok) { toast('저장하지 못했습니다'); return; }
+  haptic(8);
+  paintBookmarkUI({force: true});
+  toast(had ? T('{0}쪽 책갈피를 지웠습니다', cur) : T('{0}쪽을 책갈피했습니다', cur));
+}
+function updatePaperEta(page, pages) {
+  const eta = $('paper-eta');
+  if (!eta) return;
+  if (!(pages > 1)) { eta.hidden = true; return; }
+  const leftRatio = Math.max(0, (pages - page + 0.5) / pages);
+  const wordCount = (!paper.textPartial && paper.wordCount > 0) ? paper.wordCount : pages * 420;
+  const mins = Math.max(1, Math.round((wordCount * leftRatio) / 220));
+  eta.textContent = page >= pages ? t('마지막 쪽') : T('약 {0}분 남음', mins);
+  eta.hidden = false;
+}
+function maybeShowFinishBanner(page, pages, {fromScroll = false} = {}) {
+  const bar = $('paper-finish');
+  if (!bar) return;
+  if (!paper.item || paper.finishDismissed || paper.inkOn || !(pages >= 2) || page < pages) {
+    bar.hidden = true;
+    return;
+  }
+  if (!fromScroll) return;
+  const live = liveItem(paper.item.key) || paper.item;
+  bar.hidden = statusOf(live) === 'done';
+}
+function syncDetailIfOpen(paperKey) {
+  if (!paperKey || $('detail').hidden || $('detail-body')?.dataset?.key !== paperKey) return;
+  openDetail(paperKey);
+}
+function paintPaperMenuStatus() {
+  applyPaperPrefs();
+  const live = paper.item ? (liveItem(paper.item.key) || paper.item) : null;
+  const doneBtn = $('paper-done');
+  if (doneBtn) {
+    const isDone = !!(live && statusOf(live) === 'done');
+    doneBtn.setAttribute('aria-pressed', String(isDone));
+    doneBtn.classList.toggle('on', isDone);
+  }
+  const rateRow = $('paper-rate-row');
+  if (rateRow) {
+    const curRate = live ? ratingOf(live) : 0;
+    let btns = [...rateRow.querySelectorAll('.menu-star')];
+    if (btns.length !== 5) {
+      rateRow.textContent = '';
+      btns = [];
+      for (let n = 1; n <= 5; n++) {
+        const b = el('button', {
+          class: 'menu-star', type: 'button', 'aria-label': T('{0}점', n),
+          'aria-pressed': 'false', text: '★'
+        }, rateRow);
+        b.addEventListener('click', async () => {
+          if (!paper.item || b.disabled) return;
+          const pKey = paper.item.key;
+          const cur = liveItem(pKey) || paper.item;
+          const next = ratingOf(cur) === n ? 0 : n;
+          b.disabled = true;
+          try {
+            const res = await setRating(cur, next);
+            if (paper.item && paper.item.key === pKey) paintPaperMenuStatus();
+            render({keep: true});
+            syncDetailIfOpen(pKey);
+            if (!res || !res.held) toast(next ? T('{0}점', next) : '별점을 지웠습니다');
+          } catch (err) { toast(err.message); }
+          finally { b.disabled = false; }
+        });
+        btns.push(b);
+      }
+    }
+    btns.forEach((b, i) => {
+      const lit = (i + 1) <= curRate;
+      b.classList.toggle('on', lit);
+      b.setAttribute('aria-pressed', String(curRate === i + 1));
+    });
+  }
+}
 
 /* While there is something to say, it stands where the page would be. */
 /* The page number, shown while the pages are moving and for a moment after, so a reader with the
@@ -4849,6 +6007,19 @@ function leftPaper() {
   showMenu(false);
   setPaperInk(false);
   paper.inkUndo = [];
+  paper.inkRedo = [];
+  paper.lastZoom = 1;
+  paper.pages = 0;
+  paper.wordCount = 0;
+  paper.textPartial = false;
+  paper.prevStatus = '';
+  paper.bmSig = '';
+  paper.hasScrolled = false;
+  paper.initialReported = false;
+  paper.lastReportedPage = 0;
+  paper.finishDismissed = false;
+  if ($('paper-finish')) $('paper-finish').hidden = true;
+  if ($('paper-eta')) $('paper-eta').hidden = true;
   hideMarkBar({keep: false});
   closePaperOverlays();
   disconnectArticleObserver();
@@ -4886,6 +6057,19 @@ function leftPaper() {
 async function openPaper(item, {at = 0} = {}) {
   setPaperInk(false);
   paper.inkUndo = [];
+  paper.inkRedo = [];
+  paper.lastZoom = 1;
+  paper.pages = 0;
+  paper.wordCount = 0;
+  paper.textPartial = false;
+  paper.prevStatus = '';
+  paper.bmSig = '';
+  paper.hasScrolled = false;
+  paper.initialReported = false;
+  paper.lastReportedPage = 0;
+  paper.finishDismissed = false;
+  if ($('paper-finish')) $('paper-finish').hidden = true;
+  if ($('paper-eta')) $('paper-eta').hidden = true;
   if (paper.viewer) { paper.viewer.destroy(); paper.viewer = null; }
   if ($('paper-ink')) $('paper-ink').disabled = true;
   disconnectArticleObserver();
@@ -4929,6 +6113,7 @@ async function openPaper(item, {at = 0} = {}) {
   if (trPane) { trPane.classList.toggle('night', night); trPane.classList.toggle('sepia', sepia); }
   $('paper-night').setAttribute('aria-pressed', String(night));
   $('paper-sepia').setAttribute('aria-pressed', String(sepia));
+  applyPaperPrefs();
   const foldedBar = localStorage.getItem(KEYS.barFold) === 'on';
   $('paper-bar').classList.toggle('compact', foldedBar);
   $('paper-bar-fold').setAttribute('aria-expanded', String(!foldedBar));
@@ -4955,6 +6140,19 @@ async function openPaper(item, {at = 0} = {}) {
   if ($('paper-ink')) $('paper-ink').hidden = paper.viewMode !== 'pdf';
   setPaperInk(false);
   paper.inkUndo = [];
+  paper.inkRedo = [];
+  paper.lastZoom = 1;
+  paper.pages = 0;
+  paper.wordCount = 0;
+  paper.textPartial = false;
+  paper.prevStatus = '';
+  paper.bmSig = '';
+  paper.hasScrolled = false;
+  paper.initialReported = false;
+  paper.lastReportedPage = 0;
+  paper.finishDismissed = false;
+  if ($('paper-finish')) $('paper-finish').hidden = true;
+  if ($('paper-eta')) $('paper-eta').hidden = true;
   openSheet('paper', leftPaper);
   const msg = $('paper-msg');
   showPaperMessage(true);
@@ -4972,6 +6170,12 @@ async function openPaper(item, {at = 0} = {}) {
     readAlong(item, attachment).catch(() => {});
     loadMarks(item).catch(() => {});
     const bytes = await fileBytes(attachment, step => { waiting.textContent = step; });
+    if (bytes && bytes.byteLength && item && item.key) {
+      noteCachedPaper(item.key);
+      DB.get('file_meta', attachment.key).then(m => {
+        if (m && !m.paperKey) return DB.put('file_meta', [{...m, paperKey: item.key}]);
+      }).catch(() => {});
+    }
     waiting.textContent = '여는 중…';
     const pdfjs = await loadPdfjs();
     if ($('paper').hidden) return;
@@ -4981,9 +6185,16 @@ async function openPaper(item, {at = 0} = {}) {
       root: $('paper-view'), pdfjs,
       onPage: (n, total) => {
         paper.pages = total;
+        if (paper.initialReported && n !== paper.lastReportedPage) paper.hasScrolled = true;
+        paper.initialReported = true;
+        paper.lastReportedPage = n;
         if (paper.viewMode === 'pdf' || !$('paper-count').textContent) reportPaperPage(n, total);
       },
-      onZoom: value => { $('paper-out').disabled = value <= 1.001; },
+      onZoom: value => {
+        paper.lastZoom = value || 1;
+        $('paper-out').disabled = value <= 1.001;
+        if ($('paper-zoom-fit')) $('paper-zoom-fit').disabled = value <= 1.001;
+      },
       /* Words held: the bar comes up under them. Nothing held: it goes away again. */
       onSelect: picked => { if (picked) drawMarkBar('picked', picked); else if (paper.mode === 'picked') hideMarkBar(); },
       /* A tap on a mark already made is about that mark. */
@@ -5001,6 +6212,7 @@ async function openPaper(item, {at = 0} = {}) {
       onInk: stroke => { makeInk(stroke); }
     });
     const deferredOpen = paper.viewMode === 'read';
+    if (typeof paper.viewer.setHideLineNumbers === 'function') paper.viewer.setHideLineNumbers(lineNumsHidden());
     await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: deferredOpen});   // pdf.js takes the buffer over; the kept copy must survive
     paper.bytes = bytes;
     if ($('paper-ink')) $('paper-ink').disabled = false;
@@ -5026,7 +6238,8 @@ async function openPaper(item, {at = 0} = {}) {
 
 function reportPaperPage(n, total) {
   const page = Math.max(1, Math.round(Number(n) || 1));
-  const pages = Math.max(page, Math.round(Number(total) || paper.pages || 0));
+  const known = Math.round(Number(total) || paper.pages || 0);
+  const pages = known > 0 ? Math.max(page, known) : 0;
   if (pages) paper.pages = pages;
   const label = pages ? `${page} / ${pages}` : `${page}`;
   $('paper-count').textContent = label;
@@ -5035,7 +6248,15 @@ function reportPaperPage(n, total) {
   const slider = $('paper-slider');
   if (pages) slider.max = String(pages);
   slider.value = String(page);
+  const jumpNum = $('paper-jump-num');
+  if (jumpNum) {
+    if (pages) jumpNum.max = String(pages);
+    if (document.activeElement !== jumpNum) jumpNum.value = String(page);
+  }
   $('paper-jump-at').textContent = label;
+  paintBookmarkUI();
+  updatePaperEta(page, pages);
+  maybeShowFinishBanner(page, pages, {fromScroll: !!(paper.hasScrolled && !paper.jumpOrigin && !paper.jumpSettling)});
   if (paper.item) {
     localStorage.setItem(KEYS.page + paper.item.key, String(page));
     if (pages) localStorage.setItem(KEYS.of + paper.item.key, String(pages));
@@ -5058,14 +6279,18 @@ async function readAlong(item, attachment) {
   for (const id of ['paper-prev', 'paper-play', 'paper-next']) $(id).hidden = false;
   const engine = speechEngine(window);
   if (!engine.available() || !attachment) return;
-  let text = '';
-  try { ({text} = await bodyToRead(item)); } catch (_) { sayNoVoice(true); return; }
+  let text = '', onlyAbstract = false;
+  try { ({text, onlyAbstract} = await bodyToRead(item)); } catch (_) { sayNoVoice(true); return; }
   if ($('paper').hidden || paper.item !== item) return;
   void attachment;
 
   listen.paper = readable(text, {title: displayTitleOf(item)});
   listen.list = readingUnits(listen.paper, {captions: false});
   paper.text = readingUnits(listen.paper, {captions: true});   // captions included: a figure is worth finding
+  paper.textPartial = !!onlyAbstract;
+  paper.wordCount = paper.text.reduce((acc, u) => acc + String(u.text || '').split(/\s+/).filter(Boolean).length, 0);
+  if (paper.pages > 1) updatePaperEta(currentPaperPage(), paper.pages);
+  if ($('paper-finder') && !$('paper-finder').hidden && $('paper-q').value) findInPaper($('paper-q').value);
   if (!paper.articlePages) {
     if (!paper.guide) paper.guide = extractPaperGuide([], {readablePaper: listen.paper});
     paper.article = buildArticle([], {
@@ -5198,6 +6423,7 @@ function jumpToFindHit(index) {
 
 /* Finding a word in the paper without a text layer: the sentences Zotero indexed each know which
    page they came from, so a match is a page to turn to. */
+const findNeedleOf = q => repairLigatures(String(q || '')).trim().toLowerCase();
 function findInPaper(query) {
   const list = $('paper-found');
   list.textContent = '';
@@ -5207,7 +6433,7 @@ function findInPaper(query) {
   for (const id of ['paper-find-prev', 'paper-find-next']) { const b = $(id); if (b) b.hidden = true; }
   paper.finds = [];
   paper.findAt = -1;
-  const needle = repairLigatures(String(query || '')).trim().toLowerCase();
+  const needle = findNeedleOf(query);
   paper.findNeedle = needle;
   const artBlocks = [];
   if (paper.article) {
@@ -5218,7 +6444,8 @@ function findInPaper(query) {
   }
   const source = (paper.viewMode === 'read' && artBlocks.length)
     ? artBlocks : (paper.text.length ? paper.text : artBlocks);
-  if (needle.length < 2) { $('paper-hits').textContent = source.length ? '' : '본문 색인이 없습니다'; return; }
+  if (!source.length) { $('paper-hits').textContent = t('본문 색인이 없습니다'); return; }
+  if (needle.length < 2) { $('paper-hits').textContent = ''; return; }
   const hits = [];
   for (const unit of source) {
     const at = unit.text.toLowerCase().indexOf(needle);
@@ -5227,7 +6454,7 @@ function findInPaper(query) {
     if (hits.length >= 80) break;
   }
   paper.finds = hits;
-  $('paper-hits').textContent = hits.length ? `${hits.length}${hits.length >= 80 ? '+' : ''}곳` : '없음';
+  $('paper-hits').textContent = hits.length ? T('{0}곳', `${hits.length}${hits.length >= 80 ? '+' : ''}`) : t('없음');
   hits.forEach((hit, idx) => {
     const row = el('button', {class: 'found', type: 'button'}, list);
     el('span', {class: 'muted small page', text: T('{0}쪽', hit.page)}, row);
@@ -5683,11 +6910,16 @@ function readArticleSelection() {
    selection, which is also the gesture that collapses one: iOS may report the selection gone
    before the button's click has been delivered. Holding what was selected means the press does
    what it looks like it does either way. It is forgotten when the screen or the paper changes. */
+let markTrAbort = null;
 function hideMarkBar({keep = true} = {}) {
+  if (markTrAbort) { try { markTrAbort.abort(); } catch (_) {} markTrAbort = null; }
   paper.mode = '';
   if (!keep) { paper.picked = null; paper.tapped = null; }
   const bar = $('paper-mark');
-  if (!bar || bar.hidden) return;
+  if (!bar) return;
+  if (floating && floating.anchor && bar.contains(floating.anchor)) closeFloat();
+  delete bar.dataset.tr;
+  if (bar.hidden) return;
   bar.hidden = true;
   bar.textContent = '';
 }
@@ -5748,6 +6980,13 @@ export async function saveMarkComment(key, comment) {
 function drawMarkBar(mode, info) {
   const bar = $('paper-mark');
   if (!bar) return;
+  if (mode === 'picked' && !bar.hidden && paper.mode === 'picked' && paper.picked
+      && bar.dataset.tr && clean(info && info.text) === clean(paper.picked.text)) {
+    return;
+  }
+  if (markTrAbort) { try { markTrAbort.abort(); } catch (_) {} markTrAbort = null; }
+  if (floating && floating.anchor && bar.contains(floating.anchor)) closeFloat();
+  delete bar.dataset.tr;
   paper.mode = mode;
   paper.picked = (mode === 'picked' || mode === 'para') ? info : null;
   paper.tapped = mode === 'made' ? info : null;
@@ -5820,6 +7059,59 @@ function drawMarkBar(mode, info) {
     }
     const copy = el('button', {class: 'pill quiet', type: 'button', text: '복사'}, tools);
     copy.addEventListener('click', () => copyPicked());
+    const placeBar = () => {
+      const nextPut = barPlace({
+        at: info.at || {},
+        bar: {width: bar.offsetWidth, height: bar.offsetHeight},
+        room: {width: window.innerWidth, height: window.innerHeight}
+      });
+      bar.style.left = `${nextPut.left}px`;
+      bar.style.top = `${nextPut.top}px`;
+    };
+    const trPick = el('button', {class: 'pill quiet', type: 'button', text: '번역'}, tools);
+    trPick.addEventListener('click', async () => {
+      const snip = Array.from(clean(info.text)).slice(0, 1500).join('');
+      if (!snip) return;
+      if (markTrAbort) { try { markTrAbort.abort(); } catch (_) {} }
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      markTrAbort = ctrl;
+      bar.dataset.tr = '1';
+      let outBox = bar.querySelector('.mark-tr-out');
+      if (!outBox) {
+        outBox = el('p', {class: 'mark-tr-out', role: 'status', 'aria-live': 'polite', text: '번역 중…'});
+        bar.insertBefore(outBox, tools);
+      } else {
+        outBox.textContent = t('번역 중…');
+      }
+      placeBar();
+      trPick.disabled = true;
+      try {
+        const target = detectTargetLang(snip);
+        const apiKey = localStorage.getItem(KEYS.trKey) || '';
+        const res = await translateText(snip, {target, apiKey, signal: ctrl ? ctrl.signal : undefined});
+        if (!outBox.isConnected || paper.picked !== info) return;
+        outBox.textContent = clean(res && res.text) || t('번역하지 못했습니다');
+      } catch (err) {
+        if ((err && err.name === 'AbortError') || !outBox.isConnected || paper.picked !== info) return;
+        outBox.textContent = (err && err.message && /[가-힣]/.test(err.message)) ? err.message : t('번역하지 못했습니다');
+      } finally {
+        if (markTrAbort === ctrl) markTrAbort = null;
+        if (outBox.isConnected && paper.picked === info && !bar.hidden) {
+          trPick.disabled = false;
+          placeBar();
+        }
+      }
+    });
+    const lookup = el('button', {class: 'pill quiet', type: 'button', text: '검색'}, tools);
+    lookup.addEventListener('click', () => {
+      const q = Array.from(clean(info.text)).slice(0, 120).join('');
+      if (!q) return;
+      floatMenu(lookup, [
+        {id: 'lk-scholar', label: 'Google Scholar', run: () => window.open(`https://scholar.google.com/scholar?q=${encodeURIComponent(q)}`, '_blank', 'noopener')},
+        {id: 'lk-pubmed', label: 'PubMed', run: () => window.open(`https://pubmed.ncbi.nlm.nih.gov/?term=${encodeURIComponent(q)}`, '_blank', 'noopener')},
+        {id: 'lk-wiki', label: 'Wikipedia', run: () => window.open(`https://en.wikipedia.org/w/index.php?search=${encodeURIComponent(q)}`, '_blank', 'noopener')}
+      ]);
+    });
     const memo = el('button', {class: 'pill quiet', type: 'button', text: '메모'}, tools);
     memo.addEventListener('click', () => {
       const snap = (paper.viewMode === 'pdf' && paper.viewer && paper.viewer.selection()) || {...info};
@@ -5923,20 +7215,24 @@ export async function sendInk({attachment, paths = [], colour = DEFAULT_COLOUR, 
   }
 }
 
+const INK_HILITE_WIDTH = 10;
 const inkColour = () => {
   const held = localStorage.getItem(KEYS.inkColour);
   return isColour(held) ? held : '#ff6666';
 };
 const inkWidth = () => {
   const held = Number(localStorage.getItem(KEYS.inkWidth));
+  if (held === INK_HILITE_WIDTH) return INK_HILITE_WIDTH;
   return INK_WIDTHS.includes(held) ? held : DEFAULT_INK_WIDTH;
 };
+const inkTopPos = () => localStorage.getItem(KEYS.inkPos) === 'top';
 
 function paintInkBar() {
   const bar = $('paper-ink-bar');
   if (!bar) return;
   bar.textContent = '';
   bar.hidden = !paper.inkOn;
+  bar.classList.toggle('top-pos', inkTopPos());
   if (!paper.inkOn) return;
   const nowColour = inkColour();
   const nowWidth = inkWidth();
@@ -5955,14 +7251,14 @@ function paintInkBar() {
     });
   }
   const widths = el('div', {class: 'ink-widths', role: 'group', 'aria-label': t('펜 굵기')}, bar);
-  const wLabels = [t('가는 펜'), t('보통 펜'), t('굵은 펜')];
-  INK_WIDTHS.forEach((w, idx) => {
+  const wLabels = [t('가는 펜'), t('보통 펜'), t('굵은 펜'), t('형광펜 브러시')];
+  [...INK_WIDTHS, INK_HILITE_WIDTH].forEach((w, idx) => {
     const on = Math.abs(w - nowWidth) < 0.05;
     const btn = el('button', {
       class: `ink-w${on ? ' on' : ''}`, type: 'button',
       'aria-pressed': String(on), 'aria-label': wLabels[idx] || String(w)
     }, widths);
-    el('i', {style: `--w:${Math.round(w * 2 + 2)}px`, 'aria-hidden': 'true'}, btn);
+    el('i', {style: `--w:${Math.min(18, Math.round(w * 2 + 2))}px`, 'aria-hidden': 'true'}, btn);
     btn.addEventListener('click', () => {
       localStorage.setItem(KEYS.inkWidth, String(w));
       if (paper.viewer) paper.viewer.setDrawMode({on: true, colour: inkColour(), width: w});
@@ -5972,6 +7268,20 @@ function paintInkBar() {
   const undo = el('button', {class: 'pill quiet', type: 'button', text: '실행 취소'}, bar);
   undo.disabled = !paper.inkUndo.length;
   undo.addEventListener('click', () => { undoLastInk(); });
+  const redo = el('button', {class: 'pill quiet', type: 'button', text: '다시 실행'}, bar);
+  redo.disabled = !(paper.inkRedo && paper.inkRedo.length);
+  redo.addEventListener('click', () => { redoLastInk(); });
+  const posBtn = el('button', {
+    class: 'pill quiet', type: 'button', 'data-ink-pos': '1',
+    'aria-label': inkTopPos() ? t('도구 막대 아래로') : t('도구 막대 위로'),
+    text: inkTopPos() ? '아래로' : '위로'
+  }, bar);
+  posBtn.addEventListener('click', () => {
+    localStorage.setItem(KEYS.inkPos, inkTopPos() ? 'bottom' : 'top');
+    paintInkBar();
+    const rebuilt = bar.querySelector('[data-ink-pos]');
+    if (rebuilt && typeof rebuilt.focus === 'function') try { rebuilt.focus(); } catch (_) {}
+  });
   const done = el('button', {class: 'pill on', type: 'button', text: '완료'}, bar);
   done.addEventListener('click', () => setPaperInk(false));
 }
@@ -5985,6 +7295,8 @@ function setPaperInk(on) {
     btn.setAttribute('aria-pressed', String(next));
   }
   if (next) {
+    $('paper').classList.remove('bare');
+    if ($('paper-finish')) $('paper-finish').hidden = true;
     hideMarkBar({keep: false});
     if (paper.viewer) paper.viewer.clearSelection();
   }
@@ -5995,7 +7307,7 @@ function setPaperInk(on) {
 }
 
 async function makeInk(stroke) {
-  if (!stroke || !paper.attachment) return;
+  if (!stroke || !paper.attachment) return false;
   const attKey = paper.attachment.key;
   const colour = stroke.colour || inkColour();
   const width = stroke.width || inkWidth();
@@ -6006,11 +7318,12 @@ async function makeInk(stroke) {
       pageIndex: stroke.pageIndex, pageLabel: stroke.pageLabel,
       paths: stroke.paths, pageHeight: stroke.pageHeight
     });
-  } catch (_) { return; }
+  } catch (_) { return false; }
   const tempItem = asItem(body);
   paper.localMarks = [...paper.localMarks, tempItem];
-  const entry = {key: '', tempItem, version: 0, cancelled: false};
+  const entry = {key: '', tempItem, version: 0, cancelled: false, stroke: {...stroke, colour, width}};
   paper.inkUndo.push(entry);
+  if (!stroke._fromRedo) paper.inkRedo = [];
   syncPaperMarks();
   paintInkBar();
   try {
@@ -6022,9 +7335,9 @@ async function makeInk(stroke) {
     if (entry.cancelled) {
       if (saved && saved.key) clearMark({key: saved.key, version: saved.version || 0}).catch(() => {});
       else if (held && queueId) await dropQueued(row => row.id === queueId);
-      return;
+      return true;
     }
-    if (!paper.attachment || paper.attachment.key !== attKey) return;
+    if (!paper.attachment || paper.attachment.key !== attKey) return true;
     if (saved) {
       paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
       entry.key = saved.key || '';
@@ -6033,14 +7346,16 @@ async function makeInk(stroke) {
     } else if (held && queueId) {
       tempItem._queueId = queueId;
     }
+    return true;
   } catch (error) {
-    if (entry.cancelled) return;
+    if (entry.cancelled) return false;
     paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
     paper.inkUndo = paper.inkUndo.filter(e => e !== entry);
     unpaintMark();
     paintInkBar();
     if (error.status === 403) showKeyTrouble();
     toast(error.message);
+    return false;
   }
 }
 
@@ -6048,6 +7363,7 @@ async function undoLastInk() {
   const entry = paper.inkUndo.pop();
   if (!entry) return;
   entry.cancelled = true;
+  if (entry.stroke) paper.inkRedo.push(entry.stroke);
   paintInkBar();
   if (entry.key) {
     const held = paper.marks.find(row => row.key === entry.key);
@@ -6058,6 +7374,10 @@ async function undoLastInk() {
       toast(kept ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '필기를 지웠습니다');
     } catch (error) {
       if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
+      entry.cancelled = false;
+      paper.inkRedo = paper.inkRedo.filter(s => s !== entry.stroke);
+      paper.inkUndo.push(entry);
+      paintInkBar();
       toast(error.message);
     }
     return;
@@ -6068,6 +7388,17 @@ async function undoLastInk() {
   }
   unpaintMark();
   toast('필기를 지웠습니다');
+}
+
+async function redoLastInk() {
+  const stroke = (paper.inkRedo || []).pop();
+  if (!stroke) return;
+  paintInkBar();
+  const ok = await makeInk({...stroke, _fromRedo: true});
+  if (!ok) {
+    paper.inkRedo.push(stroke);
+    paintInkBar();
+  }
 }
 
 /* A mark made. It is drawn before the server has answered — a highlight that appears a second
@@ -6263,6 +7594,9 @@ function applyPaperViewMode(nextMode, {save = true, syncPage = true} = {}) {
       toast('글자를 길게 누르면 줄을 그을 수 있습니다');
     }
   }
+  if ($('paper-finder') && !$('paper-finder').hidden && $('paper-q').value) {
+    findInPaper($('paper-q').value);
+  }
   if (paper.trOpen) {
     paper.trLayout = normalizeSplitLayout(paper.trLayout, {wide: (window.innerWidth || 0) >= 720, allowInline: target === 'read'});
     applyTrLayout();
@@ -6454,12 +7788,17 @@ function updateArticleProgress(host) {
   if (!bar || !host) return;
   const max = Math.max(1, (host.scrollHeight || 0) - (host.clientHeight || 0));
   const pct = Math.max(0, Math.min(1, (host.scrollTop || 0) / max));
+  if (pct > 0.04) paper.hasScrolled = true;
   bar.style.setProperty('--art-pct', pct.toFixed(4));
   const mins = paper.article && paper.article.meta && paper.article.meta.minutes;
   if (mins > 1 && pct > 0.04 && pct < 0.98) {
     const leftMin = Math.max(1, Math.round(mins * (1 - pct)));
     const pageLabel = $('paper-count') ? $('paper-count').textContent : '';
     if ($('paper-now') && pageLabel) $('paper-now').textContent = `${pageLabel} · ${T('약 {0}분 남음', leftMin)}`;
+  }
+  if (pct >= 0.98 && max > 120) {
+    const knownPages = paper.pages || (paper.article && paper.article.meta && paper.article.meta.pages) || 0;
+    if (knownPages >= 2) maybeShowFinishBanner(knownPages, knownPages, {fromScroll: true});
   }
   if (paper.item && max > 120) {
     clearTimeout(paper.scrollSaveTimer);
@@ -6587,6 +7926,29 @@ function appendRichParagraph(text, parent, page, blockId = '', trId = '') {
   return p;
 }
 
+function renderCaption(node, text, label = '') {
+  if (!node) return;
+  const s = String(text || '');
+  if (!s) { node.textContent = ''; return; }
+  const runs = parseCaptionRuns(s, {label});
+  if (!runs.length || runs.every(r => r.kind === 'text')) { node.textContent = s; return; }
+  const frag = document.createDocumentFragment();
+  for (const r of runs) {
+    if (!r || !r.text) continue;
+    if (r.kind === 'title' || r.kind === 'panel') {
+      const strong = document.createElement('strong');
+      if (r.kind === 'title') strong.className = 'cap-title';
+      else strong.className = 'cap-panel';
+      strong.textContent = r.text;
+      frag.appendChild(strong);
+    } else {
+      frag.appendChild(document.createTextNode(r.text));
+    }
+  }
+  if (typeof node.replaceChildren === 'function') node.replaceChildren(frag);
+  else { node.textContent = ''; node.appendChild(frag); }
+}
+
 function renderInlineFigureCard(fig, parent) {
   const card = el('figure', {class: 'art-fig', 'data-page': String(fig.page || 1)}, parent);
   const head = el('div', {class: 'art-fig-head'}, card);
@@ -6607,7 +7969,8 @@ function renderInlineFigureCard(fig, parent) {
     canvas.addEventListener('click', () => openLightbox(fig));
   }
   if (fig.text) {
-    const cap = el('figcaption', {class: 'art-fig-cap', text: fig.text}, card);
+    const cap = el('figcaption', {class: 'art-fig-cap'}, card);
+    renderCaption(cap, fig.text, fig.label || '');
     const toggleCap = () => {
       const open = cap.classList.toggle('art-cap-open');
       if (moreBtn) moreBtn.textContent = open ? t('접기') : t('더 보기');
@@ -7037,8 +8400,84 @@ function applyTrLayout() {
   resizeViewerSoon();
 }
 
+export function buildTranslationNoteHtml(title, target, blocks, map) {
+  const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]);
+  const langTag = String(target || 'ko').toUpperCase();
+  const out = [`<h1>${esc(title || 'Paper')} (${langTag})</h1>`];
+  let curSection = '';
+  let lastEmitted = '';
+  for (const b of blocks || []) {
+    if (b.heading) curSection = b.heading;
+    const tr = map && map.get(b.hash);
+    if (!tr) continue;
+    const page = b.page || 1;
+    const secHeading = b.heading || curSection;
+    const marker = `${secHeading}::${page}`;
+    if (marker !== lastEmitted) {
+      lastEmitted = marker;
+      out.push(secHeading ? `<h2>${esc(secHeading)} (p. ${page})</h2>` : `<h2>(p. ${page})</h2>`);
+    }
+    out.push(`<p>${esc(b.text)}</p>`);
+    out.push(`<blockquote><p>${esc(tr)}</p></blockquote>`);
+  }
+  return out.length > 1 ? out.join('\n') : '';
+}
+
+async function saveTranslationToZotero() {
+  if (!paper.item) return;
+  const item = paper.item;
+  const target = paper.trTarget;
+  const html = buildTranslationNoteHtml(displayTitleOf(item), target, paper.trBlocks, paper.trMap);
+  if (!html) { toast('저장할 번역이 없습니다'); return; }
+  const savedCount = paper.trBlocks.reduce((n, b) => n + (paper.trMap.has(b.hash) ? 1 : 0), 0);
+  const btn = $('paper-tr-save');
+  if (btn) btn.disabled = true;
+  try {
+    const existing = TRANSLATIONS.get(item.key);
+    let noteKey = existing && existing.key && existing.target === target ? existing.key : '';
+    if (noteKey) {
+      try {
+        const curRes = await api(`/items/${noteKey}`);
+        const curJson = await curRes.json();
+        await api(`/items/${noteKey}`, {
+          method: 'PATCH',
+          body: {note: html},
+          headers: {'If-Unmodified-Since-Version': String(curJson.version || 0)}
+        });
+      } catch (e) {
+        if (e && e.status === 404) noteKey = '';
+        else throw e;
+      }
+    }
+    if (!noteKey) {
+      const res = await api('/items', {
+        method: 'POST',
+        headers: {'Zotero-Write-Token': writeTokenFor()},
+        body: [{itemType: 'note', parentItem: item.key, note: html, tags: []}]
+      });
+      const json = await res.json();
+      const failed = json.failed && Object.values(json.failed)[0];
+      if (failed) throw new Error(t('번역 노트를 저장하지 못했습니다'));
+      const created = json.successful && Object.values(json.successful)[0];
+      noteKey = (created && created.key) || '';
+    }
+    TRANSLATIONS.set(item.key, {key: noteKey, html, target});
+    if (paper.item === item && paper.trTarget === target) {
+      paper.trSource = 'zotero';
+      paper.trSavedCount = savedCount;
+      updateTrStatus();
+    }
+    toast('Zotero 번역 노트로 저장했습니다');
+  } catch (err) {
+    toast((err && err.message && /[가-힣]/.test(err.message)) ? err.message : '번역 노트를 저장하지 못했습니다');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function updateTrStatus() {
   const statusEl = $('paper-tr-status'), allBtn = $('paper-tr-all');
+  const langBtn = $('paper-tr-lang'), saveBtn = $('paper-tr-save'), prog = $('paper-tr-progress');
   const total = paper.trBlocks.length;
   const done = paper.trBlocks.reduce((n, b) => n + (paper.trMap.has(b.hash) ? 1 : 0), 0);
   if (statusEl) {
@@ -7051,6 +8490,20 @@ function updateTrStatus() {
   if (allBtn) {
     allBtn.hidden = total === 0 || (done >= total && !paper.trAllBusy);
     allBtn.textContent = paper.trAllBusy ? t('중지') : t('전체 번역');
+  }
+  if (langBtn) {
+    const lbl = paper.trTarget === 'en' ? 'EN' : '한국어';
+    langBtn.textContent = lbl;
+    langBtn.setAttribute('aria-label', `${t('번역 언어')}: ${lbl}`);
+  }
+  if (saveBtn) {
+    const hasUnsaved = paper.trSource !== 'zotero' || done > (paper.trSavedCount || 0);
+    saveBtn.hidden = !(done > 0 && paper.item && hasUnsaved && !paper.trAllBusy);
+  }
+  if (prog) {
+    const showProg = total > 0 && (paper.trAllBusy || (done > 0 && done < total));
+    prog.hidden = !showProg;
+    if (showProg) prog.style.setProperty('--tr-pct', String(Math.max(0.03, Math.min(1, done / total))));
   }
 }
 
@@ -7111,22 +8564,24 @@ function updateTrBlockUI(block) {
   updateTrStatus();
 }
 
-async function translateBlockById(id, {force = false, signal = undefined} = {}) {
+async function translateBlockById(id, {force = false, replace = false, signal = undefined} = {}) {
   const block = paper.trBlocks.find(b => b.id === id);
   if (!block) return 'skipped';
-  if (!force && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return 'skipped'; }
+  if (!force && !replace && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return 'skipped'; }
   if (paper.trPending.has(block.hash)) return 'skipped';
   const ownerKey = paper.item && paper.item.key;
+  const target = paper.trTarget;
+  const prevText = replace ? paper.trMap.get(block.hash) : '';
   paper.trPending.add(block.hash);
   paper.trFailed.delete(block.hash);
-  updateTrBlockUI(block);
+  if (!replace) updateTrBlockUI(block);
   try {
     const res = await translateText(block.text, {
-      target: paper.trTarget,
+      target,
       apiKey: localStorage.getItem(KEYS.trKey) || '',
       signal
     });
-    if (!paper.item || paper.item.key !== ownerKey) return 'skipped';
+    if (!paper.item || paper.item.key !== ownerKey || paper.trTarget !== target) return 'skipped';
     paper.trPending.delete(block.hash);
     if (res && res.keyAuthError && !paper.trKeyWarned) {
       paper.trKeyWarned = true;
@@ -7139,14 +8594,16 @@ async function translateBlockById(id, {force = false, signal = undefined} = {}) 
       scheduleSaveTrCache();
       return true;
     }
-    paper.trFailed.add(block.hash);
+    if (!prevText) paper.trFailed.add(block.hash);
+    else toast('번역하지 못했습니다');
     updateTrBlockUI(block);
     return false;
   } catch (err) {
     paper.trPending.delete(block.hash);
     if (err && err.name === 'AbortError') { updateTrBlockUI(block); return 'skipped'; }
-    if (!paper.item || paper.item.key !== ownerKey) return 'skipped';
-    paper.trFailed.add(block.hash);
+    if (!paper.item || paper.item.key !== ownerKey || paper.trTarget !== target) return 'skipped';
+    if (!prevText) paper.trFailed.add(block.hash);
+    else toast('번역하지 못했습니다');
     updateTrBlockUI(block);
     if (err && err.status === 429) return 'rate_limited';
     return false;
@@ -7279,6 +8736,7 @@ function paintInlineTranslations() {
   updateTrStatus();
 }
 
+let heldTrBlock = () => false;
 function renderPaperTranslation({focusId = ''} = {}) {
   const body = $('paper-tr-body');
   if (!body || !paper.trOpen) return;
@@ -7307,6 +8765,7 @@ function renderPaperTranslation({focusId = ''} = {}) {
     if (paper.trActiveId === block.id) card.classList.add('active');
     paintTrNodeState(card, block);
     card.addEventListener('click', () => {
+      if (heldTrBlock()) return;
       paper.trSyncLock = Date.now() + 550;
       if (!paper.trMap.has(block.hash)) translateBlockById(block.id, {force: true});
       syncTrToBlock(block.id, {scrollPane: false});
@@ -7331,9 +8790,13 @@ function renderPaperTranslation({focusId = ''} = {}) {
 
 function applySavedPairsToBlocks(pairs) {
   if (!pairs || !pairs.length || !paper.trBlocks.length) return;
+  const sample = pairs.slice(0, 6).map(p => (p && p.tr) || '').join(' ');
+  const looksKorean = /[\uAC00-\uD7A3]/.test(sample);
+  if ((paper.trTarget === 'en' && looksKorean) || (paper.trTarget === 'ko' && sample.length > 20 && !looksKorean)) return;
   const matched = matchSavedTranslation(paper.trBlocks, pairs);
   if (matched.size) {
     paper.trSource = 'zotero';
+    paper.trSavedCount = matched.size;
     for (const [blockId, txt] of matched) {
       const blk = paper.trBlocks.find(b => b.id === blockId);
       if (blk && txt) paper.trMap.set(blk.hash, txt);
@@ -7348,7 +8811,9 @@ async function loadSavedTranslationsForPaper() {
   const picks = total <= 6
     ? paper.trBlocks
     : [0, 1, Math.floor(total * 0.35), Math.floor(total * 0.55), Math.floor(total * 0.75), total - 1].map(i => paper.trBlocks[i]);
-  paper.trTarget = detectTargetLang(picks.map(b => b.text).join(' '));
+  const manualLang = paper.item ? localStorage.getItem(KEYS.trLang + paper.item.key) : '';
+  paper.trTarget = (manualLang === 'ko' || manualLang === 'en')
+    ? manualLang : detectTargetLang(picks.map(b => b.text).join(' '));
   const cacheKey = `${paper.item.key}:${paper.trTarget}`;
   if (paper.trLoadedKey === cacheKey) {
     // Re-match stored Zotero translation pairs if blocks rebuilt (e.g. raw PDF pages -> mobile article).
@@ -7415,7 +8880,7 @@ function togglePaperNav(force) {
   $('paper-guide').setAttribute('aria-expanded', String(open));
   if (open) {
     $('paper-cite').hidden = true;
-    $('paper-finder').hidden = true;
+    closeFinder();
     $('paper-jump').hidden = true;
     showMenu(false);
     buildNavTabs();
@@ -7528,10 +8993,14 @@ function buildNavTabs(filteredCounts = null) {
   const bar = $('paper-nav-tabs');
   if (!bar) return;
   const g = paper.guide || {};
+  const markCount = allPaperMarks().length;
+  const tabsList = markCount > 0 ? [...NAV_TABS, ['marks', '주석']] : NAV_TABS;
+  if (paper.navTab === 'marks' && markCount === 0) paper.navTab = 'figs';
   const counts = {
     figs: (g.figures || []).length,
     refs: (g.references || []).length,
-    outline: (g.outline || []).length
+    outline: (g.outline || []).length,
+    marks: markCount
   };
   const labelFor = (id, label) => {
     const total = counts[id];
@@ -7539,8 +9008,8 @@ function buildNavTabs(filteredCounts = null) {
     return total > 0 ? `${t(label)} (${shownCount})` : t(label);
   };
   const existing = [...bar.querySelectorAll('button[role="tab"]')];
-  if (existing.length === NAV_TABS.length) {
-    NAV_TABS.forEach(([id, label], idx) => {
+  if (existing.length === tabsList.length) {
+    tabsList.forEach(([id, label], idx) => {
       existing[idx].textContent = labelFor(id, label);
       existing[idx].setAttribute('aria-selected', String(paper.navTab === id));
     });
@@ -7548,7 +9017,7 @@ function buildNavTabs(filteredCounts = null) {
     return;
   }
   bar.textContent = '';
-  for (const [id, label] of NAV_TABS) {
+  for (const [id, label] of tabsList) {
     const btn = el('button', {type: 'button', role: 'tab', 'aria-selected': String(paper.navTab === id), text: labelFor(id, label)}, bar);
     btn.addEventListener('click', () => {
       if (paper.navTab !== id) {
@@ -7607,7 +9076,10 @@ function renderPaperNav() {
         if (fig.mentionPages && fig.mentionPages.length) {
           el('span', {class: 'muted small', text: T('언급 {0}쪽', fig.mentionPages[0])}, meta);
         }
-        if (fig.text) el('p', {class: 'nav-cap', text: fig.text}, card);
+        if (fig.text) {
+          const cap = el('p', {class: 'nav-cap'}, card);
+          renderCaption(cap, fig.text, fig.label || '');
+        }
         const acts = el('div', {class: 'nav-acts'}, card);
         const isPinned = paper.pins.some(p => p.id === fig.id);
         const pinLabel = isPinned ? '고정 해제' : '고정';
@@ -7653,6 +9125,31 @@ function renderPaperNav() {
     }
     if (!shown.length) { el('p', {class: 'muted small', text: '일치하는 항목이 없습니다'}, body); return; }
     for (const ref of shown) renderRefCard(ref, body, {inNav: true});
+    return;
+  }
+
+  if (paper.navTab === 'marks') {
+    const placed = allPaperMarks().map(({row: mark}) => ({mark, place: markPlace(mark)}))
+      .sort((a, b) => String(a.mark.data.annotationSortIndex || '').localeCompare(String(b.mark.data.annotationSortIndex || '')));
+    const shown = q ? placed.filter(({mark}) => `${mark.data.annotationText || ''} ${mark.data.annotationComment || ''}`.toLowerCase().includes(q)) : placed;
+    if (q) buildNavTabs({shown: shown.length});
+    if (!shown.length) { el('p', {class: 'muted small', text: '일치하는 항목이 없습니다'}, body); return; }
+    for (const {mark, place} of shown.slice(0, 200)) {
+      const line = el('button', {class: 'mark-row', type: 'button'}, body);
+      el('span', {class: 'swatch', style: `background:${mark.data.annotationColor || 'var(--warm)'}`}, line);
+      const text = el('span', {class: 'mark-text'}, line);
+      const quote = clean(mark.data.annotationText || '');
+      const comment = clean(mark.data.annotationComment || '');
+      const fallback = mark.data.annotationType === 'ink' ? t('(필기 주석)') : t('(그림 주석)');
+      el('span', {text: quote || comment || fallback}, text);
+      if (quote && comment) el('span', {class: 'mark-comment', text: comment}, text);
+      const pg = place ? place.page : Number(mark.data.annotationPageLabel) || 1;
+      el('span', {class: 'muted small', text: T('{0}쪽', pg)}, line);
+      line.addEventListener('click', () => {
+        gotoPaperPage(pg, {preferPdf: mark.data.annotationType === 'ink'});
+        if (window.innerWidth < 860) togglePaperNav(false);
+      });
+    }
     return;
   }
 
@@ -7841,7 +9338,7 @@ function renderPinnedFigure() {
   $('paper-pin-label').textContent = fig.label;
   $('paper-pin-page').textContent = T('{0}쪽', fig.page);
   const cap = $('paper-pin-cap');
-  cap.textContent = fig.text || '';
+  renderCaption(cap, fig.text || '', fig.label || '');
   cap.hidden = !fig.text;
   const tabs = $('paper-pin-tabs');
   tabs.textContent = '';
@@ -7905,6 +9402,19 @@ function closeLightbox() {
   if (card) card.style.transform = '';
   paper.lbFig = null;
   paper.lbZoom = 1;
+  paper.lbReady = false;
+  syncActiveFigureUI();
+  const ret = paper.lbReturnFocus;
+  paper.lbReturnFocus = null;
+  if (ret && ret.isConnected && typeof ret.focus === 'function') try { ret.focus(); } catch (_) {}
+}
+
+function setLightboxFigure(fig) {
+  if (!fig) return;
+  paper.lbFig = fig;
+  paper.lbZoom = 1;
+  paper.lbCapExpanded = false;
+  renderLightbox();
   syncActiveFigureUI();
 }
 
@@ -7915,6 +9425,7 @@ function openLightbox(fig) {
     closeLightbox();
     return;
   }
+  paper.lbReturnFocus = document.activeElement || null;
   paper.lbFig = fig;
   paper.lbZoom = 1;
   paper.lbCapExpanded = false;
@@ -7926,6 +9437,8 @@ function openLightbox(fig) {
   lb.hidden = false;
   renderLightbox();
   syncActiveFigureUI();
+  const closeBtn = $('paper-lb-close');
+  if (closeBtn && typeof closeBtn.focus === 'function') try { closeBtn.focus(); } catch (_) {}
 }
 
 function syncLightboxCaption() {
@@ -7935,7 +9448,7 @@ function syncLightboxCaption() {
   const copyBtn = $('paper-lb-copy');
   if (!cap) return;
   const text = (fig && fig.text) || '';
-  cap.textContent = text;
+  renderCaption(cap, text, (fig && fig.label) || '');
   cap.hidden = !text;
   if (copyBtn) copyBtn.hidden = !text;
   const zoomed = (paper.lbZoom || 1) > 1.05;
@@ -7970,9 +9483,7 @@ function renderLightbox() {
           class: `lb-fig-chip${item.id === fig.id ? ' on' : ''}`, type: 'button',
           text: shortFigLabel(item)
         }, figsBar);
-        chip.addEventListener('click', () => {
-          paper.lbFig = item; paper.lbZoom = 1; paper.lbCapExpanded = false; renderLightbox(); syncActiveFigureUI();
-        });
+        chip.addEventListener('click', () => setLightboxFigure(item));
       }
     }
   }
@@ -7993,12 +9504,17 @@ function renderLightbox() {
     shareBtn.hidden = !canShareFiles;
     shareBtn.disabled = true;
   }
+  const saveBtn = $('paper-lb-save');
+  if (saveBtn) saveBtn.disabled = true;
+  paper.lbReady = false;
   const token = ++paper.lbRenderToken;
   if (paper.viewer) {
     paper.viewer.renderPageTo(fig.page, canvas, {maxWidth: Math.round(1400 * paper.lbZoom), maxPixels: 3.8e6, trim: true})
       .then(ok => {
-        if (token !== paper.lbRenderToken || !shareBtn) return;
-        shareBtn.disabled = !ok;
+        if (token !== paper.lbRenderToken) return;
+        paper.lbReady = !!ok;
+        if (shareBtn) shareBtn.disabled = !ok;
+        if (saveBtn) saveBtn.disabled = !ok;
       }).catch(() => {});
   }
 }
@@ -8207,6 +9723,7 @@ function showMenu(on) {
   if (!menu) return;
   menu.hidden = !on;
   $('paper-more').setAttribute('aria-expanded', String(!!on));
+  if (on) paintPaperMenuStatus();
 }
 
 /* ---------- settings ---------- */
@@ -8300,6 +9817,118 @@ async function checkKeyAccess(key = account.key) {
   } catch (_) { return null; }
 }
 
+const SHORTCUT_GROUPS = [
+  ['라이브러리', [
+    ['/', '검색창 열기'],
+    ['⌘K', '검색창 열기'],
+    ['↑ / ↓ · j / k', '이전 · 다음 논문 (iPad 분할)'],
+    ['Enter', '선택 논문 열기'],
+    ['r', '라이브러리 동기화'],
+    ['?', '단축키 보기']
+  ]],
+  ['논문 읽기', [
+    ['← / →', '이전 · 다음 페이지'],
+    ['Space / ⇧Space', '아래 · 위로 스크롤'],
+    ['⌘F', '논문 내 검색'],
+    ['+ / - / 0', '확대 · 축소 · 원래 크기'],
+    ['m', '읽기 · PDF 보기 전환'],
+    ['t', '번역 나란히 보기'],
+    ['g', '안내 패널 (그림·참고문헌·목차·주석)'],
+    ['b', '현재 페이지 책갈피'],
+    ['h / u', '선택 텍스트 형광펜 · 밑줄'],
+    ['Esc', '팝업 · 패널 · 화면 닫기']
+  ]],
+  ['Apple Pencil · 필기', [
+    ['p', '펜 필기 켜기 · 끄기 (PDF)'],
+    ['⌘Z / ⇧⌘Z', '필기 실행 취소 · 다시 실행']
+  ]],
+  ['본문 듣기', [
+    ['Space', '재생 · 일시 정지'],
+    ['← / →', '이전 · 다음 문장'],
+    ['⇧← / ⇧→', '15초 뒤로 · 15초 앞으로'],
+    ['[ / ]', '재생 속도 느리게 · 빠르게']
+  ]]
+];
+
+function openShortcutsModal() {
+  const modal = $('shortcuts-modal'), body = $('shortcuts-body');
+  if (!modal || !body) return;
+  body.textContent = '';
+  for (const [heading, rows] of SHORTCUT_GROUPS) {
+    const grp = el('section', {class: 'sc-group'}, body);
+    el('h3', {text: heading}, grp);
+    for (const [keys, desc] of rows) {
+      const row = el('div', {class: 'sc-row'}, grp);
+      el('span', {text: desc}, row);
+      el('kbd', {class: 'sc-key', text: keys}, row);
+    }
+  }
+  modal.hidden = false;
+  const closeBtn = $('shortcuts-close');
+  if (closeBtn) try { closeBtn.focus(); } catch (_) {}
+}
+
+function closeShortcutsModal() {
+  const modal = $('shortcuts-modal');
+  if (modal) modal.hidden = true;
+}
+
+const QUEUE_KIND_LABEL = {
+  status: '읽기 상태', rating: '별점', note: '메모 추가', noteEdit: '메모 수정', noteDelete: '메모 삭제',
+  tagAdd: '태그 추가', tagRemove: '태그 삭제', colAdd: '컬렉션 추가', colRemove: '컬렉션 제거',
+  mark: '주석 추가', markDelete: '주석 삭제'
+};
+
+async function openQueueInspector(anchor) {
+  const rows = await heldWrites();
+  if (!rows.length) { toast('보낼 변경이 없습니다'); return; }
+  const items = [
+    {label: t('모두 지금 보내기'), run: () => { if (!flushWrites.busy) flushWrites({quiet: false}); }}
+  ];
+  for (const w of rows.slice(0, 8)) {
+    const it = liveItem(w.key);
+    const label = t(QUEUE_KIND_LABEL[w.kind] || w.kind);
+    const name = it ? displayTitleOf(it).slice(0, 22) : (w.key || '');
+    items.push({
+      label: name ? T('{0} 취소 · {1}', label, name) : T('{0} 취소', label),
+      bad: true,
+      run: async () => {
+        await DB.remove('queue', [w.id]).catch(() => {});
+        const left = await heldWrites();
+        paintHeld(left.length);
+        toast('대기 중인 변경을 취소했습니다');
+        if (!$('settings').hidden) paintSettings();
+      }
+    });
+  }
+  floatMenu(anchor, items, {lift: null});
+}
+
+async function copyDiagnostics() {
+  const metaRows = await allFileMeta().catch(() => []);
+  const queued = await heldWrites().catch(() => []);
+  const totalMb = (metaRows.reduce((s, r) => s + (r.size || 0), 0) / 1048576).toFixed(1);
+  const lines = [
+    `Zotero Link ${BUILD.replace(/^nonmun-/, '')}`,
+    `Online: ${typeof navigator !== 'undefined' && navigator.onLine === false ? 'no' : 'yes'}`,
+    `Library: ${state.items.length} items, ${state.collections.length} collections`,
+    `Offline PDFs: ${metaRows.length} (${totalMb} MB)`,
+    `Pending writes: ${queued.length}`,
+    `Dropbox: ${dropbox.linked ? `linked (${dropbox.base})` : 'not linked'}`,
+    `Google Drive: ${gdrive.linked ? `linked (${gdrive.base})` : gdrive.expired ? 'expired' : 'not linked'}`,
+    `Audio folder: ${audioFolder()}`,
+    `Baked audio: ${bakedState} (${bakedCount()})`,
+    `Meta facts: ${factsState}`,
+    `Last sync: ${whenSynced()}`
+  ];
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    toast('진단 정보를 복사했습니다');
+  } catch (_) {
+    toast('복사하지 못했습니다');
+  }
+}
+
 function paintSettings() {
   resetSettingsConfirms();
   const body = $('settings-body');
@@ -8354,17 +9983,19 @@ function paintSettings() {
         }
         account.version = 0;
         state.items = []; state.collections = [];
-        state.collection = ''; state.tag = ''; state.minRating = 0; state.bakedOnly = false;
+        state.collection = ''; state.tag = ''; state.minRating = 0; state.bakedOnly = false; state.offlineOnly = false;
+        cachedPapers.clear(); saveCachedPapers();
         state.q = ''; state.picking = false; state.picked = new Set();
         bakedList = null; bakedNames = null; facts = null;
         paper.marks = []; paper.localMarks = []; paper.item = null; paper.attachment = null;
         listen.item = null;
         const prefixes = [
           KEYS.at, KEYS.bakedAt, KEYS.page, KEYS.of, KEYS.pct,
-          KEYS.seen, KEYS.draft, KEYS.meta, KEYS.artScroll
+          KEYS.seen, KEYS.draft, KEYS.meta, KEYS.artScroll, KEYS.bookmarks
         ];
         const exactKeys = new Set([
-          KEYS.bakedKeys, KEYS.bakedOnly, KEYS.synced, KEYS.recent,
+          KEYS.bakedKeys, KEYS.bakedOnly, KEYS.offlineOnly, KEYS.cachedPapers, KEYS.recentViewed,
+          KEYS.synced, KEYS.recent,
           KEYS.last, KEYS.kind, KEYS.lastRead, KEYS.lastReadAt,
           KEYS.lastListen, KEYS.lastListenAt, KEYS.colOpen, FILE_META_FLAG
         ]);
@@ -8490,13 +10121,88 @@ function paintSettings() {
       setTimeout(() => location.reload(), 600);
     } catch (error) { again.disabled = false; toast(error.message || '다시 받지 못했습니다'); }
   });
+  setGo(about.card, t('단축키 보기'), openShortcutsModal);
   setNote(about.group, t('설정을 바꾸려면 듣는 화면 아래 ☰ 를 누르세요. 목소리, 소리 크기, 본문만 읽을지 캡션까지 읽을지가 그 안에 있습니다.'));
+
+  /* Default reading preferences: persisted across sessions and applied immediately to open papers. */
+  const readSet = setGroup(body, t('읽기 설정'));
+  const defModeRow = setRow(readSet.card, t('기본 보기'), '').row;
+  const defModeSeg = el('nav', {class: 'seg small-seg', role: 'group', 'aria-label': t('기본 보기')}, defModeRow);
+  el('span', {class: 'ind', 'aria-hidden': 'true'}, defModeSeg);
+  const curMode = paperViewMode(localStorage.getItem(KEYS.paperMode));
+  for (const [id, label] of [['read', '읽기'], ['pdf', 'PDF']]) {
+    const btn = el('button', {type: 'button', 'aria-pressed': String(id === curMode), text: label}, defModeSeg);
+    btn.addEventListener('click', () => {
+      localStorage.setItem(KEYS.paperMode, id);
+      for (const other of defModeSeg.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === btn));
+      slide(defModeSeg);
+    });
+  }
+  requestAnimationFrame(() => slide(defModeSeg));
+
+  const defFontRow = setRow(readSet.card, t('읽기 글꼴'), '').row;
+  const defFontSeg = el('nav', {class: 'seg small-seg', role: 'group', 'aria-label': t('읽기 글꼴')}, defFontRow);
+  el('span', {class: 'ind', 'aria-hidden': 'true'}, defFontSeg);
+  for (const [id, label] of [['sans', '고딕'], ['serif', '명조']]) {
+    const btn = el('button', {type: 'button', 'aria-pressed': String(id === readFont()), text: label}, defFontSeg);
+    btn.addEventListener('click', () => {
+      localStorage.setItem(KEYS.readFont, id);
+      applyPaperPrefs();
+      for (const other of defFontSeg.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === btn));
+      slide(defFontSeg);
+    });
+  }
+  requestAnimationFrame(() => slide(defFontSeg));
+
+  const defCropRow = setRow(readSet.card, t('PDF 여백 줄이기'), '').row;
+  const defCropSeg = el('nav', {class: 'seg small-seg', role: 'group', 'aria-label': t('PDF 여백 줄이기')}, defCropRow);
+  el('span', {class: 'ind', 'aria-hidden': 'true'}, defCropSeg);
+  for (const [id, label] of [['off', '끄기'], ['on', '켜기']]) {
+    const btn = el('button', {type: 'button', 'aria-pressed': String((id === 'on') === pdfCropOn()), text: label}, defCropSeg);
+    btn.addEventListener('click', () => {
+      localStorage.setItem(KEYS.pdfCrop, id);
+      applyPaperPrefs();
+      if (paper.viewer) paper.viewer.resize();
+      for (const other of defCropSeg.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === btn));
+      slide(defCropSeg);
+    });
+  }
+  requestAnimationFrame(() => slide(defCropSeg));
+
+  /* Reading statistics summary across the cached library. */
+  const stats = setGroup(body, t('독서 현황'));
+  let nDone = 0, nReading = 0, nUnread = 0, nRated = 0, sumRate = 0;
+  for (const it of state.items) {
+    const st = statusOf(it);
+    if (st === 'done') nDone++;
+    else if (st === 'reading') nReading++;
+    else if (st === 'unread') nUnread++;
+    const r = ratingOf(it);
+    if (r > 0) { nRated++; sumRate += r; }
+  }
+  if (nDone + nReading + nUnread > 0) {
+    const bar = el('div', {class: 'stat-bar', role: 'img', 'aria-label': T('읽음 {0} · 읽는 중 {1} · 안 읽음 {2}', nDone, nReading, nUnread)}, stats.card);
+    if (nDone > 0) el('span', {class: 'stat-seg done', style: `flex:${nDone}`}, bar);
+    if (nReading > 0) el('span', {class: 'stat-seg reading', style: `flex:${nReading}`}, bar);
+    if (nUnread > 0) el('span', {class: 'stat-seg unread', style: `flex:${nUnread}`}, bar);
+  }
+  setRow(stats.card, t('읽기 상태'), T('읽음 {0} · 읽는 중 {1} · 안 읽음 {2}', nDone, nReading, nUnread));
+  setRow(stats.card, t('평균 별점'), nRated ? `★ ${(sumRate / nRated).toFixed(1)} (${T('{0}편', nRated)})` : t('없음'));
 
   // What this phone is holding, and the two ways of asking for it again.
   const store = setGroup(body, t('라이브러리'));
   setRow(store.card, '논문', T('{0}편', state_items()));
   setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
+  const queueRow = setRow(store.card, t('보낼 변경 대기열'), t('없음'));
+  queueRow.row.hidden = true;
+  heldWrites().then(rows => {
+    if ($('settings').hidden || !queueRow.row.isConnected) return;
+    if (!rows.length) return;
+    queueRow.row.hidden = false;
+    queueRow.said.textContent = T('{0}건 · 보기', rows.length);
+    queueRow.row.addEventListener('click', () => openQueueInspector(queueRow.row));
+  }).catch(() => {});
   if (cloudLinked()) {
     const bakedRow = setRow(store.card, '맥 음성', t('확인 중…'));
     const bakedDot = el('span', {class: 'dot', 'aria-hidden': 'true'});
@@ -8622,12 +10328,23 @@ function paintSettings() {
       folderRow.row.appendChild(edit);
       try { inp.focus(); } catch (_) {}
     });
+    setGo(store.card, t('클라우드 연결 테스트'), () => {
+      toast('연결 상태를 확인하는 중…');
+      refreshCloudRows({force: true});
+    });
   }
   setRow(store.card, t('마지막 동기화'), whenSynced());
+  setGo(store.card, t('진단 정보 복사'), copyDiagnostics);
   setConfirmGo(store.card, t('PDF 비우기'), t('정말 비울까요? · 확인'), async () => {
     await Promise.all([DB.clear('files').catch(() => {}), DB.clear('file_meta').catch(() => {})]);
+    cachedPapers.clear(); saveCachedPapers();
+    if (state.offlineOnly) {
+      state.offlineOnly = false;
+      localStorage.setItem(KEYS.offlineOnly, 'off');
+    }
     try { localStorage.setItem(FILE_META_FLAG, '1'); } catch (_) {}
     toast('받아 둔 PDF를 지웠습니다');
+    render({keep: true});
     paintSettings();
   });
   setConfirmGo(store.card, t('라이브러리 다시 받기'), t('처음부터 다시 받을까요? · 확인'), async () => {
@@ -8904,9 +10621,10 @@ function openCollections() {
   openSheet('collections');
   const byParent = new Map();
   const byKey = new Map();
+  for (const c of state.collections) byKey.set(c.key, c);
   for (const c of state.collections) {
-    byKey.set(c.key, c);
-    const parent = c.data.parentCollection || '';
+    const rawParent = c.data.parentCollection || '';
+    const parent = rawParent && byKey.has(rawParent) ? rawParent : '';
     if (!byParent.has(parent)) byParent.set(parent, []);
     byParent.get(parent).push(c);
   }
@@ -8935,13 +10653,14 @@ function openCollections() {
   const allTags = usefulTags(state.items, {limit: 400});
   const topTags = allTags.slice(0, 40);
   let colQuery = '';
-  const scopeCount = (state.collection ? 1 : 0) + (state.tag ? 1 : 0) + (state.minRating > 0 ? 1 : 0) + (state.bakedOnly ? 1 : 0);
+  const scopeCount = (state.collection ? 1 : 0) + (state.tag ? 1 : 0) + (state.minRating > 0 ? 1 : 0) + (state.bakedOnly ? 1 : 0) + (state.offlineOnly ? 1 : 0);
+  const unfiledCount = state.items.filter(i => !(i.data?.collections && i.data.collections.length)).length;
 
   if (state.collections.length + allTags.length >= 6) {
     const searchWrap = el('div', {class: 'col-search'}, body);
     const box = el('div', {class: 'search'}, searchWrap);
     el('span', {html: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'}, box);
-    const inp = el('input', {type: 'search', placeholder: '컬렉션·태그 찾기', autocomplete: 'off'}, box);
+    const inp = el('input', {type: 'search', placeholder: '컬렉션·태그 찾기', 'aria-label': t('컬렉션·태그 찾기'), autocomplete: 'off'}, box);
     const clr = el('button', {class: 'q-clear', type: 'button', 'aria-label': '검색어 지우기', text: '×'}, box);
     inp.addEventListener('input', () => { colQuery = clean(inp.value).toLowerCase(); paintTree(); });
     clr.addEventListener('click', () => { inp.value = ''; colQuery = ''; paintTree(); inp.focus(); });
@@ -8971,31 +10690,78 @@ function openCollections() {
     if (scopeCount > 0) el('span', {class: 'n', text: T('필터 {0}개', scopeCount)}, libHead);
     const all = navRow(treeHost, '전체', state.items.length, 0, scopeCount === 0);
     all.addEventListener('click', () => {
-      state.collection = ''; state.tag = ''; state.minRating = 0; state.bakedOnly = false;
+      state.collection = ''; state.tag = ''; state.minRating = 0; state.bakedOnly = false; state.offlineOnly = false;
       localStorage.setItem(KEYS.bakedOnly, 'off');
+      localStorage.setItem(KEYS.offlineOnly, 'off');
       paintBakedBtn();
       closeSheet('collections');
       showing();
     });
-
-    if (cloudLinked() && !colQuery) {
+    if (!colQuery) {
       const quickCard = el('section', {class: 'card'}, treeHost);
       const wrap = el('div', {class: 'tags'}, quickCard);
-      const chip = el('button', {
-        class: `chip pick-chip${state.bakedOnly ? ' on' : ''}`, type: 'button',
-        'aria-pressed': String(state.bakedOnly)
-      }, wrap);
-      el('span', {class: 'chip-text', text: '맥 음성'}, chip);
-      if (bakedNames) el('span', {class: 'n', text: String(bakedCount())}, chip);
-      chip.addEventListener('click', () => {
-        toggleBakedOnly();
-        closeSheet('collections');
-      });
+      if (unfiledCount > 0 || state.collection === '__unfiled__') {
+        const uChip = el('button', {
+          class: `chip pick-chip${state.collection === '__unfiled__' ? ' on' : ''}`, type: 'button',
+          'aria-pressed': String(state.collection === '__unfiled__')
+        }, wrap);
+        el('span', {class: 'chip-text', text: '미분류'}, uChip);
+        el('span', {class: 'n', text: String(unfiledCount)}, uChip);
+        uChip.addEventListener('click', () => {
+          state.collection = state.collection === '__unfiled__' ? '' : '__unfiled__';
+          closeSheet('collections');
+          showing();
+        });
+      }
+      if (cloudLinked()) {
+        const chip = el('button', {
+          class: `chip pick-chip${state.bakedOnly ? ' on' : ''}`, type: 'button',
+          'aria-pressed': String(state.bakedOnly)
+        }, wrap);
+        el('span', {class: 'chip-text', text: '맥 음성'}, chip);
+        if (bakedNames) el('span', {class: 'n', text: String(bakedCount())}, chip);
+        chip.addEventListener('click', () => {
+          toggleBakedOnly();
+          closeSheet('collections');
+        });
+      }
+      const liveOfflineCount = state.items.filter(isOfflinePaper).length;
+      if (liveOfflineCount > 0 || state.offlineOnly) {
+        const offChip = el('button', {
+          class: `chip pick-chip${state.offlineOnly ? ' on' : ''}`, type: 'button',
+          'aria-pressed': String(state.offlineOnly)
+        }, wrap);
+        el('span', {class: 'chip-text', text: '오프라인 PDF'}, offChip);
+        el('span', {class: 'n', text: String(liveOfflineCount)}, offChip);
+        offChip.addEventListener('click', () => {
+          state.offlineOnly = !state.offlineOnly;
+          localStorage.setItem(KEYS.offlineOnly, state.offlineOnly ? 'on' : 'off');
+          closeSheet('collections');
+          showing();
+        });
+      }
+      for (const starsMin of [5, 4, 3]) {
+        const label = starsMin === 5 ? '★5' : `★${starsMin}+`;
+        const on = state.minRating === starsMin;
+        const rChip = el('button', {
+          class: `chip pick-chip${on ? ' on' : ''}`, type: 'button', 'aria-pressed': String(on)
+        }, wrap);
+        el('span', {class: 'chip-text', text: label}, rChip);
+        rChip.addEventListener('click', () => {
+          state.minRating = on ? 0 : starsMin;
+          closeSheet('collections');
+          showing();
+        });
+      }
     }
 
-    const tags = colQuery
+    let tags = colQuery
       ? allTags.filter(item => item.tag.toLowerCase().includes(colQuery)).slice(0, 60)
-      : topTags;
+      : topTags.slice();
+    if (!colQuery && state.tag && !tags.some(item => item.tag === state.tag)) {
+      const foundTag = allTags.find(item => item.tag === state.tag);
+      if (foundTag) tags.unshift(foundTag);
+    }
     if (tags.length) {
       el('h3', {class: 'group', text: '태그'}, treeHost);
       const card = el('section', {class: 'card'}, treeHost);
@@ -9040,18 +10806,21 @@ function openCollections() {
         const here = state.collection === c.key;
         const expanded = colQuery ? true : (forceOpen.has(c.key) || (depth < 1 && !openSet.has(`!${c.key}`)) || openSet.has(c.key));
         let row;
-        if (hasKids) {
+        if (hasKids && !colQuery) {
           const branch = el('div', {class: 'col-branch'}, treeHost);
           row = navRow(branch, clean(c.data.name), counts.get(c.key) || 0, depth, here);
           const twist = el('button', {
             class: 'col-twist', type: 'button', 'aria-expanded': String(expanded),
-            'aria-label': expanded ? t('구역 접기') : t('구역 펼치기'), html: CHEVRON
+            'data-col': c.key,
+            'aria-label': `${clean(c.data.name)} ${expanded ? t('구역 접기') : t('구역 펼치기')}`, html: CHEVRON
           }, branch);
           twist.addEventListener('click', () => {
             if (expanded) { openSet.delete(c.key); if (depth < 1) openSet.add(`!${c.key}`); forceOpen.delete(c.key); }
             else { openSet.add(c.key); openSet.delete(`!${c.key}`); }
             saveOpenCols(openSet);
             paintTree();
+            const rebuilt = treeHost.querySelector(`.col-twist[data-col="${c.key}"]`);
+            if (rebuilt && typeof rebuilt.focus === 'function') try { rebuilt.focus(); } catch (_) {}
           });
         } else {
           row = navRow(treeHost, clean(c.data.name), counts.get(c.key) || 0, depth, here);
@@ -9062,6 +10831,9 @@ function openCollections() {
       }
     };
     draw('', 0);
+    if (colQuery && !tags.length && !matchKeys.size) {
+      el('p', {class: 'empty', text: '일치하는 항목이 없습니다.'}, treeHost);
+    }
   }
   paintTree();
   if (scrollTarget) requestAnimationFrame(() => { try { scrollTarget.scrollIntoView?.({block: 'center'}); } catch (_) {} });
@@ -9193,6 +10965,7 @@ export function routeShortcut(event, {top = '', inInput = false, paperMode = 're
   if (mod && !event.altKey) {
     if (isLetter('f') && top === 'paper') return 'find';
     if (isLetter('k') && inLibrary) return 'search';
+    if (isLetter('z') && event.shiftKey && !inInput && top === 'paper' && inkOn) return 'redo-ink';
     if (isLetter('z') && !event.shiftKey && !inInput && top === 'paper' && inkOn) return 'undo-ink';
     if (top === 'paper' && (key === '+' || key === '=')) return 'zoom-in';
     if (top === 'paper' && (key === '-' || key === '_')) return 'zoom-out';
@@ -9200,10 +10973,15 @@ export function routeShortcut(event, {top = '', inInput = false, paperMode = 're
     return '';
   }
   if (inInput || event.altKey) return '';
+  if (key === '?') return 'shortcuts';
   if (readingAudio && (top === 'listen' || top === 'paper')) {
     if (key === ' ' || key === 'Spacebar') return 'play-toggle';
+    if (event.shiftKey && key === 'ArrowLeft') return 'skip-back15';
+    if (event.shiftKey && key === 'ArrowRight') return 'skip-fwd15';
     if (key === 'ArrowLeft') return 'audio-prev';
     if (key === 'ArrowRight') return 'audio-next';
+    if (key === '[') return 'rate-down';
+    if (key === ']') return 'rate-up';
   }
   if (top === 'paper') {
     if (key === 'PageDown' || (!readingAudio && (key === ' ' || key === 'Spacebar') && !event.shiftKey)) return 'scroll-down';
@@ -9216,6 +10994,9 @@ export function routeShortcut(event, {top = '', inInput = false, paperMode = 're
     if (isLetter('t')) return 'toggle-tr';
     if (isLetter('g')) return 'toggle-guide';
     if (isLetter('m')) return 'toggle-mode';
+    if (isLetter('b')) return 'toggle-bookmark';
+    if (isLetter('h')) return 'mark-highlight';
+    if (isLetter('u')) return 'mark-underline';
     if (isLetter('p') && paperMode === 'pdf') return 'toggle-ink';
     return '';
   }
@@ -9233,9 +11014,14 @@ function stepLibrarySelection(delta) {
   const rows = render.rows || [];
   if (!rows.length) return;
   const idx = activeDetailKey ? rows.findIndex(r => r.key === activeDetailKey) : -1;
-  const nextIdx = idx < 0 ? (delta > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, idx + delta));
+  const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, idx + delta));
   const picked = rows[nextIdx];
   if (!picked) return;
+  while (state.shown <= nextIdx && state.shown < rows.length) {
+    const before = state.shown;
+    drawMore();
+    if (state.shown === before) break;
+  }
   openDetail(picked.key);
   const rowEl = $('list') && $('list').querySelector(`.row[data-key="${picked.key}"]`);
   if (rowEl && typeof rowEl.scrollIntoView === 'function') {
@@ -9245,12 +11031,17 @@ function stepLibrarySelection(delta) {
 
 function wire() {
   $('btn-picked').addEventListener('click', () => setPicking(false));
+  if ($('pick-col')) $('pick-col').addEventListener('click', pickColMenu);
+  if ($('pick-tag')) $('pick-tag').addEventListener('click', pickTagMenu);
+  if ($('pick-cite')) $('pick-cite').addEventListener('click', copyPickedCitations);
   $('pick-mark').addEventListener('click', pickMarkMenu);
   $('pick-rate').addEventListener('click', pickRateMenu);
   $('pick-all').addEventListener('click', () => {
+    if (batchApplying) return;
     const rows = render.rows || [];
+    const allVisiblePicked = rows.length > 0 && rows.every(r => state.picked.has(r.key));
     const n = state.picked.size;
-    if (n >= rows.length && rows.length > 0) {
+    if (allVisiblePicked) {
       state.picked = new Set();
     } else if (rows.length > PICK_CAP && n < PICK_CAP) {
       state.picked = new Set(rows.slice(0, PICK_CAP).map(item => item.key));
@@ -9313,7 +11104,7 @@ function wire() {
     clearTimeout(typing);
     drawRecent();
     // A fast typist would otherwise filter the whole library between every two letters.
-    typing = setTimeout(showing, 110);
+    typing = setTimeout(showing, 80);
   });
   $('q').addEventListener('search', () => { state.q = $('q').value; render(); });
   /* The box, open: what was searched for before, and the way out of searching altogether. */
@@ -9341,6 +11132,8 @@ function wire() {
   $('btn-sync').addEventListener('click', () => sync());
   $('btn-collections').addEventListener('click', openCollections);
   $('back').addEventListener('click', () => closeSheet('detail'));
+  if ($('detail-prev')) $('detail-prev').addEventListener('click', () => stepLibrarySelection(-1));
+  if ($('detail-next')) $('detail-next').addEventListener('click', () => stepLibrarySelection(1));
   const detailShare = $('detail-share');
   if (detailShare) detailShare.addEventListener('click', () => {
     const key = $('detail-body')?.dataset?.key || '';
@@ -9373,12 +11166,21 @@ function wire() {
           try { await navigator.clipboard.writeText(clean(unit.text || node.textContent)); toast('복사했습니다'); }
           catch (_) { toast('복사하지 못했습니다'); }
         }},
+        {label: '메모에 저장', icon: ICON.pick, run: () => saveSentenceNote(unit)},
         {label: '여기서부터 듣기', icon: ICON.listen, run: () => { if (listen.player) listen.player.play(at); }},
         ...(unit.page ? [{label: T('{0}쪽 보기', unit.page), icon: ICON.pdf, run: () => {
           if (listen.item) openPaper(liveItem(listen.item.key) || listen.item, {at: unit.page});
         }}] : [])
       ], {lift: null});
     });
+  const saveSentBtn = $('listen-save-sent');
+  if (saveSentBtn) saveSentBtn.addEventListener('click', () => {
+    const unit = (listen.player && listen.player.state().unit) || (listen.list || [])[listen.index] || null;
+    saveSentenceNote(unit);
+  });
+  const back15 = $('listen-back15'), fwd15 = $('listen-fwd15');
+  if (back15) back15.addEventListener('click', () => { if (listen.player) skipBy(-15); });
+  if (fwd15) fwd15.addEventListener('click', () => { if (listen.player) skipBy(15); });
   $('listen-body').addEventListener('click', event => {
     if (!listen.player) return;
     if (heldSentence()) return;        // the tap that ended the hold is not a tap on the sentence
@@ -9453,6 +11255,20 @@ function wire() {
   $('btn-settings').addEventListener('click', () => openSettings());
   $('btn-settings-main').addEventListener('click', () => openSettings());
   $('settings-back').addEventListener('click', () => closeSheet('settings'));
+  const scModal = $('shortcuts-modal'), scClose = $('shortcuts-close');
+  if (scClose) scClose.addEventListener('click', closeShortcutsModal);
+  if (scModal) scModal.addEventListener('click', event => { if (event.target === scModal) closeShortcutsModal(); });
+  const wireScrollTop = (trigger, host) => {
+    if (!trigger || !host) return;
+    trigger.addEventListener('click', () => {
+      if (typeof host.scrollTo === 'function') host.scrollTo({top: 0, behavior: 'smooth'});
+      else host.scrollTop = 0;
+    });
+  };
+  wireScrollTop($('detail-title'), $('detail-body'));
+  wireScrollTop($('listen-title'), $('listen-body'));
+  wireScrollTop($('settings')?.querySelector('.detail-title'), $('settings-body'));
+  wireScrollTop($('collections')?.querySelector('.detail-title'), $('collections-body'));
   addEventListener('popstate', onPopState);
   /* A keyboard, for the iPad with one attached and for Safari on a Mac: the keys the phone's own
      apps answer to. Nothing fires while something is being typed into (except Escape & Cmd shortcuts). */
@@ -9460,8 +11276,9 @@ function wire() {
     const split = isMasterDetail();
     const top = sheets.length ? sheets[sheets.length - 1].id : 'main';
     // Keep Tab cycling inside the topmost modal overlay (skipping split Master-Detail so #main <-> #detail stays natural).
-    if (event.key === 'Tab' && (!$('paper-lb').hidden || (sheets.length && !(split && top === 'detail')))) {
-      const topNode = !$('paper-lb').hidden ? $('paper-lb') : $(sheets[sheets.length - 1].id);
+    const scOpen = !!($('shortcuts-modal') && !$('shortcuts-modal').hidden);
+    if (event.key === 'Tab' && (scOpen || !$('paper-lb').hidden || (sheets.length && !(split && top === 'detail')))) {
+      const topNode = scOpen ? $('shortcuts-modal') : !$('paper-lb').hidden ? $('paper-lb') : $(sheets[sheets.length - 1].id);
       if (topNode && !topNode.hidden) {
         const focusable = [...topNode.querySelectorAll('button:not([disabled]):not([hidden]), a[href], input:not([disabled]):not([hidden]), select:not([disabled]), textarea:not([disabled])')]
           .filter(elNode => !elNode.closest('[hidden]'));
@@ -9476,6 +11293,7 @@ function wire() {
     const hiddenFocus = !!(into && typeof into.closest === 'function' && into.closest('[hidden]'));
     const typing = !!(into && !hiddenFocus && (into.tagName === 'INPUT' || into.tagName === 'TEXTAREA' || into.tagName === 'SELECT' || into.isContentEditable));
     if (event.key === 'Escape') {
+      if (scOpen) { closeShortcutsModal(); return; }
       if (!$('paper-lb').hidden) { closeLightbox(); return; }
       if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
       if (!$('paper-menu').hidden) { showMenu(false); return; }
@@ -9498,13 +11316,13 @@ function wire() {
       if (event.key === 'ArrowLeft' || event.key === '[') {
         event.preventDefault();
         const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, -1);
-        if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); }
+        if (next) setLightboxFigure(next);
         return;
       }
       if (event.key === 'ArrowRight' || event.key === ']') {
         event.preventDefault();
         const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, 1);
-        if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); }
+        if (next) setLightboxFigure(next);
         return;
       }
       if (event.key === '+' || event.key === '=') {
@@ -9554,7 +11372,19 @@ function wire() {
       if (state.picking) { event.preventDefault(); setPicking(false); }
       return;
     }
+    if (action === 'mark-highlight' || action === 'mark-underline') {
+      const hasSel = (paper.viewMode === 'pdf' && paper.viewer && paper.viewer.selection()) || paper.picked || readArticleSelection();
+      if (!hasSel) return;
+      event.preventDefault();
+      makeMark(action === 'mark-highlight' ? 'highlight' : 'underline');
+      return;
+    }
     event.preventDefault();
+    if (action === 'shortcuts') {
+      if ($('shortcuts-modal') && !$('shortcuts-modal').hidden) closeShortcutsModal();
+      else openShortcutsModal();
+      return;
+    }
     if (action === 'search') {
       const q = $('q');
       if (q) { q.focus(); if (typeof q.select === 'function') q.select(); }
@@ -9572,7 +11402,9 @@ function wire() {
       return;
     }
     if (action === 'undo-ink') { undoLastInk(); return; }
+    if (action === 'redo-ink') { redoLastInk(); return; }
     if (action === 'toggle-guide') { togglePaperNav(); return; }
+    if (action === 'toggle-bookmark') { toggleBookmark(); return; }
     if (action === 'toggle-mode') {
       applyPaperViewMode(paper.viewMode === 'read' ? 'pdf' : 'read', {save: true, syncPage: true});
       return;
@@ -9588,6 +11420,10 @@ function wire() {
       if (playing) listen.player.pause(); else listen.player.play();
       return;
     }
+    if (action === 'skip-back15' && listen.player) { skipBy(-15); return; }
+    if (action === 'skip-fwd15' && listen.player) { skipBy(15); return; }
+    if (action === 'rate-down' && listen.player) { stepListenRate(-1); return; }
+    if (action === 'rate-up' && listen.player) { stepListenRate(1); return; }
     if (action === 'audio-prev' && listen.player) { listen.player.prev(); return; }
     if (action === 'audio-next' && listen.player) { listen.player.next(); return; }
     if (action === 'scroll-down' || action === 'scroll-up') {
@@ -9633,8 +11469,18 @@ function wire() {
     const box = $('q');
     if (box && document.activeElement === box) box.blur();
   }, {passive: true});
-  // The search key on the keyboard means "that is the whole word": the keyboard goes away.
-  $('q').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); $('q').blur(); } });
+  // The search key on the keyboard means "that is the whole word": the keyboard goes away; on wide iPad split view, open the first match.
+  $('q').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      clearTimeout(typing);
+      $('q').blur();
+      showing();
+      if ((window.innerWidth || 0) >= MASTER_DETAIL_MIN && (render.rows || []).length) {
+        openDetail(render.rows[0].key);
+      }
+    }
+  });
   $('q-clear').addEventListener('click', () => {
     remember(state.q);
     $('q').value = ''; state.q = '';
@@ -9657,7 +11503,8 @@ function wire() {
   // Whatever was changed with no signal goes out the moment there is some.
   addEventListener('online', () => { restState(); if (!flushWrites.busy) flushWrites({quiet: false}); });
   addEventListener('offline', restState);
-  $('held').addEventListener('click', () => { if (!flushWrites.busy) flushWrites({quiet: false}); });
+  const heldQueue = holdWithin($('held'), () => $('held'), () => openQueueInspector($('held')));
+  $('held').addEventListener('click', () => { if (heldQueue()) return; if (!flushWrites.busy) flushWrites({quiet: false}); });
   // The PDF opens on top of the transcript, so going back lands on the transcript again.
   $('listen-pdf').addEventListener('click', () => {
     if (!listen.item) return;
@@ -9704,17 +11551,108 @@ function wire() {
   });
   $('paper-in').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(1); });
   $('paper-out').addEventListener('click', () => { if (paper.viewer) paper.viewer.zoomBy(-1); });
-  // A long paper is walked with the slider rather than a hundred flicks.
+  if ($('paper-zoom-fit')) $('paper-zoom-fit').addEventListener('click', () => {
+    if (paper.viewer) paper.viewer.setZoom(1);
+    showMenu(false);
+  });
+  if ($('paper-font')) $('paper-font').addEventListener('click', () => {
+    const next = readFont() === 'serif' ? 'sans' : 'serif';
+    localStorage.setItem(KEYS.readFont, next);
+    applyPaperPrefs();
+  });
+  if ($('paper-lead')) $('paper-lead').addEventListener('click', () => {
+    const cur = readLead()[0];
+    const idx = READ_LEADS.findIndex(([id]) => id === cur);
+    const next = READ_LEADS[(idx + 1) % READ_LEADS.length];
+    localStorage.setItem(KEYS.readLead, next[0]);
+    applyPaperPrefs();
+  });
+  if ($('paper-crop')) $('paper-crop').addEventListener('click', () => {
+    const next = !pdfCropOn();
+    localStorage.setItem(KEYS.pdfCrop, next ? 'on' : 'off');
+    applyPaperPrefs();
+    if (paper.viewer) paper.viewer.resize();
+    showMenu(false);
+  });
+  if ($('paper-linenums')) $('paper-linenums').addEventListener('click', () => {
+    const hide = !lineNumsHidden();
+    localStorage.setItem(KEYS.pdfLineNums, hide ? 'hide' : 'show');
+    applyPaperPrefs();
+    // Figure thumbnails, the pinned figure and the lightbox are drawn again without (or with) them.
+    if (!$('paper-nav').hidden) renderPaperNav();
+    if (paper.activePin && !$('paper-pin').hidden) renderPinnedFigure();
+    if (hide) toast('줄번호를 숨겼습니다');
+    else toast('줄번호를 다시 보입니다');
+    showMenu(false);
+  });
+  if ($('paper-done')) $('paper-done').addEventListener('click', async () => {
+    const doneBtn = $('paper-done');
+    if (!paper.item || doneBtn.disabled) return;
+    const pKey = paper.item.key;
+    const live = liveItem(pKey) || paper.item;
+    const was = statusOf(live);
+    const next = was === 'done' ? (paper.prevStatus && paper.prevStatus !== 'done' ? paper.prevStatus : '') : 'done';
+    if (was !== 'done') paper.prevStatus = was;
+    doneBtn.disabled = true;
+    try {
+      const res = await setStatus(live, next);
+      if (paper.item && paper.item.key === pKey) {
+        paintPaperMenuStatus();
+        if (next === 'done' && $('paper-finish')) $('paper-finish').hidden = true;
+        showMenu(false);
+      }
+      render({keep: true});
+      syncDetailIfOpen(pKey);
+      if (!res || !res.held) toast(next === 'done' ? t('완료로 표시했습니다') : t('완료 표시를 지웠습니다'));
+    } catch (err) { toast(err.message); }
+    finally { doneBtn.disabled = false; }
+  });
+  if ($('paper-bookmark')) $('paper-bookmark').addEventListener('click', toggleBookmark);
+  if ($('paper-finish-done')) $('paper-finish-done').addEventListener('click', async () => {
+    const btn = $('paper-finish-done');
+    if (!paper.item || btn.disabled) return;
+    const pKey = paper.item.key;
+    const live = liveItem(pKey) || paper.item;
+    btn.disabled = true;
+    try {
+      const res = await setStatus(live, 'done');
+      if (paper.item && paper.item.key === pKey) {
+        paper.finishDismissed = true;
+        if ($('paper-finish')) $('paper-finish').hidden = true;
+      }
+      render({keep: true});
+      syncDetailIfOpen(pKey);
+      if (!res || !res.held) toast('완료로 표시했습니다');
+    } catch (err) { toast(err.message); }
+    finally { btn.disabled = false; }
+  });
+  if ($('paper-finish-close')) $('paper-finish-close').addEventListener('click', () => {
+    paper.finishDismissed = true;
+    if ($('paper-finish')) $('paper-finish').hidden = true;
+  });
+  // A long paper is walked with the slider, direct page number, or bookmarks.
   $('paper-count').addEventListener('click', () => {
     const jump = $('paper-jump');
     jump.hidden = !jump.hidden || !paper.pages;
-    if (!jump.hidden) $('paper-finder').hidden = true;
+    if (!jump.hidden) { closeFinder(); paintBookmarkUI(); }
   });
   $('paper-slider').addEventListener('input', event => {
     const n = Number(event.target.value) || 1;
     $('paper-jump-at').textContent = `${n} / ${paper.pages}`;
+    if ($('paper-jump-num')) $('paper-jump-num').value = String(n);
     gotoPaperPage(n);
   });
+  if ($('paper-jump-num')) {
+    const commitJumpNum = () => {
+      const raw = Math.round(Number($('paper-jump-num').value) || 0);
+      if (!(raw >= 1)) { $('paper-jump-num').value = String(currentPaperPage()); return; }
+      const clamped = paper.pages ? Math.min(paper.pages, raw) : raw;
+      $('paper-jump-num').value = String(clamped);
+      gotoPaperPage(clamped, {preferPdf: paper.viewMode === 'pdf'});
+    };
+    $('paper-jump-num').addEventListener('change', commitJumpNum);
+    $('paper-jump-num').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); commitJumpNum(); $('paper-jump-num').blur(); } });
+  }
   $('paper-night').addEventListener('click', () => {
     const on = !nightOn();
     localStorage.setItem(NIGHT, on ? 'on' : 'off');
@@ -9755,6 +11693,41 @@ function wire() {
   });
   $('paper-tr-close').addEventListener('click', closePaperTranslation);
   $('paper-tr-all').addEventListener('click', () => translateAllBlocks());
+  if ($('paper-tr-save')) $('paper-tr-save').addEventListener('click', () => saveTranslationToZotero());
+  if ($('paper-tr-lang')) $('paper-tr-lang').addEventListener('click', async () => {
+    if (!paper.item) return;
+    if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} paper.trAllAbort = null; }
+    paper.trAllBusy = false;
+    if (paper.trSaveTimer) { clearTimeout(paper.trSaveTimer); paper.trSaveTimer = null; }
+    if (paper.trMap.size) await flushTrCacheNow(paper.item.key, paper.trTarget, paper.trMap);
+    const next = paper.trTarget === 'en' ? 'ko' : 'en';
+    localStorage.setItem(KEYS.trLang + paper.item.key, next);
+    paper.trTarget = next;
+    paper.trLoadedKey = '';
+    paper.trMap.clear();
+    paper.trFailed.clear();
+    paper.trPending.clear();
+    paper.trSource = '';
+    paper.trSavedCount = 0;
+    await loadSavedTranslationsForPaper();
+    renderPaperTranslation();
+  });
+  heldTrBlock = holdWithin($('paper-tr-body'),
+    event => (event.target && event.target.closest ? event.target.closest('.tr-block') : null),
+    node => {
+      const id = node.dataset.trId || '';
+      const blk = paper.trBlocks.find(b => b.id === id);
+      if (!blk) return;
+      const trVal = paper.trMap.get(blk.hash) || '';
+      floatMenu(node, [
+        ...(trVal ? [{id: 'tr-cp', label: '번역 복사', run: () => navigator.clipboard.writeText(trVal).then(() => toast('복사했습니다'), () => toast('복사하지 못했습니다'))}] : []),
+        ...(trVal ? [{id: 'tr-both', label: '원문·번역 복사', run: () => navigator.clipboard.writeText(`${blk.text}\n\n${trVal}`).then(() => toast('복사했습니다'), () => toast('복사하지 못했습니다'))}] : []),
+        {id: 'tr-redo', label: '다시 번역', run: () => {
+          paper.trFailed.delete(blk.hash);
+          translateBlockById(blk.id, {force: true, replace: true});
+        }}
+      ], {lift: null});
+    });
   $('paper-tr-layout').addEventListener('click', () => {
     const next = nextSplitLayout(paper.trLayout, {allowInline: paper.viewMode === 'read'});
     paper.trLayout = next;
@@ -9880,7 +11853,7 @@ function wire() {
       if ($('paper').hidden || paper.viewMode !== 'read' || $('paper-article').hidden) return;
       const picked = readArticleSelection();
       if (!picked) {
-        if (paper.mode === 'picked' && paper.picked && paper.picked.fromArticle) hideMarkBar();
+        if (paper.mode === 'picked' && paper.picked && paper.picked.fromArticle && !$('paper-mark')?.dataset?.tr) hideMarkBar();
         return;
       }
       drawMarkBar('picked', picked);
@@ -10153,18 +12126,8 @@ function wire() {
       return;
     }
     if (event.target === $('paper-lb-canvas') && (paper.lbZoom || 1) <= 1.05) {
-      const now = Date.now();
-      const tap = {at: now, x: event.clientX || 0, y: event.clientY || 0};
-      if (isDoubleTap(lbLastTap, tap)) {
-        clearTimeout(lbTapTimer);
-        lbLastTap = null;
-        paper.lbZoom = 2.2;
-        renderLightbox();
-      } else {
-        lbLastTap = tap;
-        clearTimeout(lbTapTimer);
-        lbTapTimer = setTimeout(() => { lbLastTap = null; if (!$('paper-lb').hidden && (paper.lbZoom || 1) <= 1.05) closeLightbox(); }, 230);
-      }
+      clearTimeout(lbTapTimer);
+      lbTapTimer = setTimeout(() => { if (!$('paper-lb').hidden && (paper.lbZoom || 1) <= 1.05) closeLightbox(); }, 260);
     }
   });
   $('paper-lb-stage').addEventListener('dblclick', () => {
@@ -10265,11 +12228,46 @@ function wire() {
   }, {passive: true});
   $('paper-lb-prev').addEventListener('click', () => {
     const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, -1);
-    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI(); }
+    if (next) setLightboxFigure(next);
   });
   $('paper-lb-next').addEventListener('click', () => {
     const next = stepTo((paper.guide && paper.guide.figures) || [], paper.lbFig, 1);
-    if (next) { paper.lbFig = next; paper.lbZoom = 1; renderLightbox(); syncActiveFigureUI(); }
+    if (next) setLightboxFigure(next);
+  });
+  if ($('paper-lb-save')) $('paper-lb-save').addEventListener('click', () => {
+    const canvas = $('paper-lb-canvas');
+    if (!paper.lbReady || !canvas || !canvas.width || !canvas.height) return;
+    const fig = paper.lbFig;
+    const token = paper.lbRenderToken;
+    const prefix = paper.item ? clean(displayTitleOf(paper.item)).slice(0, 28).replace(/[\\/:*?"<>|]/g, '_') : '';
+    const figPart = clean((fig && fig.label) || 'figure').replace(/[\\/:*?"<>|]/g, '_');
+    const name = `${prefix ? `${prefix}_` : ''}${figPart}.png`;
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob(async blob => {
+        if (!blob || token !== paper.lbRenderToken) return;
+        try {
+          if (standalone() && typeof navigator.canShare === 'function' && typeof File === 'function') {
+            const file = new File([blob], name, {type: 'image/png'});
+            if (navigator.canShare({files: [file]})) { await navigator.share({files: [file], title: figPart}); return; }
+          }
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url; a.download = name;
+          document.body.appendChild(a); a.click(); a.remove();
+          const tmr = setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 10000);
+          if (tmr && typeof tmr.unref === 'function') tmr.unref();
+          toast('PNG로 저장했습니다');
+        } catch (err) { if (!err || err.name !== 'AbortError') toast('저장하지 못했습니다'); }
+      }, 'image/png');
+      return;
+    }
+    try {
+      const url = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      toast('PNG로 저장했습니다');
+    } catch (_) { toast('저장하지 못했습니다'); }
   });
   $('paper-lb-in').addEventListener('click', () => { paper.lbZoom = Math.min(3.5, Math.round((paper.lbZoom + 0.5) * 10) / 10); renderLightbox(); });
   $('paper-lb-out').addEventListener('click', () => { paper.lbZoom = Math.max(1, Math.round((paper.lbZoom - 0.5) * 10) / 10); renderLightbox(); });
@@ -10298,13 +12296,32 @@ function wire() {
     if (!box || !box.classList.contains('stepping')) return;
     box.classList.remove('stepping');
     const hits = paper.finds || [];
-    $('paper-hits').textContent = hits.length ? `${hits.length}${hits.length >= 80 ? '+' : ''}곳` : '';
+    $('paper-hits').textContent = hits.length ? T('{0}곳', `${hits.length}${hits.length >= 80 ? '+' : ''}`) : '';
   });
   let finding = null;
+  const syncFindClear = () => { if ($('paper-q-clear')) $('paper-q-clear').hidden = !$('paper-q').value; };
   $('paper-q').addEventListener('input', event => {
     clearTimeout(finding);
     const value = event.target.value;
+    syncFindClear();
     finding = setTimeout(() => findInPaper(value), 140);
+  });
+  $('paper-q').addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    clearTimeout(finding);
+    const val = $('paper-q').value;
+    if (findNeedleOf(val) !== paper.findNeedle) findInPaper(val);
+    if ((paper.finds || []).length) {
+      const nextIdx = paper.findAt < 0 ? 0 : paper.findAt + (event.shiftKey ? -1 : 1);
+      jumpToFindHit(nextIdx);
+    }
+  });
+  if ($('paper-q-clear')) $('paper-q-clear').addEventListener('click', () => {
+    $('paper-q').value = '';
+    syncFindClear();
+    findInPaper('');
+    $('paper-q').focus();
   });
   $('paper-play').addEventListener('click', () => { if (listen.player) listen.player.toggle(); });
   $('paper-prev').addEventListener('click', () => { if (listen.player) listen.player.prev(); });
