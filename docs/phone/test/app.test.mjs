@@ -713,9 +713,11 @@ test('checking for an update waits for all of the build, and then opens it', asy
   // It used to be opened again after a second whatever had come by then, which gave the old one back.
   assert.equal(open.location.reloads, 0, 'half a minute of it coming down is half a minute');
   assert.equal(check.disabled, true);
+  assert.match(check.textContent, /받는 중/, 'and it is said for as long as it goes on');
   arrive({build: 'nonmun-v999', failed: ''});
   await open.settle(5);
   assert.match(open.document.getElementById('toast').textContent, /새 버전을 받았습니다/);
+  assert.equal(check.textContent, '업데이트 확인');
   await open.settle(260);
   assert.equal(open.location.reloads, 1);
 });
@@ -5150,9 +5152,13 @@ test('of two PDFs, the one Zotero puts first is opened while it can be asked, an
   open = await again(open, later, {stored: {'np.version': '1', 'np.checked': ''}});
   await open.settle();
   later.signal.on = false;
-  await press(open, '#detail .paper-start', 420);
+  globalThis.navigator = {userAgent: 'test', onLine: false};
+  await press(open, '#detail .paper-start');
   assert.doesNotMatch(on(open, 'paper-msg').textContent, /찾는 중|신호/);
   assert.deepEqual(keptFiles(open), ['PDF1']);
+  assert.equal(on(open, 'paper-instead').hidden, false, 'and it is said that it is not the paper’s own file');
+  assert.match(on(open, 'paper-instead').textContent, /다른 파일을 열었습니다 · preprint\.pdf/);
+  globalThis.navigator = {userAgent: 'test', onLine: true};
   on(open, 'paper-back').dispatchEvent(new open.window.Event('click'));
   await open.settle(10);
 
@@ -5160,7 +5166,221 @@ test('of two PDFs, the one Zotero puts first is opened while it can be asked, an
   later.tried.length = 0;
   await press(open, '#detail .paper-start');
   assert.ok(later.tried.includes('/Zotero/published.pdf'), 'with signal it is the one it always would have been');
+  assert.equal(on(open, 'paper-instead').hidden, true, 'and there is nothing to say about it');
   assert.deepEqual(keptFiles(open), ['PDF1', 'PDF2']);
+});
+
+/* A signal that is slow and works: the answers to `slow` are on their way until the test lets them come. */
+function slowly(server, slow) {
+  const waiting = [];
+  let free = false;
+  return {...server, waiting, come() { free = true; for (const go of waiting.splice(0)) go(); }, fetchImpl: async (input, init = {}) => {
+    if (!free && slow(String(typeof input === 'string' ? input : input.url))) await new Promise(resolve => waiting.push(resolve));
+    return server.fetchImpl(input, init);
+  }};
+}
+const until = async (open, so, rounds = 1500) => { for (let i = 0; i < rounds && !so(); i++) await open.settle(1); };
+/* Longer than this phone waits where it can answer for itself (PATIENCE), and nowhere near no signal at all (GONE). */
+const pastPatience = () => new Promise(resolve => realAfter(resolve, 1700));
+
+test('a slow signal is waited for: the paper’s own file is opened and read, not another that is here', async () => {
+  const pdf = (key, name, day) => ({key, version: 7, data: {...LINKED_CHILD[0].data, key, filename: `${name}.pdf`,
+    path: `attachments:${name}.pdf`, parentItem: 'AAA', dateModified: `2026-10-${day}T00:00:00Z`}});
+  const both = [pdf('PDF2', 'published', '20'), pdf('PDF1', 'supplement', '01')];
+  const server = train({hung: both}), slow = slowly(server, url => /\/children/.test(url));
+  let open = await boot({server: slow, stored: CONNECTED});
+  await open.settle();
+  const put = (store, row) => open.window.indexedDB._stores.get(store).set(row.key, row);
+  const supplementHere = () => {
+    put('files', {key: 'PDF1', bytes: new Uint8Array(4096).fill(1).buffer, size: 4096, at: 1});
+    put('file_meta', {key: 'PDF1', size: 4096, at: 1});
+    put('text', {key: 'PDF1', content: 'Supplementary methods\n\nThe strains were grown overnight in the usual way before they were used.', at: 1});
+  };
+  supplementHere();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .paper-start', 5);
+  await pastPatience();
+  assert.match(on(open, 'paper-msg').textContent, /찾는 중/, 'it is still being asked for');
+  assert.ok(!server.tried.some(url => /\.pdf$/.test(url)));
+  slow.come();
+  await until(open, () => server.tried.includes('/Zotero/published.pdf'));
+  assert.ok(server.tried.includes('/Zotero/published.pdf'), 'the paper itself is fetched');
+  await open.settle(20);
+  assert.equal(on(open, 'paper-instead').hidden, true);
+  on(open, 'paper-back').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  open.window.indexedDB._stores.get('text').delete('PDF2');
+  await press(open, '#detail .listen-start');
+  assert.ok(said(open).some(line => /Microbial decomposers/.test(line)), 'and it is what is read aloud');
+  assert.ok(!said(open).some(line => /grown overnight/.test(line)));
+  assert.doesNotMatch(on(open, 'listen-warn').textContent, /다른 파일/);
+
+  // With no signal at all the other one does, and the screen says that it is another.
+  open.window.indexedDB._stores.get('text').delete('PDF2');
+  server.signal.on = false;
+  open = await again(open, server, {nav: {onLine: false}});
+  await press(open, '#detail .listen-start', 30);
+  assert.ok(said(open).some(line => /grown overnight/.test(line)));
+  assert.match(on(open, 'listen-warn').textContent, /다른 파일의 본문을 읽습니다 · supplement\.pdf/);
+});
+
+test('words that come late to a paper the Mac’s voice is already reading bring the phone’s own voice with them', async () => {
+  const {open: before, server} = await heardFor(61);
+  before.window.indexedDB._stores.get('text').clear();
+  const slow = slowly(server, url => /\/fulltext/.test(url)), open = await again(before, slow);
+  await press(open, '#detail .listen-start', 5);
+  await until(open, () => voices(open).length);
+  assert.deepEqual(voices(open), ['맥 음성*'], 'it does not wait for them');
+  slow.come();
+  await open.settle(20);
+  assert.deepEqual(voices(open), ['맥 음성*', '폰 음성'], 'and they are not lost for having been late');
+  [...open.document.querySelectorAll('#listen-saying button')][1].dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  assert.ok(said(open).some(line => /Microbial decomposers/.test(line)), 'it reads them');
+});
+
+/* A paper whose translation was made, and gone over by hand, on the Mac since this phone last synced. */
+async function translatedOnTheMac({slow = false, local = false} = {}) {
+  const fulltext = 'Introduction\n\nBacteria have evolved diverse immune pathways to counter viral predation across natural environments.\n\n';
+  const html = words => '<h1>Defense Islands (KO)</h1><h2>Introduction (p. 1)</h2>'
+    + '<p>Bacteria have evolved diverse immune pathways to counter viral predation across natural environments.</p>'
+    + `<blockquote><p>${words}</p></blockquote>`;
+  const note = words => ({key: 'TR1', version: 9, data: {key: 'TR1', itemType: 'note', parentItem: 'AAA', dateModified: '2026-12-01T00:00:00Z', note: html(words)}});
+  const lag = {on: false}, mac = {note: note('사람이 다듬은 좋은 번역이다.')}, patched = [], posted = [];
+  const base = fakeServer({items: local ? [...ITEMS, mac.note] : ITEMS, children: () => [...PDF_CHILD, mac.note], fulltext});
+  const server = slowly({sent: base.sent, fetchImpl: async (input, init = {}) => {
+    const url = String(typeof input === 'string' ? input : input.url);
+    if (/translate\.googleapis|mymemory/.test(url)) {
+      return new Response(JSON.stringify([[['기계가 새로 번역한 문장이다.', 'src']]]), {status: 200, headers: {'Content-Type': 'application/json'}});
+    }
+    if (/\/items\/TR1$/.test(url)) {
+      if (init.method !== 'PATCH') return new Response(JSON.stringify(mac.note), {status: 200});
+      patched.push(JSON.parse(init.body).note);
+      return new Response(null, {status: 204, headers: {'Last-Modified-Version': '60'}});
+    }
+    if (init.method === 'POST') posted.push(url);
+    return base.fetchImpl(input, init);
+  }}, url => lag.on && /\/children/.test(url));
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .paper-start', 20);
+  await press(open, '#paper-msg [data-open-article]', 20);
+  lag.on = slow;                      // the file is found; it is the question about the translation that takes its time
+  await press(open, '#paper-tr', 20);
+  return {open, server, mac, note, patched, posted, shown: () => on(open, 'paper-tr-body').textContent};
+}
+
+test('a translation saved on the Mac is shown when it comes, however slowly, and a machine’s is not saved over it unseen', async () => {
+  const {open, server, patched, posted, shown} = await translatedOnTheMac({slow: true});
+  await until(open, () => /기계가/.test(shown()));
+  assert.match(shown(), /기계가 새로/, 'meanwhile a machine does');
+  // Saved in that very moment: the note on Zotero has not been on this screen.
+  await press(open, '#paper-tr-save', 5);
+  server.come();
+  await open.settle(40);
+  assert.deepEqual([patched, posted], [[], []], 'nothing is written over what nobody has seen');
+  assert.match(shown(), /다듬은 좋은 번역/, 'it is shown instead');
+  assert.doesNotMatch(shown(), /기계가 새로/);
+  assert.match(on(open, 'toast').textContent, /덮어쓰지 않고 불러왔습니다/, 'and that is said');
+
+  // Left alone it comes by itself.
+  const later = await translatedOnTheMac({slow: true});
+  await until(later.open, () => /기계가/.test(later.shown()));
+  assert.match(later.shown(), /기계가 새로/);
+  later.server.come();
+  await later.open.settle(20);
+  assert.match(later.shown(), /다듬은 좋은 번역/);
+  assert.equal(on(later.open, 'paper-tr-save').hidden, true, 'there is nothing to save');
+});
+
+test('a translation changed on the Mac since the last sync is not written over by the one this phone still has', async () => {
+  const {open, mac, note, patched, shown} = await translatedOnTheMac({local: true});
+  await open.settle(30);
+  assert.match(shown(), /다듬은 좋은 번역/);
+  mac.note = note('맥에서 한 번 더 고친 번역이다.');
+  on(open, 'paper-tr-save').dispatchEvent(new open.window.Event('click'));
+  await open.settle(30);
+  assert.deepEqual(patched, []);
+  assert.match(shown(), /한 번 더 고친 번역/);
+  // Seen now, it may be: pressing again is the reader’s own word for it.
+  on(open, 'paper-tr-save').dispatchEvent(new open.window.Event('click'));
+  await open.settle(30);
+  assert.equal(patched.length, 1);
+  assert.match(patched[0], /한 번 더 고친 번역/);
+});
+
+test('a mark made while the phone holds itself against the library stays in its own copy', async () => {
+  const base = fakeServer({items: [...ITEMS, ...HUNG], children: under(HUNG)});
+  let make = null, there = null;
+  const items = open => open.window.indexedDB._stores.get('items');
+  const server = {sent: base.sent, fetchImpl: async (input, init = {}) => {
+    const url = String(typeof input === 'string' ? input : input.url), answer = await base.fetchImpl(input, init);
+    if (/\/items\?.*format=versions/.test(url) && make) { const now = make; make = null; await now(); }
+    return answer;
+  }};
+  make = () => made;
+  let begin = null;
+  const made = new Promise(resolve => { begin = resolve; });
+  const open = await boot({server, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.version': '42'}});
+  const {sendMark} = await import(new URL(`../app.js?boot=${boots}`, here));
+  await open.settle(20);
+  await sendMark({attachment: 'PDF1', picked: PICKED, kind: 'highlight', colour: '#5fb236'});
+  await open.settle(10);
+  there = items(open).has('NNN');
+  begin();
+  await open.settle(60);
+  assert.equal(there, true, 'it was put into this phone’s copy when Zotero took it');
+  assert.equal(items(open).has('NNN'), true, 'the answer was from before it, which does not make it gone');
+  assert.ok(open.storage.get('np.checked'), 'and the check was done');
+});
+
+test('the app does not give way while a paper or a voice is on its way to this phone', async () => {
+  const base = fakeServer({children: STORED_CHILD});
+  let arrive = null;
+  const server = {sent: base.sent, fetchImpl: (input, init = {}) => (/\/file$/.test(String(typeof input === 'string' ? input : input.url))
+    ? new Promise(resolve => { arrive = () => resolve(new Response(new Uint8Array(4096).fill(1))); }) : base.fetchImpl(input, init))};
+  const open = await boot({server, stored: {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.version': '42'}});
+  await open.settle();
+  const {nothingToLose} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const asked = () => { open.document.dispatchEvent(new open.window.Event('visibilitychange')); return nothingToLose(); };
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .pdf-offline-btn', 10);
+  await press(open, '#back', 10);
+  assert.ok(arrive, 'the PDF is on its way');
+  assert.equal(asked(), false);
+  arrive();
+  await open.settle(20);
+  assert.equal(asked(), true, 'and once it is here the app may');
+
+  // The Mac’s voice, put away after a minute of it.
+  const dropbox = bakedDropbox({marks: LONG_MARKS}), {handle} = dropbox;
+  let voice = null;
+  dropbox.handle = (url, init = {}) => (/download/.test(url) && /\.m4b/.test(String(init.headers && init.headers['Dropbox-API-Arg']))
+    ? new Promise(resolve => { voice = () => resolve(handle(url, init)); }) : handle(url, init));
+  const {open: car} = await heardFor(61, {dropbox});
+  const {nothingToLose: inCar} = await import(new URL(`../app.js?boot=${boots}`, here));
+  await press(car, '#listen-back', 10);
+  await press(car, '#back', 10);
+  car.document.dispatchEvent(new car.window.Event('visibilitychange'));
+  assert.ok(voice, 'the voice is on its way');
+  assert.equal(inCar(), false);
+  voice();
+  await car.settle(20);
+  car.document.dispatchEvent(new car.window.Event('visibilitychange'));
+  assert.equal(inCar(), true);
+});
+
+test('a long menu keeps its rows whole and is scrolled, and a line about what happened is as wide as it needs to be', async () => {
+  const css = read('app.css');
+  assert.match(/^\.menu-row \{([^}]*)\}/m.exec(css)[1], /flex:none/, 'a row squeezed to 44 pixels had its words over the next one');
+  assert.match(/^\.toast \{([^}]*)\}/m.exec(css)[1], /width:max-content/, 'half the screen was all it had from left:50%');
+  const open = await boot();
+  await open.settle(5);
+  const {TOAST, toastFor} = await import(new URL(`../app.js?boot=${boots}`, here));
+  assert.equal(toastFor('상태를 바꿨습니다'), TOAST);
+  assert.ok(toastFor('보내지도, 이 폰에 저장하지도 못했습니다. 이 화면을 닫으면 사라집니다. 신호가 있는 곳에서 다시 해 주세요') >= 5000, 'long enough to read');
+  assert.ok(toastFor('x'.repeat(4000)) <= 12_000);
 });
 
 test('when room has to be made, a voice and its times go together, and never the times alone', async () => {

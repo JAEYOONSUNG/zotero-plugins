@@ -341,6 +341,17 @@ export default {
   '이 브라우저에는 설치되어 있지 않습니다': 'It is not installed in this browser',
   '다시 받는 중…': 'Fetching it again…',
   '신호가 있을 때 눌러 주세요': 'Press this when there is signal',
+  '신호가 없습니다. 신호가 있을 때 다시 눌러 주세요.': 'There is no signal. Press this again when there is.',
+  '새 버전을 확인하고 받는 중…': 'Checking for a new version and downloading it…',
+  '본 논문 파일을 받지 못해 이 폰에 있는 다른 파일을 열었습니다 · {0}':
+    'The paper’s own file could not be fetched, so another file on this phone is open · {0}',
+  'Zotero에 저장된 번역이 있어 덮어쓰지 않고 불러왔습니다':
+    'Zotero already had a saved translation, so it is shown here and not written over',
+  '본 논문의 본문을 받지 못해 이 폰에 있는 다른 파일의 본문을 읽습니다 · {0}':
+    'The paper’s own text could not be fetched, so another file on this phone is read · {0}',
+  'Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 지금 번역으로 바꿉니다':
+    'Zotero has another translation note. Press again to replace it with this one',
+  'Zotero에 다른 번역 노트가 있어 저장하지 않았습니다': 'Not saved: Zotero has another translation note',
   '언어': 'Language',
   '한국어': '한국어',
 

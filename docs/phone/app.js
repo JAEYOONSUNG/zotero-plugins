@@ -83,6 +83,8 @@ let toastTimer = null;
    it back, for as long as the line is up. A shelf of papers marked by one tap is exactly the
    thing worth being able to undo. */
 export const TOAST = 2600, TOAST_UNDO = 6000;
+/* A long one stays for as long as it takes to read: about ten Korean letters a second, or sixteen others. */
+export const toastFor = text => Math.min(12_000, Math.max(TOAST, String(text).length * (/[가-힣]/.test(text) ? 100 : 60)));
 function haptic(ms = 10) {
   try { if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') navigator.vibrate(ms); } catch (_) {}
 }
@@ -101,7 +103,7 @@ function toast(text, {undo = null} = {}) {
   }
   node.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { node.hidden = true; }, undo ? TOAST_UNDO : TOAST);
+  toastTimer = setTimeout(() => { node.hidden = true; }, Math.max(undo ? TOAST_UNDO : TOAST, toastFor(node.textContent)));
 }
 
 /* ---------- the phone's own copy ---------- */
@@ -383,6 +385,12 @@ const account = {
 
 /* How many changes are on their way to Zotero this moment. The page is not loaded again under one. */
 let writesOut = 0;
+/* And how many files are on their way here: a paper of thirty megabytes would start again from nothing. */
+let filesIn = 0;
+async function comingIn(file) {
+  filesIn++;
+  try { return await file; } finally { filesIn--; }
+}
 async function api(path, options = {}) {
   if ((options.method || 'GET') === 'GET') return askZotero(path, options);
   writesOut++;
@@ -630,8 +638,9 @@ async function checkWhole({auth, isStale}) {
   let found = 0, sure = true;
   for (const [store, path, byName] of [
     ['collections', '/collections?', 'collectionKey'], ['items', '/items?includeTrashed=1&', 'itemKey']]) {
-    const live = await (await api(`${path}format=versions`, {auth})).json();
+    // Counted before the question goes out: what is made here while it is out is not in the answer, and not gone.
     const here = new Map((await DB.all(store)).map(row => [row.key, Number(row.version) || 0]));
+    const live = await (await api(`${path}format=versions`, {auth})).json();
     /* Nothing listed while this phone holds something is not taken at its word, or it would clear the
        phone: a library that really was emptied says so through /deleted. The check stays due. */
     if (!live || Array.isArray(live) || !Object.keys(live).length) {
@@ -3971,11 +3980,11 @@ async function openDetail(key) {
               touch: fileCache.touch,
               put: async (k, b) => { storedOk = await keepFile(k, b, key, {pinned: true}); return storedOk; }
             };
-            const bytes = await paperFile({
+            const bytes = await comingIn(paperFile({
               attachment: attObj, base: dropbox.base, gdriveBase: gdrive.base, cache: pinnedCache, dropbox, gdrive,
               onStep: step => { pdfOfflineBtn.textContent = step; },
               zoteroFile: async k => (await api(`/items/${k}/file`)).arrayBuffer()
-            }).catch(notHere);
+            })).catch(notHere);
             if (bytes && bytes.byteLength) {
               if (!storedOk) storedOk = await keepFile(attKey, bytes, key, {pinned: true});
               if (!storedOk) {
@@ -4258,20 +4267,24 @@ async function childrenOf(itemKey) {
    that is asked: 'file_meta' for the pages, 'text' for the words — it is opened from here, and no
    request is made. Asking first, and only then looking, is what kept a saved paper shut in a tunnel.
 
-   When it is not here Zotero is asked, as ever. If Zotero cannot be asked, a file that is here does
-   instead, and failing that whatever the last sync knew of: it may be in a cloud that is well. */
+   When it is not here Zotero is asked, as ever, and a slow answer is waited for: another file is not the
+   paper. If Zotero cannot be asked, a file that is here does instead — `instead` is its name, for the
+   screen to say so — and failing that whatever the last sync knew of: it may be in a cloud that is well. */
+export const GONE = 20_000;    // a signal this slow is none
 async function attachmentOf(itemKey, wanted) {
   const mine = await heldChildren(itemKey, {marks: false}).catch(() => []);
   const kept = new Set((await DB.some(wanted, mine.map(row => row.key)).catch(() => [])).map(row => row.key));
   const here = pickAttachment(mine);
   if (here && kept.has(here.key)) return here;
   const spare = pickAttachment(mine.filter(row => kept.has(row.key)));
-  try { return pickAttachment(await (spare ? inTime(askChildren(itemKey)) : askChildren(itemKey))); }
+  try { return pickAttachment(await (spare ? inTime(askChildren(itemKey), GONE) : askChildren(itemKey))); }
   catch (error) {
     if (error.status === 404 || !(spare || here)) throw error;
-    return spare || here;
+    return spare ? {...spare, instead: spare.data.filename || spare.data.title || spare.key} : here;
   }
 }
+const otherFile = name => (name ? T('본 논문 파일을 받지 못해 이 폰에 있는 다른 파일을 열었습니다 · {0}', name) : '');
+const otherWords = name => (name ? T('본 논문의 본문을 받지 못해 이 폰에 있는 다른 파일의 본문을 읽습니다 · {0}', name) : '');
 const TEXT_KEEP = 300;   // papers whose indexed text is kept; each is tens of kilobytes
 
 async function fulltextOf(attachmentKey) {
@@ -4300,14 +4313,15 @@ async function fulltextOf(attachmentKey) {
    they never disagree about what a paper offers. `offline` says which kind of failing it was: a body
    that could not be fetched is not one that was never indexed. */
 async function bodyToRead(item) {
-  let text = '', why = null;
+  let text = '', why = null, instead = '';
   try {
     const attachment = await attachmentOf(item.key, 'text');
     if (!attachment) throw new Error('이 문헌에는 PDF 첨부가 없습니다.');
+    instead = attachment.instead || '';
     text = await fulltextOf(attachment.key);
     if (!clean(text)) throw Object.assign(new Error('색인된 본문이 비어 있습니다.'), {status: 404});
   } catch (error) { why = error; }
-  if (!why) return {text, onlyAbstract: false};
+  if (!why) return {text, onlyAbstract: false, instead};
 
   const abstract = clean(item.data.abstractNote), offline = !!why.offline;
   if (abstract.length > 120) return {text: `Abstract\n\n${abstract}`, onlyAbstract: true, offline};
@@ -4598,7 +4612,8 @@ export const screenWarning = (saying, baked) =>
 function paintWarning() {
   const note = $('listen-warn');
   if (!note) return;
-  const text = listen.player ? screenWarning(listen.saying, !!listen.baked) : '';
+  const words = listen.saying === 'raw' ? otherWords(listen.instead) : '';
+  const text = listen.player ? [words, screenWarning(listen.saying, !!listen.baked)].filter(Boolean).join(' ') : '';
   note.textContent = text;
   note.hidden = !text;
 }
@@ -5092,8 +5107,24 @@ async function askTranslation(item) {
 /* The same for something that has to know before it goes on, and so does not wait long. */
 const translationFor = item => inTime(askTranslation(item)).catch(() => null);
 
+/* The words of a paper whose voice did not wait for them. The phone's own voice reads them, so that is
+   offered from here on, and so is the translation, as when they come at once. */
+function wordsAfterAll(item, {text, instead = ''}) {
+  if (listen.item !== item || listen.paper || !listen.baked || !listen.engine.available()) return;
+  listen.paper = listen.original = readable(text, {title: displayTitleOf(item)});
+  listen.instead = instead;
+  listen.voices = listen.engine.voices();
+  buildSaying();
+  askTranslation(item).then(found => {
+    if (!found || listen.item !== item || listen.translation) return;
+    listen.translation = found;
+    buildSaying();
+  }).catch(() => {});
+}
+
 async function openListen(item) {
   listen.item = item;
+  listen.instead = '';
   listen.lookAt = null; listen.ownVoiceAsked = false;
   state.resumeDismissed = false;
   localStorage.setItem(KEYS.last, item.key);   // so the library can offer to carry on
@@ -5106,11 +5137,12 @@ async function openListen(item) {
   openSheet('listen', leftListen);
   el('p', {class: 'muted small', text: '본문을 가져오는 중…'}, body);
 
-  let said, kept = false;
+  let said, kept = false, words = null;
   try {
     // A voice kept on this phone does not wait on words that would have to be fetched: it has its own.
     kept = wantsMac() && await voiceKept(item);
-    said = await (kept ? inTime(bodyToRead(item)) : bodyToRead(item));
+    words = bodyToRead(item);
+    said = await (kept ? inTime(words) : words);
   } catch (error) {
     // Even if Zotero Cloud hasn't indexed fulltext yet (and there's no abstract), a paper the Mac
     // already baked on Dropbox can still be played directly at its exact saved position.
@@ -5128,6 +5160,7 @@ async function openListen(item) {
         listen.standin = true; listen.standinAt = 0;
         const rate = readRate();
         if (useBaked({resumeSaved: true})) {
+          if (words) words.then(late => wordsAfterAll(item, late)).catch(() => {});
           buildRates(rate); buildSizes(); buildScope(); buildChain(); paintVolume(); buildSections();
           $('listen').classList.toggle('driving', driving());
           $('listen-drive').setAttribute('aria-pressed', String(driving()));
@@ -5155,6 +5188,7 @@ async function openListen(item) {
     return;
   }
   const {text, onlyAbstract} = said;
+  listen.instead = said.instead || '';
 
   const paper = readable(text, {title: displayTitleOf(item)});
   listen.paper = paper;
@@ -5893,7 +5927,7 @@ function keepAfterListening(baked) {
     audio.removeEventListener('timeupdate', watch);
     baked.keeping = true;
     const cloud = activeCloud();
-    if (cloud) keepBaked({path: baked.path, dropbox: cloud, cache: fileCache, marks: baked.times})
+    if (cloud) comingIn(keepBaked({path: baked.path, dropbox: cloud, cache: fileCache, marks: baked.times}))
       .then(kept => { baked.kept = kept; }).catch(() => {});
   };
   audio.addEventListener('timeupdate', watch);
@@ -6094,10 +6128,10 @@ function notHere(error) {
   if (!error.offline && !isOffline(error)) throw error;
   throw Object.assign(new Error(t('신호가 없습니다. 이 PDF는 아직 이 폰에 저장되지 않았습니다.')), {offline: true});
 }
-const fileBytes = (attachment, onStep) => paperFile({
+const fileBytes = (attachment, onStep) => comingIn(paperFile({
   attachment, base: dropbox.base, gdriveBase: gdrive.base, cache: fileCache, dropbox, gdrive, onStep,
   zoteroFile: async key => (await api(`/items/${key}/file`, patiently())).arrayBuffer()
-}).catch(notHere);
+})).catch(notHere);
 
 function offerArticleFallback() {
   const msg = $('paper-msg');
@@ -6175,7 +6209,7 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                trOpen: false, trLayout: 'stack', trTarget: 'ko', trBlocks: [], trMap: new Map(),
                trPending: new Set(), trFailed: new Set(), trSource: '', trActiveId: '',
                trAllBusy: false, trAllAbort: null, trObserver: null, trSyncLock: 0, trSaveTimer: null,
-               trLoadedKey: ''};
+               trLoadedKey: '', trSeen: ''};
 
 export function paperViewMode(held) {
   return held === 'pdf' ? 'pdf' : 'read';
@@ -6470,6 +6504,7 @@ async function openPaper(item, {at = 0} = {}) {
   paper.finishDismissed = false;
   if ($('paper-finish')) $('paper-finish').hidden = true;
   if ($('paper-eta')) $('paper-eta').hidden = true;
+  $('paper-instead').hidden = true;
   if (paper.viewer) { paper.viewer.destroy(); paper.viewer = null; }
   if ($('paper-ink')) $('paper-ink').disabled = true;
   disconnectArticleObserver();
@@ -6565,6 +6600,7 @@ async function openPaper(item, {at = 0} = {}) {
     if (!attachment) throw new Error('이 문헌에는 PDF 첨부가 없습니다.');
     // A mark hangs off the FILE, not off the paper: one hung off the paper is refused.
     paper.attachment = attachment;
+    if (paper.item === item) paintInstead(otherFile(attachment.instead));
     /* The voice and the marks do not wait for the page to be drawn, and they are wanted even when
        it cannot be: a paper whose file is out of reach can still be listened to and searched. */
     readAlong(item, attachment).catch(() => {});
@@ -6672,6 +6708,12 @@ function reportPaperPage(n, total) {
   }
 }
 
+/* Said for as long as the paper is open: what is on the screen, or read aloud, is not the paper's own file. */
+function paintInstead(said) {
+  if (!said) return;
+  $('paper-instead').textContent = said;
+  $('paper-instead').hidden = false;
+}
 /* The player on the PDF screen: the same one the transcript uses, so a paper carries on from
    where it was left whichever screen it is read on. */
 async function readAlong(item, attachment) {
@@ -6679,10 +6721,11 @@ async function readAlong(item, attachment) {
   for (const id of ['paper-prev', 'paper-play', 'paper-next']) $(id).hidden = false;
   const engine = speechEngine(window);
   if (!engine.available() || !attachment) return;
-  let text = '', onlyAbstract = false;
-  try { ({text, onlyAbstract} = await bodyToRead(item)); } catch (error) { sayNoVoice(true, error); return; }
+  let text = '', onlyAbstract = false, instead = '';
+  try { ({text, onlyAbstract, instead = ''} = await bodyToRead(item)); } catch (error) { sayNoVoice(true, error); return; }
   if ($('paper').hidden || paper.item !== item) return;
-  void attachment;
+  listen.instead = instead;
+  if (!attachment.instead) paintInstead(otherWords(instead));
 
   listen.paper = readable(text, {title: displayTitleOf(item)});
   listen.list = readingUnits(listen.paper, {captions: false});
@@ -8720,6 +8763,7 @@ function resetPaperTranslation() {
   paper.trPending = new Set();
   paper.trFailed = new Set();
   paper.trSavedPairs = null;
+  paper.trSeen = '';
   paper.trKeyWarned = false;
   paper.trSource = '';
   paper.trActiveId = '';
@@ -8837,10 +8881,26 @@ export function buildTranslationNoteHtml(title, target, blocks, map) {
   return out.length > 1 ? out.join('\n') : '';
 }
 
+/* The words of a translation note, however its HTML has been put since. */
+const savedWords = html => parseNotePairs(html || '').pairs.map(pair => clean(pair.translation)).join('\n');
+
+/* A note that is about to be written over has been on this screen first. One that has not — the answer was
+   slow, or it was changed on the Mac since the last sync — is put there instead of being written over;
+   where nothing of it fits this text, it is said that there is one. Pressing again then goes ahead. */
+function showBeforeOver(item, note) {
+  TRANSLATIONS.set(item.key, note);
+  paper.trSeen = '';
+  paper.trSource = '';
+  const shown = takeSavedNote(note);
+  paper.trSeen = note.key;
+  toast(shown ? t('Zotero에 저장된 번역이 있어 덮어쓰지 않고 불러왔습니다')
+              : t('Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 지금 번역으로 바꿉니다'));
+}
+
 async function saveTranslationToZotero() {
   if (!paper.item) return;
   const item = paper.item;
-  const target = paper.trTarget;
+  const target = paper.trTarget, seen = paper.trSeen;
   const html = buildTranslationNoteHtml(displayTitleOf(item), target, paper.trBlocks, paper.trMap);
   if (!html) { toast('저장할 번역이 없습니다'); return; }
   const savedCount = paper.trBlocks.reduce((n, b) => n + (paper.trMap.has(b.hash) ? 1 : 0), 0);
@@ -8849,10 +8909,17 @@ async function saveTranslationToZotero() {
   try {
     const existing = await askTranslation(item);       // not known is not "none": that saved a second one
     let noteKey = existing && existing.key && existing.target === target ? existing.key : '';
+    const stillHere = () => paper.item === item && paper.trTarget === target;
     if (noteKey) {
       try {
         const curRes = await api(`/items/${noteKey}`);
         const curJson = await curRes.json();
+        const now = (curJson.data && curJson.data.note) || existing.html;
+        if (seen !== noteKey || savedWords(now) !== savedWords(existing.html)) {
+          if (stillHere()) showBeforeOver(item, {...existing, html: now});
+          else toast('Zotero에 다른 번역 노트가 있어 저장하지 않았습니다');
+          return;
+        }
         await api(`/items/${noteKey}`, {
           method: 'PATCH',
           body: {note: html},
@@ -8876,7 +8943,8 @@ async function saveTranslationToZotero() {
       noteKey = (created && created.key) || '';
     }
     TRANSLATIONS.set(item.key, {key: noteKey, html, target});
-    if (paper.item === item && paper.trTarget === target) {
+    if (stillHere()) {
+      paper.trSeen = noteKey;
       paper.trSource = 'zotero';
       paper.trSavedCount = savedCount;
       updateTrStatus();
@@ -9002,6 +9070,8 @@ async function translateBlockById(id, {force = false, replace = false, signal = 
       toast('AI 번역 키가 거부되어 무료 자동 번역으로 전환했습니다');
     }
     if (res && res.text) {
+      // The saved translation came while this one was being made, and it is the one that is kept.
+      if (!replace && paper.trMap.has(block.hash)) { updateTrBlockUI(block); return 'skipped'; }
       paper.trMap.set(block.hash, res.text);
       if (paper.trSource !== 'zotero') paper.trSource = res.provider || '';
       updateTrBlockUI(block);
@@ -9202,11 +9272,22 @@ function renderPaperTranslation({focusId = ''} = {}) {
   if (initialId) syncTrToBlock(initialId, {scrollPane: true});
 }
 
+/* A saved translation, put on the screen in place of whatever a machine has made of the same paragraphs.
+   Whether any of it was: only a note that has been seen may be written over. */
+function takeSavedNote(note) {
+  const {pairs} = parseNotePairs(note.html);
+  paper.trSavedPairs = pairs;
+  const fits = applySavedPairsToBlocks(pairs);
+  if (fits) paper.trSeen = note.key;
+  for (const block of paper.trBlocks) updateTrBlockUI(block);
+  return fits;
+}
+
 function applySavedPairsToBlocks(pairs) {
-  if (!pairs || !pairs.length || !paper.trBlocks.length) return;
+  if (!pairs || !pairs.length || !paper.trBlocks.length) return false;
   const sample = pairs.slice(0, 6).map(p => (p && p.tr) || '').join(' ');
   const looksKorean = /[\uAC00-\uD7A3]/.test(sample);
-  if ((paper.trTarget === 'en' && looksKorean) || (paper.trTarget === 'ko' && sample.length > 20 && !looksKorean)) return;
+  if ((paper.trTarget === 'en' && looksKorean) || (paper.trTarget === 'ko' && sample.length > 20 && !looksKorean)) return false;
   const matched = matchSavedTranslation(paper.trBlocks, pairs);
   if (matched.size) {
     paper.trSource = 'zotero';
@@ -9216,6 +9297,7 @@ function applySavedPairsToBlocks(pairs) {
       if (blk && txt) paper.trMap.set(blk.hash, txt);
     }
   }
+  return matched.size > 0;
 }
 
 async function loadSavedTranslationsForPaper() {
@@ -9231,7 +9313,7 @@ async function loadSavedTranslationsForPaper() {
   const cacheKey = `${paper.item.key}:${paper.trTarget}`;
   if (paper.trLoadedKey === cacheKey) {
     // Re-match stored Zotero translation pairs if blocks rebuilt (e.g. raw PDF pages -> mobile article).
-    if (paper.trSavedPairs) applySavedPairsToBlocks(paper.trSavedPairs);
+    if (paper.trSavedPairs && applySavedPairsToBlocks(paper.trSavedPairs)) paper.trSeen = (TRANSLATIONS.get(paper.item.key) || {}).key || '';
     return;
   }
   const item = paper.item;
@@ -9245,17 +9327,17 @@ async function loadSavedTranslationsForPaper() {
     }
   } catch (_) {}
   try {
-    const note = await translationFor(item);
-    if (paper.item !== item) return;
-    if (note && note.html) {
-      const {pairs} = parseNotePairs(note.html);
-      paper.trSavedPairs = pairs;
-      applySavedPairsToBlocks(pairs);
-    } else {
-      paper.trSavedPairs = [];
-    }
-    // Without an answer about this paper it is asked again next time, not put down as having none.
-    if (TRANSLATIONS.has(item.key)) paper.trLoadedKey = cacheKey;
+    /* A slow answer is not waited for before anything is shown, but it is shown when it comes. Without one
+       the paper is asked about again next time, not put down as having none. */
+    const settled = note => {
+      paper.trLoadedKey = cacheKey;
+      if (note && note.html) takeSavedNote(note); else paper.trSavedPairs = [];
+    };
+    const asked = askTranslation(item), stillOn = () => paper.item === item && `${item.key}:${paper.trTarget}` === cacheKey;
+    paper.trSavedPairs = [];
+    await inTime(asked).then(note => { if (stillOn()) settled(note); }, () => {
+      asked.then(note => { if (stillOn() && paper.trLoadedKey !== cacheKey) settled(note); }).catch(() => {});
+    });
   } catch (_) {}
 }
 
@@ -10581,16 +10663,17 @@ function paintSettings() {
      is fetched once more: being asked by hand is reason enough to give it another try. */
   const check = setGo(about.card, t('업데이트 확인'), async () => {
     check.disabled = true;
+    // Said on the button, for as long as it goes on: a build may take a minute to come down.
+    check.textContent = t('새 버전을 확인하고 받는 중…');
     try {
       const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
       if (!reg) { toast('이 브라우저에는 설치되어 있지 않습니다'); return; }
-      toast('확인 중…');
       const [news, asked] = await Promise.all([askWorker({ask: 'look', again: true}), reg.update().then(() => true, () => false)]);
       if (news ? news.error : !asked) toast('확인하지 못했습니다');
       else if (news && news.build && news.build !== BUILD) { toast('새 버전을 받았습니다. 다시 엽니다'); setTimeout(() => location.reload(), 900); }
       else toast('최신입니다');
     } catch (_) { toast('확인하지 못했습니다'); }
-    finally { check.disabled = false; }
+    finally { check.disabled = false; check.textContent = t('업데이트 확인'); }
   });
   /* When a phone holds on to an old copy anyway — iOS can keep a home-screen app on its own shell for
      days — this throws the shell away and fetches it again (afresh, in index.html). The library is in IndexedDB and
@@ -12986,9 +13069,10 @@ function heardOf(news) {
   if (appCopy.build) swapSoon();
 }
 /* The list as it is when the app is opened: no paper, menu or search over it, not scrolled down or narrowed, nothing on
-   its way to Zotero, no first sync half way — and no key in the address, waiting to be put on a home screen. */
+   its way to Zotero, no file on its way here, no first sync half way — and no key in the address, waiting to be put on a home
+   screen. */
 export const nothingToLose = () => document.visibilityState !== 'hidden' && appCopy.untouched && account.ready && account.version > 0
-  && !sheets.length && !floating && !state.picking && !writesOut && !location.hash && !(($('list').scrollTop || 0) > 40)
+  && !sheets.length && !floating && !state.picking && !writesOut && !filesIn && !location.hash && !(($('list').scrollTop || 0) > 40)
   && ![state.q, state.status, state.collection, state.tag, state.minRating].some(Boolean);
 /* Once for each build. Should the page come back as this one all the same, that is left at that. */
 function onlyOnce(build) {

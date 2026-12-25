@@ -76,7 +76,15 @@
       [].forEach.call(box.querySelectorAll('[data-en]'), function (node) { node.textContent = node.getAttribute('data-en'); });
     }
     find('stuck-why').textContent = said(why);
-    find('stuck-again').onclick = function () { find('stuck-again').disabled = true; afresh().then(reload, reload); };
+    find('stuck-again').onclick = function () {
+      find('stuck-again').disabled = true;
+      find('stuck-signal').hidden = true;
+      afresh().then(reload, function (why) {
+        if (!why || !why.offline) { reload(); return; }
+        find('stuck-signal').hidden = false;
+        find('stuck-again').disabled = false;
+      });
+    };
     box.hidden = false;
     newcomer();
   }
@@ -94,7 +102,7 @@
       clearTimeout(patience);
       if (event.data && event.data.again) reload(); else show(why);
     };
-    worker.postMessage({ask: 'failed', why: said(why)}, [line.port2]);
+    worker.postMessage({ask: 'failed', why: said(why), build: document.querySelector('meta[name="build"]').content}, [line.port2]);
   }
   /* Every copy of the app on this phone thrown away, to be fetched again. The library is in IndexedDB and is not
      touched, nor is pdf.js. The site is heard from first: what goes here is all there is to open. */
@@ -102,7 +110,11 @@
     return Promise.race([
       fetch('index.html?at=' + Date.now(), {cache: 'no-store'}),
       new Promise(function (_, give) { setTimeout(function () { give(new Error('')); }, 10000); })
-    ]).then(function (answer) {
+    ]).catch(function (why) {
+      var lost = new Error(said(why));
+      lost.offline = true;
+      throw lost;
+    }).then(function (answer) {
       if (!answer.ok) throw new Error(String(answer.status));
       return window.caches ? caches.keys() : [];
     }).then(function (names) {
@@ -341,6 +353,7 @@
         <button id="paper-font-up" class="pill" type="button" aria-label="글자 크게">가+</button>
       </div>
     </div>
+    <p id="paper-instead" class="warn-line" role="status" hidden></p>
     <div id="paper-strip" class="art-strip" role="navigation" aria-label="그림 바로가기" hidden></div>
   </header>
   <div id="paper-menu" class="menu" hidden>
@@ -530,6 +543,7 @@
     <h1 data-en="The app did not open">앱이 열리지 않았습니다</h1>
     <p class="setup-said" data-en="The papers saved on this phone, and changes not sent yet, are still here. A repaired version opens by itself as soon as there is one.">이 폰에 저장된 논문과 아직 보내지 않은 변경은 그대로 있습니다. 고친 버전이 나오면 저절로 열립니다.</p>
     <button id="stuck-again" class="primary" type="button" data-en="Retry">다시 시도</button>
+    <p id="stuck-signal" class="setup-said" data-en="There is no signal. Press this again when there is." hidden>신호가 없습니다. 신호가 있을 때 다시 눌러 주세요.</p>
     <p id="stuck-why" class="set-note"></p>
   </div>
 </section>

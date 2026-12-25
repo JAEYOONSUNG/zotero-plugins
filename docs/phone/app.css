@@ -663,7 +663,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 
 .toast { position:fixed; left:50%; bottom:calc(var(--bottom) + 78px); transform:translateX(-50%);
          background:var(--ink); color:var(--card); padding:10px 16px; border-radius:999px; font-size:14px;
-         font-weight:500; z-index:50; max-width:85vw; text-align:center; box-shadow:var(--over);
+         font-weight:500; z-index:50; width:max-content; max-width:85vw; text-align:center; box-shadow:var(--over);
          display:flex; align-items:center; gap:12px; }
 /* The way to take back what the line is about, for as long as the line is up. */
 .toast .undo { flex:none; font-size:14px; font-weight:700; color:var(--card); opacity:.72;
@@ -811,7 +811,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
                         box-shadow:var(--over); }
 @keyframes pop { from { transform:scale(.92); opacity:0 } to { transform:none; opacity:1 } }
 @media (prefers-reduced-motion:reduce) { .menu { animation:none } }
-.menu-row { display:flex; align-items:center; gap:11px; width:100%; min-height:44px; text-align:start;
+.menu-row { flex:none; display:flex; align-items:center; gap:11px; width:100%; min-height:44px; text-align:start;
             padding:10px; border-radius:10px; font-size:15px; }
 .menu-row:active { background:var(--track); }
 .menu-row svg { width:19px; height:19px; flex:none; }

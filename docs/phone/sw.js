@@ -193,8 +193,10 @@ self.addEventListener('fetch', event => {
 /* ---------- what a page asks ---------- */
 /* The page did not come up. The build before it is given instead, and this one not again; if there is none, every
    file of what is out now is fetched afresh. Either way there is something to be opened again. */
-async function setBack({why}) {
-  const name = using || await best();
+async function setBack({why, build}) {
+  /* The page says which build it is of: a worker started again since does not know, and by now there may be a newer
+     one here that nobody has opened. One that is not here any more has nothing to be written beside. */
+  const name = !build ? using || await best() : (await builds()).some(held => held.name === build) ? build : '';
   if (name) await note(await caches.open(name), 'failed', why || 'failed');
   using = null;
   if ((await builds()).every(build => build.failed)) {

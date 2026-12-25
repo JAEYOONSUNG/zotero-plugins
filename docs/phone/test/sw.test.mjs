@@ -571,6 +571,26 @@ test('a build that did not come up is not given again, and the one before it is'
   assert.equal((await p.visit()).build, 'nonmun-v72', 'until there is a newer one');
 });
 
+test('what did not come up is held against the build of that page, not against one that came in behind it', async () => {
+  const p = await used('nonmun-v70');
+  p.deploy(release('nonmun-v71'));
+  p.slow.set('files.js', 30_000);
+  const page = await p.run(p.open());
+  assert.equal(page.build, 'nonmun-v70', 'the new one takes too long to be waited for');
+  await p.rest();
+  p.slow.clear();
+  p.restart();                                                // iOS stops the worker, and it no longer knows
+  assert.deepEqual(await p.run(p.tell(page, {ask: 'failed', why: 'x', build: 'nonmun-v70'})), {again: true});
+  page.close();
+  const next = await p.run(p.open());
+  assert.equal(next.build, 'nonmun-v71', 'which nobody has opened yet, and which there is nothing against');
+  assert.equal((await p.run(p.tell(next, {ask: 'look'}))).failed, '');
+  // One that is no longer here has nothing to be held against it, and nor has any other.
+  assert.deepEqual(await p.run(p.tell(next, {ask: 'failed', why: 'x', build: 'nonmun-v1'})), {again: true});
+  next.close();
+  assert.equal((await p.run(p.open())).build, 'nonmun-v71');
+});
+
 test('asked for by hand, a build that did not come up is fetched once more and tried again', async () => {
   const p = await used('nonmun-v70');
   p.deploy(release('nonmun-v71'));
@@ -674,6 +694,8 @@ const GUARD = [...parseHTML(read('index.html')).document.querySelectorAll('head 
    name it asks for is there. `then` is what the reader, the signal or the site does while it is on the screen. */
 async function load(p, {language = 'ko-KR', stored = {}, session = new Map(), silent = false} = {}) {
   const page = await p.run(p.open()), {document} = parseHTML(read('index.html'));
+  // The page is of the build it came out of.
+  document.querySelector('meta[name="build"]').setAttribute('content', /nonmun-v[\w.]+/.exec(page.files.get('./'))?.[0] || '');
   const heard = {}, onTurn = [], onFound = new Set();
   const on = (type, fn) => { (heard[type] ||= []).push(fn); };
   const outOf = ({by}) => by && {
@@ -833,6 +855,36 @@ test('stuck with no signal, it opens by itself when there is some, or when the a
     const next = await launch(p, {session: app.session});
     assert.deepEqual(next.trail, ['nonmun-v71'], `${type}: the site is asked again`);
   }
+});
+
+test('tried again by hand with no signal, the page says that there is none, and can be tried again', async () => {
+  const p = phone();
+  p.deploy(release('nonmun-v70', {broken: 'throw new TypeError("broken");'}));
+  await p.run(p.update());
+  const app = await launch(p), $ = id => app.document.getElementById(id);
+  assert.equal($('stuck-signal').hidden, true);
+  p.signal.on = false;
+  $('stuck-again').onclick();
+  assert.equal($('stuck-again').disabled, true);
+  await until(p, () => !$('stuck-signal').hidden);
+  assert.match($('stuck-signal').textContent, /신호가 없습니다/);
+  assert.equal($('stuck-again').disabled, false);
+  assert.equal(app.reloaded, false, 'the same page again would say nothing');
+  p.signal.on = true;
+  p.deploy(release('nonmun-v71'));
+  $('stuck-again').onclick();
+  assert.equal($('stuck-signal').hidden, true);
+  await until(p, () => app.reloaded);
+  app.leave();
+  assert.deepEqual((await launch(p, {session: app.session})).trail, ['nonmun-v71']);
+});
+
+test('the worker is told which build the page is of', async () => {
+  const p = await used('nonmun-v70'), heard = [];
+  const app = await load(p, {silent: true}), {fire} = app.page.by;
+  app.page.by.fire = (type, extra) => { if (type === 'message') heard.push(extra.data); return fire(type, extra); };
+  app.gate.fail(new Error('x'));
+  assert.deepEqual(heard, [{ask: 'failed', why: 'x', build: 'nonmun-v70'}]);
 });
 
 test('an app that is slow to come up is said to be, and nothing is said any more once it has', async () => {
