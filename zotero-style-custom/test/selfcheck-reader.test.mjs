@@ -770,3 +770,47 @@ test('a page the links are read from needs the tab selected, and only while Zote
   await Live.run(here.Z, here.runtime, {io: here.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
   assert.ok(!here.calls.selected.includes('tab-check'), `nothing was selected under the reader's hands (selected ${here.calls.selected.join(', ') || 'nothing'})`);
 });
+
+test('the raised reference numbers of page 1 are counted on their own and one is pressed; a page without any says so', async () => {
+  /* 0.59.79 took these links away on page 1 of many papers and every step still passed. */
+  const NAME = 'references: a raised number in the text of page 1';
+  const links = [{label: '[1]', numbers: [1], node: 'bracket'}, {label: '5–7', numbers: [5, 6, 7], node: 'raised'}];
+  const go = async ({found = links, opens = [5, 6, 7], closes = true, text = []} = {}) => {
+    const f = liveFake(), handle = f.runtime.readerAssist.diagnose(f.reader, {});
+    handle.session = {...handle.session, refs: Array.from({length: 9}, (_, i) => ({num: i + 1}))};
+    let open = false; const pressed = [];
+    handle.figures = async () => ({list: [], atEnd: false});
+    handle.drawLinks = handle.redrawLinks = async () => found.length;
+    handle.citationLinks = page => page === 1 ? found : [];
+    handle.pressLink = (number, node) => { pressed.push(node); open = opens.length > 0; return {pressed: true}; };
+    handle.citationState = () => ({open, numbers: open ? opens : []});
+    handle.closeCitation = () => { if (closes) open = false; };
+    const vdoc = f.reader._internalReader._primaryView._iframeWindow.document;
+    const box = (node, height) => { node.getBoundingClientRect = () => ({left: 0, top: 0, right: 90, bottom: height, width: 90, height}); };
+    box(vdoc.querySelector('.textLayer span'), 12);
+    for (const word of text) { const span = vdoc.createElement('span'); span.textContent = word; box(span, /^\d/.test(word) ? 7 : 12); vdoc.querySelector('.textLayer').appendChild(span); }
+    const report = await Live.run(f.Z, f.runtime, {io: f.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+    return {step: report.steps.find(s => s.name.startsWith(NAME)), pressed, open};
+  };
+  const good = await go();
+  assert.equal(good.step.pass, true, good.step.detail);
+  assert.match(good.step.detail, /1 raised reference number\(s\) linked \(5–7\), 1 other reference link\(s\)/);
+  assert.match(good.step.detail, /pressed 5–7: reference 5, 6, 7 opened and closed/);
+  assert.deepEqual(good.pressed, ['raised'], 'the raised number is pressed, once');
+  assert.equal(good.open, false, 'nothing is left open');
+  assert.match((await go({opens: [9]})).step.detail, /pressing 5–7 opened reference 9/);
+  assert.equal((await go({opens: [9]})).step.pass, false);
+  assert.match((await go({opens: []})).step.detail, /pressing 5–7 opened nothing/);
+  assert.equal((await go({closes: false})).step.pass, false, 'a popover that stays is a failure');
+  const none = await go({found: [links[0]]});
+  assert.equal(none.step.pass, true);
+  assert.match(none.step.detail, /no raised reference number in the text of page 1/);
+  assert.deepEqual(none.pressed, []);
+  // What 0.59.79 did: the numbers are there, after the words of the text, and not one of them is a link.
+  const lost = await go({found: [], text: ['moss grows on stone', '1', '. It drinks the rain', '2,3', ' and keeps it for weeks', '4–6']});
+  assert.equal(lost.step.pass, false);
+  assert.match(lost.step.detail, /none of the raised reference numbers in the text of page 1 is a link .* 3 small number\(s\) right after a word/);
+  // Names and addresses are not words of the text, and numbers beyond the reference list name nothing in it.
+  const cover = await go({found: [], text: ['Mira Fenwick', '1,2', ', Otto Brandel', '2', ', Ines Calloway', '3', 'Institute of Moss, Norland.', '2', 'School of Ferns', '3', 'pages of moss', '44', 'more moss', '45', 'still moss', '46']});
+  assert.equal(cover.step.pass, true, cover.step.detail);
+});

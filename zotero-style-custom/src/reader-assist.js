@@ -4074,7 +4074,7 @@
   }
   /* Find bracketed ([1–5]), author-year ((Tesson et al., 2022)), AND superscript numeric (1–5, 6, 12–14)
      inline reference citations on one laid-out PDF page. */
-  function citationBoxes(doc,pageEl,layer,refs,pageNum){
+  function citationBoxes(doc,pageEl,layer,refs,pageNum,prose=null){
    const out=[];
    if(!refs||!refs.length)return out;
    const page=pageEl.getBoundingClientRect();
@@ -4103,33 +4103,27 @@
        neighbours exhausts the four-span lookback on a tagged PDF (Nature, Science, a Word export)
        and every superscript citation in it is silently skipped. */
     const spans=Array.from(layer.querySelectorAll('span:not(.markedContent)')).filter(s=>s.childNodes.length&&String(s.textContent||'').trim());
-    // Page 1 title/author/affiliation front-matter uses superscripts ("Anna Olina²˒⁴") for institutions,
-    // never bibliography citations. Find where Abstract/Introduction starts, or detect a pure cover page.
-    let frontMatterBottom=-Infinity;
-    if(pageNum===1){
-     const bodyHeadRe=/^(?:abstract|summary|introduction|main|significance|background|overview|1\.?\s+introduction)\b/i;
-     for(const s of spans){
-      const txt=String(s.textContent||'').trim();
-      if(bodyHeadRe.test(txt)&&txt.length<=40){
-       const hr=s.getBoundingClientRect();
-       if(hr.height>1){frontMatterBottom=hr.top;break;}
-      }
-     }
-     if(frontMatterBottom===-Infinity){
-      const rawJoined=spans.map(s=>String(s.textContent||'').trim()).join(' ');
-      const whole=typeof FIG.repairLigatures==='function'?FIG.repairLigatures(rawJoined):rawJoined;
-      if(/\b(?:affiliations?|correspond(?:ing|ence)|communicating\s+authors?)\b/i.test(whole)||/@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(whole)){
-       frontMatterBottom=Infinity;
-      }
-     }
-    }
+    /* Page 1 also carries the names and addresses of the authors, whose superscripts ("Anna Olina²˒⁴",
+       "¹Institute of …") are never citations. Where they stand differs from paper to paper: above a heading,
+       above a text that has none, or in small print under it. What does not differ is that they stand after a
+       name or an address, not after the words of a sentence. So a number on page 1 is a citation when the
+       letters before it are found in the page's prose. Letters only: the extractor drops the superscripts. */
+    const letters=value=>String(value||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}]+/gu,'');
+    const said=letters(prose&&prose.said),filed=letters(prose&&prose.filed);
+    const inSentence=i=>{
+     let before='';
+     for(let j=i-1;j>=0&&letters(before).length<16;j--)before=String(spans[j].textContent||'')+' '+before;
+     const tail=letters(before).slice(-16);
+     if(tail.length<4)return false;
+     // Prose found among the front matter has to end in a word of prose here too, or the last author would pass.
+     return said.includes(tail)||(filed.includes(tail)&&(before.match(/\p{L}+/gu)||[]).slice(-2).some(word=>/^\p{Ll}{4,}$/u.test(word)));
+    };
     for(let i=1;i<spans.length;i++){
      const sp=spans[i];
      const raw=String(sp.textContent||'').trim();
      if(!/^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(raw))continue;
      const r=sp.getBoundingClientRect();
      if(!(r.width>1&&r.height>1))continue;
-     if(r.top<frontMatterBottom)continue;
      let prev=null,prevR=null;
      for(let j=i-1;j>=Math.max(0,i-4);j--){
       const cand=spans[j],cr=cand.getBoundingClientRect();
@@ -4145,6 +4139,7 @@
      const prevText=String(prev.textContent||'');
      const nextText=spans[i+1]?String(spans[i+1].textContent||''):'';
      if(!FIG.isSafeSupContext(raw,prevText,maxNum,nextText))continue;
+     if(pageNum===1&&!inSentence(i))continue;
      const nums=FIG.expandNumericList(raw,maxNum).filter(n=>byNum.has(n));
      if(!nums.length)continue;
      const b={
@@ -4170,6 +4165,17 @@
     }
    }
    return out;
+  }
+  /* The prose of page n as the extractor read it: `said`, its sentences and captions, and `filed`, what it put
+     aside with the names, addresses and dates, where the first lines of an abstract set beside them can end up.
+     Prose is known by its words: in a list of names or an address nearly all of them begin with a capital. */
+  function proseOfPage(structured,n){
+   const paper=structured||{},said=[];
+   const isProse=text=>{const words=text.match(/\p{L}{4,}/gu)||text.match(/\p{L}+/gu)||[];return words.filter(word=>/^\p{Lu}/u.test(word)).length*3<=words.length*2;};
+   const here=rows=>(rows||[]).filter(row=>row&&Number(row.page)+PAGE_BASE===n).map(row=>String(row.text||''));
+   for(const section of paper.sections||[])if(section&&section.kind!=='back')for(const paragraph of section.paragraphs||[])said.push(...here(paragraph.sentences));
+   return {said:[...said,...here(paper.captions)].filter(isProse).join(' '),
+           filed:here(paper.skipped&&paper.skipped.other).flatMap(text=>text.split(/(?<=[.!?])\s+/)).filter(isProse).join(' ')};
   }
   function drawFigureLinks(session,{force=false}={}){
    const items=allFigItems(session),refs=session.refs||[];
@@ -4220,7 +4226,7 @@
      }
     }
     if(refs.length){
-     for(const box of citationBoxes(doc,pageEl,layer,refs,pageNum)){
+     for(const box of citationBoxes(doc,pageEl,layer,refs,pageNum,pageNum===1?proseOfPage(session.structured,1):null)){
       const first=refs.find(r=>r.id===box.refIds[0]);
       const link=doc.createElementNS(HTML,'div');
       link.setAttribute(REF_LINK,box.refIds.join(','));
@@ -5169,6 +5175,7 @@
              start:viewContainers(session).map(node=>node.style?String(node.style.getPropertyValue('margin-inline-start')||''):'')};
     },
     async drawLinks(){await loadFigures(session);wireFigureLinks(session);return drawFigureLinks(session);},
+    async redrawLinks(){await loadFigures(session);wireFigureLinks(session);return drawFigureLinks(session,{force:true});},
     linkSample(){
      const doc=viewerDoc(reader);
      if(!doc)return [];
@@ -5182,9 +5189,9 @@
        proved the half of the path that was never broken. What matters is that the pointerup is taken
        (`defaultPrevented`), because the same pointerup reaches Zotero's own listener on the viewer's
        window and navigates the reader away if it is not. */
-    pressLink(number){
+    pressLink(number,link=null){
      const doc=viewerDoc(reader);
-     const node=doc&&doc.querySelector('['+FIG_LINK+'="'+String(number)+'"]');
+     const node=link||(doc&&doc.querySelector('['+FIG_LINK+'="'+String(number)+'"]'));
      if(!node)return false;
      const win=doc.defaultView;
      let box=null;try{box=node.getBoundingClientRect();}catch(_){}
@@ -5226,6 +5233,18 @@
              reachedWindow:!!sawIt,atWindow:sawIt,
              kind:String(up.constructor&&up.constructor.name||'Event'),at};
     },
+    /* The reference links on one page, as the reader sees them: the text under each and the numbers it opens. */
+    citationLinks(page){
+     const doc=viewerDoc(reader),byId=new Map((session.refs||[]).map(r=>[r.id,r.num]));
+     return Array.from(doc?doc.querySelectorAll('.page[data-page-number="'+page+'"] ['+REF_LINK+']'):[]).map(node=>({
+      label:node.getAttribute('data-sc-ra-ref-label')||'',numbers:String(node.getAttribute(REF_LINK)||'').split(',').map(id=>byId.get(id)||0),node}));
+    },
+    /* The popover such a link opens: the numbers of the references in it. */
+    citationState(){
+     const pop=session.citePop,open=!!pop&&!pop.hidden;
+     return {open,numbers:open?Array.from(pop.querySelectorAll('.sc-ref-num')).map(n=>Number((String(n.textContent||'').match(/\d+/)||[])[0])||0):[]};
+    },
+    closeCitation(){closeCitationPopover(session);},
     selectionPopup(params,append){return selectionPopup({reader,doc:session.doc,params,append});},
     readAloudState:()=>builtInState(reader),
     /* The AI round trip through the panel's own summary and chat code (runSummary, sendQuick, the Stop button), on

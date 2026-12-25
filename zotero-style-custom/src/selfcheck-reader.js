@@ -881,6 +881,44 @@
           detail: `p. ${page} "${truncate(unit.text, 50)}": ${px.length} box(es) ${inside ? 'inside' : 'OUTSIDE'} the page, ${Math.round(agree.coverage * 100)}% on text-layer spans, ${Math.round(agree.recall * 100)}% of its words in the ${agree.spans} spans it touches (need 50%/50%)`};
       });
 
+      /* 0.59.79 took the reference links off page 1 of every paper that has an e-mail address there and no
+         heading, and nothing here noticed: this counts them on their own and presses one. A paper whose first
+         page cites nothing by a raised number (a cover page, [1], names and years) passes and says so; one where
+         small numbers follow the words of the text (never a name: those have a capital) and none is a link fails. */
+      await check('references: a raised number in the text of page 1 opens the reference it names', async () => {
+        if (!handle.citationLinks) return {pass: true, detail: 'this build has no reference links'};
+        await handle.figures();
+        const paint = await paintPages([1], {tries: 18});
+        await handle.redrawLinks(); // the steps before this one changed the zoom, which takes drawn links off a page
+        const laid = Number((paint.got[0] || {}).spans) || 0;
+        const links = handle.citationLinks(1), raised = links.filter(link => /^\d/.test(link.label));
+        const box = pageBox(1);
+        const spans = textSpans(box && box.el), known = ((handle.session || {}).refs || []).length;
+        const cited = spans.filter((s, i) => i && /^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(clean(s.text))
+          && clean(s.text).match(/\d+/g).every(n => Number(n) >= 1 && Number(n) <= known)
+          && /(?<!\p{L})\p{Ll}{4,}$/u.test(clean(spans[i - 1].text)) && s.rect.height < spans[i - 1].rect.height * 0.85).length;
+        const data = {laid, links: links.length, raised: raised.map(link => link.label), smallNumbersAfterAWord: cited};
+        const count = `${raised.length} raised reference number(s) linked${raised.length ? ' (' + raised.map(link => link.label).join(' · ') + ')' : ''}, ${links.length - raised.length} other reference link(s), ${cited} small number(s) right after a word of the text`;
+        if (!laid) return {pass: false, data, detail: `pdf.js laid out no text on page 1${paint.hidden ? ' (the window is hidden)' : ''}`};
+        // One or two can be footnote marks or a word cut at a line end.
+        if (!raised.length && cited > 2) return {pass: false, data, detail: `none of the raised reference numbers in the text of page 1 is a link \u00b7 ${count}`};
+        if (!raised.length) return {pass: true, data, detail: `no raised reference number in the text of page 1 · ${count}`};
+        await sleep(750); // one press is one answer: a second one within 700 ms is swallowed
+        const want = raised[0], pressed = handle.pressLink(0, want.node);
+        for (let i = 0; i < 20 && !handle.citationState().open; i++) await sleep(100);
+        const shown = handle.citationState();
+        handle.closeCitation();
+        const after = handle.citationState();
+        await sleep(750);
+        const problems = [];
+        if (!pressed) problems.push('the link could not be pressed');
+        if (!shown.open) problems.push(`pressing ${want.label} opened nothing`);
+        else if (String(shown.numbers) !== String(want.numbers)) problems.push(`pressing ${want.label} opened reference ${shown.numbers.join(', ') || '?'}`);
+        if (after.open) problems.push('the reference stayed open after it was closed');
+        return {pass: !problems.length, data: {...data, pressed: want.label, shown: shown.numbers},
+          detail: (problems.length ? problems.join(' ; ') + ' \u00b7 ' : '') + `${count} \u00b7 pressed ${want.label}: reference ${shown.numbers.join(', ') || 'none'} opened${after.open ? '' : ' and closed'}`};
+      });
+
       await check('figures: pressing a link opens the figure beside the text, not over it', async () => {
         if (!handle.figures || !handle.pressLink) return {pass: true, detail: 'this build has no figure window'};
         const found = await handle.figures();

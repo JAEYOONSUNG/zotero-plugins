@@ -2909,3 +2909,82 @@ test('1페이지 저자 소속 위첨자(2,4 / 2,6)에는 참고문헌 점선 �
  diag.release();
  f.stop();
 });
+
+/* Page 1 as pdf.js lays it out: [text, left, top, width, height] per span. All of it is made up. */
+async function firstPage(rows,{sections=[],captions=[],filed=[],pages=1}={}){
+ const f=fixture({structured:{title:'A made-up study of moss',abstract:'',sections,captions,
+  references:Array.from({length:12},(_,i)=>({page:9,text:`${i+1}. Writer${i+1}, A. et al. Made-up reference number ${i+1}. J. Moss 20${10+i}.`})),
+  footnotes:[],skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:filed.map(text=>({page:0,text,reason:'front matter: authors or other front matter'}))},stats:{pages:10}}});
+ await f.sync();
+ const linked=[];
+ for(let n=1;n<=pages;n++){
+  const page=f.viewDoc.querySelector(`.page[data-page-number="${n}"]`);
+  page.getBoundingClientRect=()=>({left:0,top:0,right:600,bottom:800,width:600,height:800});
+  const layer=f.viewDoc.createElement('div');layer.className='textLayer';
+  for(const [text,left,top,width,height] of rows){
+   const span=f.viewDoc.createElement('span');span.textContent=text;
+   span.getBoundingClientRect=()=>({left,top,right:left+width,bottom:top+height,width,height});
+   layer.appendChild(span);
+  }
+  page.appendChild(layer);linked.push(page);
+ }
+ const diag=f.service.diagnose(f.reader,{});
+ await diag.drawLinks();
+ const labels=n=>[...linked[n-1].querySelectorAll('[data-sc-ra-ref]')].map(node=>node.getAttribute('data-sc-ra-ref-label'));
+ return {f,diag,page:linked[0],labels,end(){diag.release();f.stop();}};
+}
+const prose=(...texts)=>[{heading:'',level:1,page:0,kind:'body',paragraphs:[para(0,...texts)]}];
+// An author line, a text without a heading, and the addresses in small print under it, with an e-mail address.
+const NAMES=[['Mira Fenwick',60,100,80,14],['1,2',141,98,14,9],[', Otto Brandel',156,100,80,14],['2',237,98,5,9],['& Ines Calloway',244,100,90,14],['3',335,98,5,9]];
+const ADDRESSES=[['1',60,740,4,6],['Institute of Moss, Northtown, Norland.',65,741,150,9],['2',216,740,4,6],['School of Ferns, Southtown, Sudland.',221,741,150,9],['3',372,740,4,6],['Fern College, Westtown, Vestland. e-mail: mira@moss.example',377,741,200,9]];
+
+test('첫 쪽에 초록 제목이 없고 이메일이 있어도 본문 위첨자 번호에는 링크가 달리고, 저자와 소속 번호에는 달리지 않는다',async()=>{
+ const p=await firstPage([...NAMES,
+  ['Mosses hold water for weeks',60,300,150,12],['4',211,298,5,8],['. Their leaves close at noon',217,300,150,12],['5–7',368,298,14,8],[' and open again.',383,300,80,12],
+  ['Roots are missing in every species (Bryum)',60,320,220,12],['8,9',281,318,14,8],['.',296,320,3,12],
+  ...ADDRESSES],
+  {sections:prose('Mosses hold water for weeks.','Their leaves close at noon and open again.','Roots are missing in every species (Bryum).'),pages:2,
+   filed:['Mira Fenwick, Otto Brandel & Ines Calloway','Institute of Moss, Northtown, Norland. School of Ferns, Southtown, Sudland. Fern College, Westtown, Vestland. e-mail: mira@moss.example']});
+ assert.deepEqual(p.labels(1),['4','5–7','8,9'],'the numbers after the words of a sentence, and none after a name or an address');
+ assert.ok(p.labels(2).length>3,'the rule is for page 1 alone: any later page is read as before');
+ // A press opens the very references the number names.
+ const links=p.diag.citationLinks(1);
+ assert.deepEqual(links.map(link=>link.numbers),[[4],[5,6,7],[8,9]]);
+ p.diag.pressLink(0,links[1].node);await settle(20);
+ assert.deepEqual(p.diag.citationState(),{open:true,numbers:[5,6,7]});
+ assert.match(p.f.doc.querySelector('.sc-cite-pop').textContent,/Made-up reference number 5\./);
+ p.diag.closeCitation();
+ assert.deepEqual(p.diag.citationState(),{open:false,numbers:[]});
+ p.end();
+});
+
+test('첫 쪽 왼쪽 단 가운데에 제목이 있어도 오른쪽 단 위쪽의 본문 번호와 제목 위 본문의 번호에 링크가 달린다',async()=>{
+ const p=await firstPage([...NAMES,
+  ['Moss grows on stone',60,300,120,12],['1',181,298,5,8],['.',187,300,3,12],
+  ['Introduction',60,500,80,14],['Stone walls are old',60,520,110,12],['2',171,518,5,8],['.',177,520,3,12],
+  ['and shade keeps them wet',320,300,130,12],['3',451,298,5,8],['.',457,300,3,12],
+  ...ADDRESSES],
+  {sections:prose('Moss grows on stone.','Stone walls are old, and shade keeps them wet.')});
+ assert.deepEqual(p.labels(1),['1','2','3'],'where a heading stands says nothing about the other column, and the addresses under it stay clean');
+ p.end();
+});
+
+test('첫 쪽에서 저자 줄이 본문으로, 초록 첫 줄이 저자 쪽으로 잘못 나뉘어도 이름이 아닌 문장의 번호에만 링크가 달린다',async()=>{
+ const p=await firstPage([...NAMES,
+  ['Mosses have covered stone since the first rain',60,300,220,12],['4,5',281,298,14,8],[', yet few were counted.',296,300,110,12],
+  ['Fig. 1 | Leaves of a moss at noon, redrawn from earlier work',60,600,280,10],['6',341,598,4,7],['.',346,600,3,10],
+  ...ADDRESSES],
+  {sections:prose('Mira Fenwick, Otto Brandel & Ines Calloway'),
+   captions:[{kind:'figure',label:'Fig. 1',text:'Fig. 1 | Leaves of a moss at noon, redrawn from earlier work.',page:0}],
+   filed:['Received: 3 May 2020 Mira Fenwick, Otto Brandel & Ines Calloway Mosses have covered stone since the first rain, yet few were counted.','Institute of Moss, Northtown, Norland. School of Ferns, Southtown, Sudland.']});
+ assert.deepEqual(p.labels(1),['4,5','6'],'the words decide, not the drawer the extractor put them in');
+ p.end();
+});
+
+test('한글 논문의 첫 쪽 본문 번호에도 링크가 달린다: 대문자가 없는 글도 문장이다',async()=>{
+ const p=await firstPage([['홍이끼',60,100,40,14],['1',101,98,5,9],
+  ['이끼는 물을 오래 머금는다고 알려져 있다',60,300,220,12],['2,3',281,298,14,8],['.',296,300,3,12]],
+  {sections:prose('이끼는 물을 오래 머금는다고 알려져 있다.')});
+ assert.deepEqual(p.labels(1),['2,3']);
+ p.end();
+});
