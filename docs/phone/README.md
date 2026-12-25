@@ -126,7 +126,8 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 - **iPad & desktop layout:** on screens `≥ 900 px` (iPad landscape / Mac), the library opens in a **Master-Detail Split View** (`390 px` list + right detail pane) for one-tap and arrow-key paper switching without losing scroll position. Inside the reader (`≥ 860 px`), the navigator rail, paper view, and pinned figures or side-by-side translation sit side-by-side with responsive width clamping and trackpad pinch-to-zoom (Safari gesture & `Ctrl+wheel`).
 - **True Zotero annotation items:** every highlight, underline, and ink drawing is posted as a child of the PDF attachment in bottom-left PDF user-space coordinates with a valid Zotero sort index (`\d{5}|\d{6}|\d{5}`), hyphenation tidied (`RNA-\nguided` kept, `fif-\nty` joined). Desktop Zotero picks it up automatically via Zotero's streaming sync API.
 - **One-tap annotation export:** copy every highlight and note in page order with the paper's citation header.
-- **Offline write queue:** edits made without signal are stored as intentions in `IndexedDB` and merged safely against the server (`If-Unmodified-Since-Version`) when connectivity returns.
+- **Offline write queue:** edits made without signal — or while Zotero is busy, locked, or falling over — are stored as intentions in `IndexedDB` and merged safely against the server (`If-Unmodified-Since-Version`) when they can go. One that cannot go yet does not hold up the others.
+- **Nothing is dropped:** only what Zotero will never accept as it is (too long, malformed, or about something since deleted) stops being retried, and it is set aside rather than discarded. The badge in the tab bar says **changes not taken**; tap it to see which paper each one was for and why it was refused, then send it again, copy its text, or discard it.
 
 ### Listening, driving mode & Mac-baked audiobooks
 - **Cleaned academic speech:** strips running heads, download stamps, page numbers, author/affiliation blocks, licence boilerplate, figure captions, and reference lists; drops inline citation numbers from speech while keeping them visible on screen; repairs broken PDF ligatures (`fi`, `fl`, `ff`, `ti`).
@@ -178,7 +179,7 @@ Tap **Translate** (`번역`) on any open paper — works in both **Read** and **
 | `read.js` | Academic text cleaning for speech, citation stripping, sentence segmentation |
 | `play.js` | Playback state machine, voice ranking, gapless baked audio engine, watchdog |
 | `list.js` | Search, accent folding, filtering, sorting, grouping, index rail |
-| `net.js` | Retry/backoff (`429` / `503`), offline detection, queued write merging |
+| `net.js` | Retry/backoff (`429` / `503`), offline detection, which failed writes are kept and which are refused for good, queued write merging |
 | `i18n.js`, `en.js` | Korean-keyed runtime localisation table verified bidirectionally by tests |
 | `sw.js` | Offline app-shell service worker (never caches external API responses) |
 | `vendor/` | Unmodified Mozilla `pdf.js` distribution |

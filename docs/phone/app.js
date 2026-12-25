@@ -29,7 +29,8 @@ import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabe
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words, highlightWords} from './list.js';
-import {withRetry, isOffline, mergeQueue, queueKey, EACH_ITS_OWN} from './net.js';
+import {withRetry, isOffline, mergeQueue, queueKey, EACH_ITS_OWN,
+        isRefused, needsKey, shouldHold, noSignal, wasNotMade} from './net.js';
 import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText,
         providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
 
@@ -149,6 +150,12 @@ const DB = (() => {
         const held = s.get(row.key);
         held.onsuccess = () => { if (!(held.result && held.result.version > row.version)) s.put(row); };
       }
+    }),
+    /* One row changed where it lies, and only if it still lies there: what was taken back in the
+       meantime does not come back because something was written down about it. */
+    amend: (store, key, change) => run(store, 'readwrite', s => {
+      const held = s.get(key);
+      held.onsuccess = () => { if (held.result) s.put(change(held.result)); };
     }),
     remove: (store, keys) => run(store, 'readwrite', s => { for (const key of keys) s.delete(key); }),
     clear: store => run(store, 'readwrite', s => s.clear())
@@ -367,11 +374,11 @@ async function api(path, {method = 'GET', body = null, headers = {}, tries = nul
       : t('키가 거부되었습니다. 읽기·쓰기 권한을 확인하세요.');
     throw Object.assign(new Error(msg), {status: 403, write});
   }
-  if (response.status === 412) throw Object.assign(new Error('다른 곳에서 먼저 바뀌었습니다. 새로 고침하고 다시 시도하세요.'), {status: 412});
+  if (response.status === 412) throw Object.assign(new Error(t('다른 곳에서 먼저 바뀌었습니다. 새로 고침하고 다시 시도하세요.')), {status: 412});
   if (response.status === 429 || response.status === 503) {
     throw Object.assign(new Error('Zotero 서버가 계속 바쁩니다. 조금 뒤에 다시 시도하세요.'), {status: response.status, busy: true});
   }
-  if (!response.ok) throw Object.assign(new Error(`Zotero 서버 오류 (${response.status})`), {status: response.status});
+  if (!response.ok) throw Object.assign(new Error(T('Zotero 서버 오류 ({0})', String(response.status))), {status: response.status});
   if (method !== 'GET' && user === account.user) keepTaken(method, path, body, response.clone()).catch(() => {});
   return response;
 }
@@ -760,7 +767,8 @@ async function patchItem(item, data) {
   });
   const version = Number(response.headers.get('Last-Modified-Version') || item.version + 1);
   const next = {...item, version, data: {...item.data, ...data, version}};
-  await DB.put('items', [next]);
+  // Zotero has it now. This phone failing to write down its own copy does not make the change unsent.
+  await DB.put('items', [next]).catch(() => {});
   const at = state.items.findIndex(x => x.key === item.key);
   if (at >= 0) state.items[at] = next;
   /* The version the library was last synced to is left alone. This write may have come back as 104
@@ -774,7 +782,7 @@ const liveItem = key => state.items.find(x => x.key === key) || null;
 async function freshItem(key) {
   const response = await api(`/items/${key}`);
   const row = await response.json();
-  await DB.put('items', [row]);
+  await DB.put('items', [row]).catch(() => {});
   const at = state.items.findIndex(x => x.key === key);
   // Put in the trash on the Mac meanwhile: the change still goes to it, but the list does not show it.
   if (!isPaper(row)) state.items = state.items.filter(x => x.key !== key);
@@ -797,7 +805,7 @@ let lastWriteOfflineAt = 0;
 function serializeItemWrite(key, fn) {
   const prev = itemWriteLock.get(key) || Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
-  const tail = next.finally(() => { if (itemWriteLock.get(key) === tail) itemWriteLock.delete(key); });
+  const tail = next.catch(() => {}).finally(() => { if (itemWriteLock.get(key) === tail) itemWriteLock.delete(key); });
   itemWriteLock.set(key, tail);
   return next;
 }
@@ -810,7 +818,7 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
       if (offline) lastWriteOfflineAt = Date.now();
       applyLocally(key, kind, value);
       await holdWrite({kind, key, value});
-      if (!quiet) toast(offline ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '서버가 바빠 저장해 두었습니다');
+      if (!quiet) toast(heldSaid(offline));
       return {item: liveItem(key), held: true, offline};
     };
     if (queueDirect) return holdIt(true);
@@ -825,27 +833,25 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
       }
       return {item: liveItem(key), held: true, offline: false};
     }
+    // What this one makes pointless: an older change of the same kind, or the very same one refused before.
+    const settled = () => dropQueued(row => queueKey(row) === targetKey && (!EACH_ITS_OWN.has(kind) || row.value === value));
     try {
       const saved = await patchItem(item, INTENT[kind](item, value));
-      if (!EACH_ITS_OWN.has(kind)) await dropQueued(row => queueKey(row) === targetKey);
+      await settled();
       return {item: saved, held: false};
     } catch (error) {
       if (error.status === 412) {
         try {
           const fresh = await freshItem(key);
           const saved = await patchItem(fresh, INTENT[kind](fresh, value));
-          if (!EACH_ITS_OWN.has(kind)) await dropQueued(row => queueKey(row) === targetKey);
+          await settled();
           return {item: saved, held: false};
         } catch (retryErr) {
-          if (retryErr.offline || retryErr.busy || (Number(retryErr.status) || 0) >= 500) {
-            return holdIt(!!retryErr.offline);
-          }
+          if (shouldHold(retryErr)) return holdIt(noSignal(retryErr));
           throw retryErr;
         }
       }
-      if (error.offline || error.busy || (Number(error.status) || 0) >= 500) {
-        return holdIt(!!error.offline);
-      }
+      if (shouldHold(error)) return holdIt(noSignal(error));
       throw error;
     }
   });
@@ -859,12 +865,19 @@ const addColToItem = (item, colKey, opts) => writeIntent(item.key, 'colAdd', col
 const removeColFromItem = (item, colKey, opts) => writeIntent(item.key, 'colRemove', colKey, opts);
 
 /* ---------- changes waiting for signal ---------- */
-async function heldWrites() {
+/* Everything changed here that Zotero does not have, oldest first. Most of it is waiting to go. What
+   Zotero will never take as it is (`refused`; net.js says when) lies among it, out of the way of the
+   rest, until the reader has dealt with it: it is their change, and not this app's to throw away. */
+async function allWrites() {
   const rows = await DB.all('queue').catch(() => []);
   return rows.sort((a, b) => (a.at || 0) - (b.at || 0));
 }
-/* Rewriting the whole queue is the simplest way to merge one change into it, so the rewrites are
-   taken in turn: two changes made at once would otherwise each write over the other's. */
+const heldWrites = async () => (await allWrites()).filter(row => !row.refused);
+/* What is said of a change that stays on this phone for now. */
+const heldSaid = offline => (offline
+  ? t('신호가 없어 저장해 두었습니다. 연결되면 보냅니다') : t('서버가 바빠 저장해 두었습니다'));
+/* A change is merged into the queue as it stands, so the merges are taken in turn: two changes made at
+   once would otherwise each be merged into a queue that knows nothing of the other. */
 let writeSeq = 0;
 const newWriteId = (kind, key) => {
   const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -892,19 +905,24 @@ function fallbackWriteToken(id) {
   }
   return [h1, h2, h3, h4].map(n => n.toString(16).padStart(8, '0')).join('');
 }
+/* The token the next try of a post goes out under: the same one when nobody knows what became of the
+   last, a new one when Zotero has said that it made nothing of it. */
+const tokenAfter = (error, token) => (wasNotMade(error) ? writeTokenFor() : token);
 let holding = Promise.resolve();
 function holdWrite(write) {
   const id = write.id || newWriteId(write.kind, write.key);
   const next = holding.then(async () => {
-    const before = await heldWrites();
-    const incoming = {...write, at: Date.now(), id};
-    const queue = mergeQueue(before, incoming).map(row => (row.id ? row : {...row, id: newWriteId(row.kind, row.key)}));
-    const keepIds = new Set(queue.map(r => r.id));
-    const droppedIds = before.map(r => r.id).filter(rowId => rowId && !keepIds.has(rowId));
-    // Put updated/new rows first, then remove superseded ids — never clear the entire store.
-    await DB.put('queue', queue);
+    const before = await allWrites(), about = await paperOf(write);
+    // The paper's name goes with it: should Zotero refuse this because the paper is gone, it is gone from here too.
+    const incoming = {...write, at: Date.now(), id, name: about ? displayTitleOf(about) : ''};
+    const queue = mergeQueue(before, incoming);
+    const droppedIds = before.filter(row => !queue.includes(row)).map(row => row.id);
+    /* The new row first, then the ones it takes the place of — never clear the entire store. The others
+       are left as they lie: written back as they were a moment ago, one that went out meanwhile would
+       be waiting again. */
+    if (queue.includes(incoming)) await DB.put('queue', [incoming]);
     if (droppedIds.length) await DB.remove('queue', droppedIds).catch(() => {});
-    paintHeld(queue.length);
+    paintHeld(queue);
     return id;
   });
   holding = next.catch(() => {});
@@ -912,102 +930,166 @@ function holdWrite(write) {
 }
 function dropQueued(predicate) {
   const next = holding.then(async () => {
-    const before = await heldWrites();
-    const drop = before.filter(predicate).map(r => r.id).filter(Boolean);
+    const before = await allWrites();
+    const drop = before.filter(predicate);
     if (!drop.length) return 0;
-    await DB.remove('queue', drop).catch(() => {});
-    paintHeld(Math.max(0, before.length - drop.length));
+    await DB.remove('queue', drop.map(row => row.id)).catch(() => {});
+    paintHeld(before.filter(row => !drop.includes(row)));
     return drop.length;
   });
   holding = next.catch(() => {});
   return next.catch(() => 0);
 }
-function paintHeld(n, {sending = false, retry = false} = {}) {
+/* How much of what was changed here Zotero does not have yet, and how much of it it will not have. */
+function paintHeld(rows, {sending = false, retry = false} = {}) {
   const mark = $('held');
   if (!mark) return;
-  mark.hidden = !n && !sending;
+  const refused = rows.filter(row => row.refused).length, waiting = rows.length - refused;
+  mark.hidden = !rows.length && !sending;
   mark.disabled = !!sending;
   mark.classList.toggle('flushing', !!sending);
   mark.setAttribute('aria-busy', String(!!sending));
   if (sending) mark.textContent = t('보내는 중…');
-  else if (n) mark.textContent = retry ? `${T('보낼 변경 {0}건', n)} · ${t('다시 시도')}` : T('보낼 변경 {0}건', n);
+  else if (waiting && refused) mark.textContent = T('보낼 변경 {0}건 · 못 보낸 {1}건', waiting, refused);
+  else if (refused) mark.textContent = T('못 보낸 변경 {0}건', refused);
+  else if (waiting) mark.textContent = retry ? `${T('보낼 변경 {0}건', waiting)} · ${t('다시 시도')}` : T('보낼 변경 {0}건', waiting);
   else mark.textContent = '';
 }
 
-/* Sent oldest first; one that cannot go yet stays, and the rest are left for the next try. */
+/* What goes out as a post, and so under a token: a note, a mark, and an edit to a note, which is posted
+   beside the old one when the Mac has written in that meanwhile. */
+const POSTS = new Set(['note', 'mark', 'noteEdit']);
+/* This many in a row that could not be taken, and it is the server rather than the changes. */
+const NOES = 3;
+/* Zotero replies 412 when a POST carries a Zotero-Write-Token it already accepted: it went up before,
+   and only the answer to it was lost. (Said of one thing by name, a 412 is a no like any other.) */
+const takenBefore = error => { if (error.status !== 412 || error.notMade) throw error; return null; };
+
+/* One change sent, each kind in its own way. What a failure means is not decided here. */
+async function deliver({id, kind, key, value}, token) {
+  if (kind === 'note') return postNote(key, value, {token}).catch(takenBefore);
+  /* The marks a reader drew with no signal. A mark is posted as it was drawn; one taken off
+     is taken off by its key — and one the server no longer has (404, or a version that has
+     moved on) is already gone, which is what was wanted. */
+  if (kind === 'mark') {
+    const saved = await postMark(value, {token}).catch(error => takenBefore(error) || nameOfMark(value));
+    if (saved && paper.attachment && value.parentItem === paper.attachment.key) {
+      paper.localMarks = paper.localMarks.filter(row => row._queueId !== id);
+      const undoEntry = (paper.inkUndo || []).find(e => e.tempItem && e.tempItem._queueId === id);
+      if (undoEntry) { undoEntry.key = saved.key || ''; undoEntry.version = saved.version || 0; }
+      keepMark(saved);
+    }
+    return saved;
+  }
+  if (kind === 'unmark') return forgetMark(value);
+  if (kind === 'recolour') return repaintMark(value);
+  if (kind === 'comment') return patchMarkComment(value);
+  if (kind === 'noteEdit') return patchNoteItem({...value, token});
+  if (kind === 'noteDelete') return deleteNoteItem(value);
+  if (!INTENT[kind]) throw Object.assign(new Error(String(kind || 'unknown')), {status: 400});
+  const item = liveItem(key) || await freshItem(key);
+  try { return await patchItem(item, INTENT[kind](item, value)); }
+  catch (error) {
+    if (error.status !== 412) throw error;
+    const fresh = await freshItem(key);
+    return patchItem(fresh, INTENT[kind](fresh, value));
+  }
+}
+
+/* A mark that went up before, and whose answer was lost, has a name there that this phone never heard.
+   While its paper is open the name is asked for: a mark without one could not be taken off again. */
+async function nameOfMark(mark) {
+  if (!paper.attachment || paper.attachment.key !== mark.parentItem) return null;
+  try {
+    const rows = await (await api(`/items/${mark.parentItem}/children?itemType=annotation&sort=dateAdded&direction=desc&limit=100`)).json();
+    return rows.find(({data}) => ['annotationType', 'annotationSortIndex', 'annotationPosition']
+      .every(name => data[name] === mark[name])) || null;
+  } catch (_) { return null; }
+}
+
+/* The paper a change is about: the one it names, or the one that what it names hangs off. */
+async function paperOf({kind, key, value}) {
+  let at = kind === 'mark' ? value && value.parentItem : key;
+  for (let up = 0; at && up < 3; up++) {
+    const item = liveItem(at);
+    if (item) return item;
+    const row = await DB.get('items', at).catch(() => null);
+    at = row && row.data && row.data.parentItem;
+  }
+  return null;
+}
+
+/* Zotero will not have this one as it is. It is kept by itself, with what was said of it, and the paper
+   goes back to being what Zotero says it is. */
+async function putAside(write, error) {
+  const status = Number(error.status) || 400;
+  await DB.amend('queue', write.id, row => ({...row, refused: status, why: String(error.says || error.message || '')})).catch(() => {});
+  if (!INTENT[write.kind]) return;
+  if (status === 404) {
+    state.items = state.items.filter(x => x.key !== write.key);
+    await DB.remove('items', [write.key]).catch(() => {});
+  } else {
+    await freshItem(write.key).catch(() => {});
+  }
+}
+
+/* One waiting change sent, and what came of it: 'sent'; 'gone', taken back meanwhile; 'refused', for
+   good; 'later', when this one could not be taken but the next may be; 'stop', when none would be. */
+async function sendHeld(id) {
+  // Read at its turn: what was undone, or set to something else, while others went out is not sent.
+  const write = await DB.get('queue', id).catch(() => null);
+  if (!write || write.id !== id || write.refused) return 'gone';
+  const token = POSTS.has(write.kind) ? write.token || fallbackWriteToken(id) : '';
+  try { await deliver(write, token); }
+  catch (error) {
+    if (error.offline || error.busy) return 'stop';
+    if (needsKey(error)) { showKeyTrouble(); return 'stop'; }     // keep offline work until write access is enabled
+    if (isRefused(error)) { await putAside(write, error); return 'refused'; }
+    const said = {tried: (write.tried || 0) + 1, why: String(error.message || '')};
+    if (token) said.token = tokenAfter(error, token);
+    await DB.amend('queue', id, row => ({...row, ...said})).catch(() => {});
+    return 'later';
+  }
+  await DB.remove('queue', [id]).catch(() => {});
+  return 'sent';
+}
+
+/* Everything that is waiting, sent: the oldest first, except that what Zotero has already said no to goes
+   last, so that nothing stands in the way of what has not been tried. A change is only ever taken out of
+   the queue by having gone, by the reader taking it back, or by a newer one taking its place. */
 async function flushWrites({quiet = true} = {}) {
   // Claimed before the first await, or two of these would read the same queue and send it twice.
   if (!account.ready || flushWrites.busy) return 0;
   flushWrites.busy = true;
-  let sent = 0;
-  const queue = await heldWrites().catch(() => []);
-  if (!queue.length) { flushWrites.busy = false; paintHeld(0); return 0; }
-  paintHeld(queue.length, {sending: true});
+  let sent = 0, refused = 0, later = 0, inRow = 0;
+  const seen = new Set();
   try {
-    for (const write of queue) {
-      const isPost = write.kind === 'note' || write.kind === 'mark';
-      const token = isPost ? (write.token || fallbackWriteToken(write.id)) : '';
-      try {
-        if (write.kind === 'note') await postNote(write.key, write.value, {token});
-        /* The marks a reader drew with no signal. A mark is posted as it was drawn; one taken off
-           is taken off by its key — and one the server no longer has (404, or a version that has
-           moved on) is already gone, which is what was wanted. */
-        else if (write.kind === 'mark') {
-          const saved = await postMark(write.value, {token});
-          if (saved && paper.attachment && write.value && write.value.parentItem === paper.attachment.key) {
-            paper.localMarks = paper.localMarks.filter(row => row._queueId !== write.id);
-            const undoEntry = (paper.inkUndo || []).find(e => e.tempItem && e.tempItem._queueId === write.id);
-            if (undoEntry) { undoEntry.key = saved.key || ''; undoEntry.version = saved.version || 0; }
-            keepMark(saved);
-          }
-        }
-        else if (write.kind === 'unmark') await forgetMark(write.value);
-        else if (write.kind === 'recolour') await repaintMark(write.value);
-        else if (write.kind === 'comment') await patchMarkComment(write.value);
-        else if (write.kind === 'noteEdit') await patchNoteItem(write.value);
-        else if (write.kind === 'noteDelete') await deleteNoteItem(write.value);
-        else if (INTENT[write.kind]) {
-          const item = liveItem(write.key) || await freshItem(write.key);
-          try { await patchItem(item, INTENT[write.kind](item, write.value)); }
-          catch (error) {
-            if (error.status !== 412) throw error;
-            const fresh = await freshItem(write.key);
-            await patchItem(fresh, INTENT[write.kind](fresh, write.value));
-          }
-        } else {
-          throw Object.assign(new Error(String(write.kind || 'unknown')), {status: 400});
-        }
-        await DB.remove('queue', [write.id]);
-        sent++;
-      } catch (error) {
-        // Zotero replies 412 when a POST carries a Zotero-Write-Token it already accepted.
-        if (isPost && error.status === 412) {
-          await DB.remove('queue', [write.id]);
-          sent++;
-          continue;
-        }
-        if (error.status === 403) { showKeyTrouble(); break; }   // keep offline work until write access is enabled
-        const status = Number(error.status) || 0;
-        const keepWaiting = Boolean(error.offline || error.busy || status === 412 || status >= 500);
-        if (keepWaiting) break;                                   // transient 5xx / 412 / offline: keep waiting
-        await DB.remove('queue', [write.id]);                     // permanently refused or malformed: drop so rest can flush
-        if (INTENT[write.kind] && write.key) {
-          if (status === 404) {
-            state.items = state.items.filter(x => x.key !== write.key);
-            await DB.remove('items', [write.key]).catch(() => {});
-          } else {
-            await freshItem(write.key).catch(() => {});
-          }
-          render({keep: true});
-        }
-        toast(T('보내지 못한 변경 하나를 버렸습니다 — {0}', error.message || ''));
+    let queue = await heldWrites();
+    if (queue.length) paintHeld(queue, {sending: true});
+    rounds: while (queue.length) {
+      for (const {id, kind, key} of queue.sort((a, b) => (a.tried || 0) - (b.tried || 0))) {
+        seen.add(id);
+        // In turn with what is being pressed on the same paper now, so that the newer of the two lands last.
+        const went = await (INTENT[kind] ? serializeItemWrite(key, () => sendHeld(id)) : sendHeld(id));
+        if (went === 'stop') break rounds;
+        if (went === 'gone') continue;
+        if (went === 'later') { later++; if (++inRow === NOES) break rounds; continue; }
+        inRow = 0;
+        if (went === 'sent') sent++; else refused++;
       }
+      queue = (await heldWrites()).filter(row => !seen.has(row.id));   // changed while these were going out
     }
   } finally {
     flushWrites.busy = false;
-    const left = await heldWrites();
-    paintHeld(left.length, {retry: !quiet && left.length > 0});
-    if (sent) { render({keep: true}); if (!quiet) toast(T('{0}건을 보냈습니다', sent)); }
+    const left = await allWrites();
+    paintHeld(left, {retry: !quiet});
+    if (sent || refused || later) {
+      // A paper may have been fetched afresh on the way: what has not gone yet is put back on top of it.
+      for (const row of left) if (!row.refused) applyLocally(row.key, row.kind, row.value);
+      render({keep: true});
+    }
+    if (refused) toast(T('Zotero가 받지 않은 변경 {0}건을 따로 두었습니다', refused));
+    else if (sent && !quiet) toast(T('{0}건을 보냈습니다', sent));
   }
   return sent;
 }
@@ -1056,7 +1138,7 @@ async function patchMarkComment({key, version, comment} = {}) {
   });
   try { return await at(version); }
   catch (error) {
-    if (error.status === 404) return null;
+    // Unlike a colour, words written on a mark that is gone are still somebody's words: whoever asked is told.
     if (error.status !== 412) throw error;
   }
   const response = await api(`/items/${key}`);
@@ -1108,6 +1190,15 @@ function noteTextToHtml(text) {
   return body.split(/\n{2,}/).map(p => `<p>${p.replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]).replace(/\n/g, '<br>')}</p>`).join('');
 }
 
+/* One thing refused by name, in an answer that took the request, is refused for what it is. So a 409
+   here is not a locked library — that would have refused the request whole — and waiting will not help.
+   Only a fault of the server's own may be over by the next time. */
+function refusedByName(failed, message) {
+  const status = Number(failed.code) || 400;
+  return Object.assign(new Error(message),
+    {status, refused: status < 500, notMade: true, says: String(failed.message || '')});
+}
+
 async function postNote(key, text, {token = ''} = {}) {
   // Trimmed, but the line breaks are the writer's: clean() would run the paragraphs together.
   const html = noteTextToHtml(text);
@@ -1119,38 +1210,31 @@ async function postNote(key, text, {token = ''} = {}) {
   });
   const result = await response.json();
   const failed = result.failed && Object.values(result.failed)[0];
-  if (failed) throw Object.assign(new Error('메모를 저장하지 못했습니다'), {status: Number(failed.code) || 400});
+  if (failed) throw refusedByName(failed, t('메모를 저장하지 못했습니다'));
   return result;
 }
 
-async function patchNoteItem({key, version = 0, text = '', baseHtml = '', parentKey = ''} = {}) {
+/* The guard always goes, even when this phone does not know the version: Zotero answers a write that has
+   none with 428 however often it is sent, and one that says 0 with 412, which is looked into below.
+
+   A note that is gone (404) is not an edit made: the words are the reader's, and whoever asked is told. */
+async function patchNoteItem({key, version = 0, text = '', baseHtml = '', parentKey = '', token = ''} = {}) {
   const html = noteTextToHtml(text);
   if (!key || !html) return;
-  try {
-    await api(`/items/${key}`, {
-      method: 'PATCH', body: {note: html},
-      headers: version ? {'If-Unmodified-Since-Version': String(version)} : {}
-    });
-  } catch (error) {
-    if (error.status === 404) return;
+  const put = held => api(`/items/${key}`, {
+    method: 'PATCH', body: {note: html}, headers: {'If-Unmodified-Since-Version': String(held || 0)}
+  });
+  try { await put(version); }
+  catch (error) {
     if (error.status !== 412) throw error;
-    try {
-      const res = await api(`/items/${key}`);
-      const fresh = await res.json();
-      const remoteHtml = String(fresh.data?.note || '');
-      // If desktop edited the note since this edit began, preserve remote text as a separate note instead of clobbering it.
-      if (baseHtml && remoteHtml && remoteHtml !== baseHtml && parentKey) {
-        await postNote(parentKey, text);
-        return;
-      }
-      await api(`/items/${key}`, {
-        method: 'PATCH', body: {note: html},
-        headers: {'If-Unmodified-Since-Version': String(fresh.version || 0)}
-      });
-    } catch (retryErr) {
-      if (retryErr.status === 404) return;
-      throw retryErr;
+    const fresh = await (await api(`/items/${key}`)).json();
+    const remoteHtml = String(fresh.data?.note || '');
+    // If desktop edited the note since this edit began, preserve remote text as a separate note instead of clobbering it.
+    if (baseHtml && remoteHtml && remoteHtml !== baseHtml && parentKey) {
+      await postNote(parentKey, text, {token}).catch(takenBefore);
+      return;
     }
+    await put(fresh.version);
   }
 }
 
@@ -1159,7 +1243,7 @@ async function deleteNoteItem({key, version = 0} = {}) {
   try {
     await api(`/items/${key}`, {
       method: 'PATCH', body: {deleted: 1},
-      headers: version ? {'If-Unmodified-Since-Version': String(version)} : {}
+      headers: {'If-Unmodified-Since-Version': String(version || 0)}
     });
   } catch (error) {
     if (error.status === 404) return;
@@ -1180,13 +1264,15 @@ async function deleteNoteItem({key, version = 0} = {}) {
 
 async function saveEditedNote(note, text, {parentKey = ''} = {}) {
   const payload = {key: note.key, version: note.version || 0, text, baseHtml: String(note.data?.note || ''), parentKey};
+  const token = writeTokenFor();
   try {
-    await patchNoteItem(payload);
+    await patchNoteItem({...payload, token});
+    await dropQueued(row => queueKey(row) === queueKey({kind: 'noteEdit', key: note.key}));
     return {held: false};
   } catch (error) {
-    if (!error.offline && !error.busy && (Number(error.status) || 0) < 500) throw error;
-    await holdWrite({kind: 'noteEdit', key: note.key, value: payload});
-    return {held: true};
+    if (!shouldHold(error)) throw error;
+    await holdWrite({kind: 'noteEdit', key: note.key, value: payload, token: tokenAfter(error, token)});
+    return {held: true, offline: noSignal(error)};
   }
 }
 
@@ -1195,9 +1281,9 @@ async function removeNote(note) {
     await deleteNoteItem({key: note.key, version: note.version || 0});
     return {held: false};
   } catch (error) {
-    if (!error.offline && !error.busy && (Number(error.status) || 0) < 500) throw error;
+    if (!shouldHold(error)) throw error;
     await holdWrite({kind: 'noteDelete', key: note.key, value: {key: note.key, version: note.version || 0}});
-    return {held: true};
+    return {held: true, offline: noSignal(error)};
   }
 }
 
@@ -1206,9 +1292,10 @@ async function addNote(item, text) {
   try {
     return await postNote(item.key, text, {token});
   } catch (error) {
-    if (!error.offline && !error.busy) throw error;
-    await holdWrite({kind: 'note', key: item.key, value: text, token});
-    toast('신호가 없어 메모를 저장해 두었습니다. 연결되면 보냅니다');
+    if (!shouldHold(error)) throw error;
+    await holdWrite({kind: 'note', key: item.key, value: text, token: tokenAfter(error, token)});
+    if (noSignal(error)) toast('신호가 없어 메모를 저장해 두었습니다. 연결되면 보냅니다');
+    else toast(heldSaid(false));
     return null;
   }
 }
@@ -3903,11 +3990,11 @@ async function openDetail(key) {
               if (!clean(nextText)) return;
               ok.disabled = true;
               try {
-                const {held} = await saveEditedNote(note, nextText, {parentKey: key});
+                const {held, offline} = await saveEditedNote(note, nextText, {parentKey: key});
                 text = nextText;
                 closeEdit();
                 paintNoteView();
-                if (held) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+                if (held) toast(heldSaid(offline));
                 else { toast('메모를 수정했습니다'); loadChildren(); }
               } catch (err) { ok.disabled = false; toast(err.message); }
             });
@@ -3927,10 +4014,11 @@ async function openDetail(key) {
             }
             delBtn.disabled = true;
             try {
-              const {held} = await removeNote(note);
+              const {held, offline} = await removeNote(note);
               wrap.remove();
               ensureEmptyNoteMsg();
-              toast(held ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '메모를 지웠습니다');
+              if (held) toast(heldSaid(offline));
+              else toast('메모를 지웠습니다');
             } catch (err) { delBtn.disabled = false; delArmed = false; delBtn.textContent = t('삭제'); toast(err.message); }
           });
         }
@@ -7190,9 +7278,10 @@ export async function saveMarkComment(key, comment) {
     await dropQueued(row => queueKey(row) === queueKey({kind: 'comment', key}));
     toast('메모를 저장했습니다');
   } catch (error) {
-    if (error.offline || error.busy) {
+    // Changed on the Mac first (412): what was written there is not written over without the reader knowing.
+    if (error.status !== 412 && shouldHold(error)) {
       await holdWrite({kind: 'comment', key, value: {key, comment, version: held.version || 0}});
-      toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+      toast(heldSaid(noSignal(error)));
       return;
     }
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
@@ -7418,11 +7507,11 @@ export async function sendMark({attachment, picked, kind = 'highlight', colour =
   const token = writeTokenFor();
   try { return {body, saved: await postMark(body, {token}), held: false, queueId: null}; }
   catch (error) {
-    if (!error.offline && !error.busy) throw error;
+    if (!shouldHold(error)) throw error;
     /* Held under its own name: two highlights on one paper are two highlights, and one must not
        write over the other while they wait. */
-    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token});
-    return {body, saved: null, held: true, queueId};
+    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token: tokenAfter(error, token)});
+    return {body, saved: null, held: true, offline: noSignal(error), queueId};
   }
 }
 
@@ -7433,9 +7522,9 @@ export async function sendInk({attachment, paths = [], colour = DEFAULT_COLOUR, 
   const token = writeTokenFor();
   try { return {body, saved: await postMark(body, {token}), held: false, queueId: null}; }
   catch (error) {
-    if (!error.offline && !error.busy) throw error;
-    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token});
-    return {body, saved: null, held: true, queueId};
+    if (!shouldHold(error)) throw error;
+    const queueId = await holdWrite({kind: 'mark', key: `${attachment}:${body.annotationSortIndex}`, value: body, token: tokenAfter(error, token)});
+    return {body, saved: null, held: true, offline: noSignal(error), queueId};
   }
 }
 
@@ -7594,8 +7683,8 @@ async function undoLastInk() {
     paper.marks = paper.marks.filter(row => row.key !== entry.key);
     syncPaperMarks();
     try {
-      const {held: kept} = await clearMark({key: entry.key, version: held ? held.version : entry.version});
-      toast(kept ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : '필기를 지웠습니다');
+      const {held: kept, offline} = await clearMark({key: entry.key, version: held ? held.version : entry.version});
+      toast(kept ? heldSaid(offline) : '필기를 지웠습니다');
     } catch (error) {
       if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
       entry.cancelled = false;
@@ -7685,7 +7774,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
   syncPaperMarks();
   if (picked.spans) toast('이 쪽에 걸친 부분만 표시했습니다');
   try {
-    const {saved, held, queueId} = await sendMark({
+    const {saved, held, offline, queueId} = await sendMark({
       attachment: (paper.attachment || {}).key,
       picked,
       kind: cleanKind,
@@ -7702,7 +7791,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
     }
     if (held) {
       if (queueId) tempItem._queueId = queueId;
-      toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+      toast(heldSaid(offline));
     }
   } catch (error) {
     paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
@@ -7718,7 +7807,7 @@ async function postMark(body, {token = ''} = {}) {
   const response = await api('/items', {method: 'POST', headers: {'Zotero-Write-Token': token || writeTokenFor()}, body: [body]});
   const result = await response.json();
   const failed = result.failed && Object.values(result.failed)[0];
-  if (failed) throw Object.assign(new Error(T('표시를 저장하지 못했습니다 — {0}', failed.message || '')), {status: Number(failed.code) || 400});
+  if (failed) throw refusedByName(failed, T('표시를 저장하지 못했습니다 — {0}', failed.message || ''));
   const made = result.successful && Object.values(result.successful)[0];
   if (!made) return null;
   const version = Number(response.headers.get('Last-Modified-Version') || 0);
@@ -9753,9 +9842,10 @@ export async function clearMark({key, version = 0} = {}) {
     return {held: false, gone: true};
   }
   catch (error) {
-    if (!error.offline && !error.busy) throw error;
+    // Changed on the Mac first (412): what was done there is not thrown away without the reader knowing.
+    if (error.status === 412 || !shouldHold(error)) throw error;
     await holdWrite({kind: 'unmark', key, value: {key, version}});
-    return {held: true, gone: false};
+    return {held: true, gone: false, offline: noSignal(error)};
   }
 }
 
@@ -9785,8 +9875,8 @@ async function dropMark() {
   if (paper.inkOn) paintInkBar();
   syncPaperMarks();
   try {
-    const {held: kept} = await clearMark({key, version: held ? held.version : 0});
-    if (kept) toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+    const {held: kept, offline} = await clearMark({key, version: held ? held.version : 0});
+    if (kept) toast(heldSaid(offline));
     else toast('표시를 지웠습니다');
   } catch (error) {
     if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
@@ -9821,9 +9911,9 @@ async function recolourMark(hex) {
     paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
     await dropQueued(row => queueKey(row) === queueKey({kind: 'recolour', key}));
   } catch (error) {
-    if (error.offline || error.busy) {
+    if (error.status !== 412 && shouldHold(error)) {
       await holdWrite({kind: 'recolour', key, value: {key, version: held.version || 0, colour: hex}});
-      toast('신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+      toast(heldSaid(noSignal(error)));
       return;
     }
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
@@ -10098,47 +10188,114 @@ function closeShortcutsModal() {
   if (modal) modal.hidden = true;
 }
 
-const QUEUE_KIND_LABEL = {
-  status: '읽기 상태', rating: '별점', note: '메모 추가', noteEdit: '메모 수정', noteDelete: '메모 삭제',
-  tagAdd: '태그 추가', tagRemove: '태그 삭제', colAdd: '컬렉션 추가', colRemove: '컬렉션 제거',
-  mark: '주석 추가', markDelete: '주석 삭제'
+const writeWord = kind => ({
+  status: t('읽기 상태'), rating: t('별점'), note: t('메모 추가'), noteEdit: t('메모 수정'), noteDelete: t('메모 삭제'),
+  tagAdd: t('태그 추가'), tagRemove: t('태그 삭제'), colAdd: t('컬렉션 추가'), colRemove: t('컬렉션 제거'),
+  mark: t('주석 추가'), unmark: t('주석 삭제'), recolour: t('주석 색 변경'), comment: t('주석 메모')
+})[kind] || String(kind || '');
+/* The words in a change, when there are any: the one part of it that pressing the same button again
+   would not bring back. */
+const wordsIn = ({kind, value}) => {
+  const {text, comment, annotationText, annotationComment} = value || {};
+  const words = {note: value, noteEdit: text, comment, mark: [annotationText, annotationComment].filter(Boolean).join('\n\n')};
+  return String(words[kind] || '').trim();
 };
 
+/* Put back among the ones waiting and sent with them, as they are: for a paper that has come back since,
+   or a day when Zotero was refusing everybody. It said that it made nothing of them the last time, so
+   what is posted goes under a new token. */
+async function sendAgain(rows) {
+  for (const {id, key, kind, value} of rows) {
+    const again = {refused: 0, tried: 0, why: ''};
+    if (POSTS.has(kind)) again.token = writeTokenFor();
+    await DB.amend('queue', id, row => ({...row, ...again})).catch(() => {});
+    applyLocally(key, kind, value);
+  }
+  await flushWrites({quiet: false});
+  if (!$('settings').hidden) paintSettings();
+}
+async function throwAway(rows) {
+  const ids = new Set(rows.map(row => row.id));
+  await dropQueued(row => ids.has(row.id));
+  if (!$('settings').hidden) paintSettings();
+  toast(T('변경 {0}건을 버렸습니다', rows.length), {undo: async () => {
+    await DB.put('queue', rows);
+    paintHeld(await allWrites());
+    if (!$('settings').hidden) paintSettings();
+  }});
+}
+
+/* One change Zotero would not have: why, in its own words where it gave any, and what can be done. */
+function askRefused(anchor, row) {
+  const words = wordsIn(row);
+  const why = row.refused === 404 ? t('Zotero에서 지워진 항목입니다')
+    : row.refused === 413 ? t('Zotero가 받기에 너무 깁니다') : row.why;
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(words); toast('복사했습니다'); }
+    catch (_) { toast('복사하지 못했습니다'); }
+  };
+  floatMenu(anchor, [
+    why && {head: why},
+    {label: '다시 보내기', run: () => sendAgain([row])},
+    words && {label: '내용 복사', run: copy},
+    {sep: true},
+    {label: '버리기', bad: true, run: () => throwAway([row])}
+  ].filter(Boolean));
+}
+
 async function openQueueInspector(anchor) {
-  const rows = await heldWrites();
+  const rows = await allWrites();
   if (!rows.length) { toast('보낼 변경이 없습니다'); return; }
-  const items = [
-    {label: t('모두 지금 보내기'), run: () => { if (!flushWrites.busy) flushWrites({quiet: false}); }}
-  ];
-  for (const w of rows.slice(0, 8)) {
-    const it = liveItem(w.key);
-    const label = t(QUEUE_KIND_LABEL[w.kind] || w.kind);
-    const name = it ? displayTitleOf(it).slice(0, 22) : (w.key || '');
-    items.push({
-      label: name ? T('{0} 취소 · {1}', label, name) : T('{0} 취소', label),
-      bad: true,
-      run: async () => {
-        await DB.remove('queue', [w.id]).catch(() => {});
-        const left = await heldWrites();
-        paintHeld(left.length);
-        toast('대기 중인 변경을 취소했습니다');
-        if (!$('settings').hidden) paintSettings();
-      }
-    });
+  const refused = rows.filter(row => row.refused), waiting = rows.filter(row => !row.refused);
+  const nameOf = async row => {
+    const about = row.name ? null : await paperOf(row);
+    return (row.name || (about ? displayTitleOf(about) : '')).slice(0, 22);
+  };
+  const items = [];
+  if (refused.length) {
+    items.push({head: t('못 보낸 변경')});
+    for (const row of refused) {
+      items.push({label: [writeWord(row.kind), await nameOf(row)].filter(Boolean).join(' · '), run: () => askRefused(anchor, row)});
+    }
+    if (refused.length > 1) {
+      items.push({label: '모두 다시 보내기', run: () => sendAgain(refused)});
+      items.push({label: '모두 버리기', bad: true, run: () => throwAway(refused)});
+    }
+  }
+  if (waiting.length) {
+    if (refused.length) items.push({sep: true});
+    // What Zotero said the last time, when it said anything but yes: otherwise this only says that it waits.
+    const told = waiting.find(row => row.why);
+    if (told) items.push({head: told.why});
+    items.push({label: t('모두 지금 보내기'), run: () => { if (!flushWrites.busy) flushWrites({quiet: false}); }});
+    for (const row of waiting.slice(0, 8)) {
+      const label = writeWord(row.kind), name = await nameOf(row);
+      items.push({
+        label: name ? T('{0} 취소 · {1}', label, name) : T('{0} 취소', label),
+        bad: true,
+        run: async () => {
+          await dropQueued(held => held.id === row.id);
+          toast('대기 중인 변경을 취소했습니다');
+          if (!$('settings').hidden) paintSettings();
+        }
+      });
+    }
   }
   floatMenu(anchor, items, {lift: null});
 }
 
 async function copyDiagnostics() {
   const metaRows = await allFileMeta().catch(() => []);
-  const queued = await heldWrites().catch(() => []);
+  const queued = await allWrites();
+  const refused = queued.filter(row => row.refused);
   const totalMb = (metaRows.reduce((s, r) => s + (r.size || 0), 0) / 1048576).toFixed(1);
   const lines = [
     `Zotero Link ${BUILD.replace(/^nonmun-/, '')}`,
     `Online: ${typeof navigator !== 'undefined' && navigator.onLine === false ? 'no' : 'yes'}`,
     `Library: ${state.items.length} items, ${state.collections.length} collections`,
     `Offline PDFs: ${countFiles(metaRows)} (${totalMb} MB)`,
-    `Pending writes: ${queued.length}`,
+    `Pending writes: ${queued.length - refused.length}`,
+    `Refused writes: ${refused.length}${refused.length ? ` (${[...new Set(refused.map(row => row.refused))].join(', ')})` : ''}`,
     `Dropbox: ${dropbox.linked ? `linked (${dropbox.base})` : 'not linked'}`,
     `Google Drive: ${gdrive.linked ? `linked (${gdrive.base})` : gdrive.expired ? 'expired' : 'not linked'}`,
     `Audio folder: ${audioFolder()}`,
@@ -10242,7 +10399,7 @@ function paintSettings() {
           DB.clear('text').catch(() => {})
         ]);
         try { localStorage.setItem(FILE_META_FLAG, '1'); } catch (_) {}
-        paintHeld(0);
+        paintHeld([]);
         paintBakedBtn();
         render();
         sync({full: true});
@@ -10420,13 +10577,17 @@ function paintSettings() {
   setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
   const queueRow = setRow(store.card, t('보낼 변경 대기열'), t('없음'));
-  queueRow.row.hidden = true;
-  heldWrites().then(rows => {
+  const refusedRow = setRow(store.card, t('못 보낸 변경'), t('없음'));
+  queueRow.row.hidden = refusedRow.row.hidden = true;
+  allWrites().then(rows => {
     if ($('settings').hidden || !queueRow.row.isConnected) return;
-    if (!rows.length) return;
-    queueRow.row.hidden = false;
-    queueRow.said.textContent = T('{0}건 · 보기', rows.length);
-    queueRow.row.addEventListener('click', () => openQueueInspector(queueRow.row));
+    const refused = rows.filter(row => row.refused).length;
+    for (const [{row, said}, n] of [[queueRow, rows.length - refused], [refusedRow, refused]]) {
+      if (!n) continue;
+      row.hidden = false;
+      said.textContent = T('{0}건 · 보기', n);
+      row.addEventListener('click', () => openQueueInspector(row));
+    }
   }).catch(() => {});
   if (cloudLinked()) {
     const bakedRow = setRow(store.card, '맥 음성', t('확인 중…'));
@@ -11729,7 +11890,13 @@ function wire() {
   addEventListener('online', () => { restState(); if (!flushWrites.busy) flushWrites({quiet: false}); });
   addEventListener('offline', restState);
   const heldQueue = holdWithin($('held'), () => $('held'), () => openQueueInspector($('held')));
-  $('held').addEventListener('click', () => { if (heldQueue()) return; if (!flushWrites.busy) flushWrites({quiet: false}); });
+  $('held').addEventListener('click', async () => {
+    if (heldQueue() || flushWrites.busy) return;
+    const rows = await allWrites();
+    // With nothing left that can be sent, what a tap is for is seeing what could not be.
+    if (rows.length && rows.every(row => row.refused)) openQueueInspector($('held'));
+    else flushWrites({quiet: false});
+  });
   // The PDF opens on top of the transcript, so going back lands on the transcript again.
   $('listen-pdf').addEventListener('click', () => {
     if (!listen.item) return;
@@ -12713,7 +12880,7 @@ async function start() {
   restState();
   const syncClock = setInterval(restState, 60000);
   if (syncClock && typeof syncClock.unref === 'function') syncClock.unref();
-  heldWrites().then(queue => paintHeld(queue.length)).catch(() => {});
+  allWrites().then(rows => paintHeld(rows)).catch(() => {});
   loadFacts().catch(() => {});
   loadBaked().catch(() => {});
   sync();

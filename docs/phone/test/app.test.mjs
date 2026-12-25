@@ -971,6 +971,358 @@ test('a phone that had already skipped something finds it by itself, without sta
   assert.deepEqual(shownTitles(open), ['Never arrived', 'Paper 1', 'Renamed since'], 'the library came back');
 });
 
+/* ---- changes Zotero did not take ---- */
+/* The same server on a bad day. `how` is asked about every request first, and answers it in Zotero's
+   place or lets it through; `tried` is every write that was sent, whatever became of it. */
+function badDay(server) {
+  const well = server.fetchImpl;
+  Object.assign(server, {how: null, tried: []});
+  server.fetchImpl = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url), method = init.method || 'GET';
+    const asked = {method, path: url.pathname.replace('/users/16265664', ''),
+      body: init.body ? JSON.parse(init.body) : null, token: (init.headers || {})['Zotero-Write-Token']};
+    if (method !== 'GET') server.tried.push(asked);
+    return (server.how && await server.how(asked)) || well(input, init);
+  };
+  return server;
+}
+const no = status => new Response('', {status, headers: {'Retry-After': '0'}});
+/* The request taken, and the one thing in it refused by name. */
+const notThis = (code, message) => new Response(JSON.stringify({successful: {}, unchanged: {}, failed: {0: {code, message}}}), {status: 200});
+/* An answer that has begun to arrive when the train goes into the tunnel. */
+const cutShort = () => new Response(new ReadableStream({pull: c => c.error(new TypeError('Load failed'))}), {status: 200});
+const onWrites = answer => ({method}) => (method === 'GET' ? null : answer());
+
+const queued = open => [...open.window.indexedDB._stores.get('queue').values()];
+const chip = open => (open.document.getElementById('held').hidden ? '' : open.document.getElementById('held').textContent);
+/* Changes that were already waiting when the app was opened. */
+const hold = (open, ...rows) => rows.forEach((row, i) =>
+  open.window.indexedDB._stores.get('queue').set(`${row.kind}:${row.key}`, {id: `${row.kind}:${row.key}`, at: i + 1, ...row}));
+async function sendNow(open, rounds = 30) {
+  open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
+  await open.settle(rounds);
+}
+const menuSays = open => [...open.document.querySelectorAll('.menu.float > *')].map(row => row.textContent).filter(Boolean);
+async function choose(open, label) {
+  const row = [...open.document.querySelectorAll('.menu.float .menu-row')].find(node => node.textContent === label);
+  assert.ok(row, `${label} is offered (${menuSays(open).join(' / ')})`);
+  row.dispatchEvent(new open.window.Event('click'));
+  await open.settle(30);
+}
+const statusTags = row => row.data.tags.map(tag => tag.tag);
+
+test('a change Zotero cannot take just now is kept, whatever it says, and goes out when it can', async () => {
+  const server = badDay(livingServer());
+  const open = await boot({server});
+  await open.settle();
+  await pressStatus(open, '읽는 중');
+  const days = {
+    'the library is locked by another write': onWrites(() => no(409)),
+    'the request took too long': onWrites(() => no(408)),
+    'the server fell over': onWrites(() => no(500)),
+    'the gateway gave up': onWrites(() => no(504)),
+    'the paper keeps moving': onWrites(() => no(412)),
+    // It is refused as out of date, asked for again, and the signal goes while it is being read.
+    'the paper died on its way here': ({method, path}) => (method === 'PATCH' ? no(412) : path === '/items/P1' ? cutShort() : null)
+  };
+  let to = ['완료', '/done'], other = ['읽는 중', '/reading'];
+  for (const [what, how] of Object.entries(days)) {
+    server.how = how;
+    tap(open, '#detail .seg', to[0]);
+    await open.settle(30);
+    assert.equal(waiting(open), 1, `${what}: the change is on the phone`);
+    await sendNow(open);
+    assert.equal(waiting(open), 1, `${what}: trying again did not lose it`);
+    assert.match(chip(open), /보낼 변경 1건/, `${what}: and the phone says that it waits`);
+    server.how = null;
+    await sendNow(open);
+    assert.equal(waiting(open), 0, `${what}: it went as soon as it could`);
+    assert.deepEqual(statusTags(server.row('P1')), [to[1]], `${what}: as it was meant`);
+    [to, other] = [other, to];
+  }
+  assert.equal(chip(open), '');
+});
+
+test('changes that cannot go yet do not stand in the way of the ones that can', async () => {
+  const server = badDay(livingServer(6));
+  const open = await boot({server});
+  await open.settle();
+  hold(open, ...[1, 2, 3, 4, 5, 6].map(n => ({kind: 'status', key: `P${n}`, value: 'done'})));
+  const asked = () => [...new Set(server.tried.splice(0).map(write => write.path.slice(-2)))];
+  server.how = ({method, path}) => (method === 'PATCH' && !/P[56]$/.test(path) ? no(500) : null);
+
+  await sendNow(open);
+  assert.deepEqual(asked(), ['P1', 'P2', 'P3'], 'three in a row and it is taken for the server: the rest are not tried');
+  assert.equal(waiting(open), 6);
+  await sendNow(open);
+  assert.deepEqual(asked().slice(0, 3), ['P4', 'P5', 'P6'], 'and the next time what was not tried comes first');
+  assert.deepEqual([statusTags(server.row('P5')), statusTags(server.row('P6'))], [['/done'], ['/done']]);
+  assert.deepEqual(queued(open).map(row => row.key), ['P1', 'P2', 'P3', 'P4'], 'nothing that did not go was let go of');
+
+  server.how = null;
+  await sendNow(open);
+  assert.equal(waiting(open), 0);
+  assert.deepEqual(statusTags(server.row('P1')), ['/done']);
+});
+
+test('what Zotero refuses for good is set aside where it can be seen, sent again, or thrown away', async () => {
+  const server = badDay(livingServer());
+  const open = await boot({server});
+  await open.settle();
+  server.how = onWrites(() => no(503));
+  await pressStatus(open, '완료');
+  hold(open, {kind: 'status', key: 'P2', value: 'done'});
+  server.how = ({method, path}) => (method === 'PATCH' && path === '/items/P1' ? no(400) : null);
+  await sendNow(open);
+  assert.deepEqual(queued(open).map(row => [row.key, row.refused]), [['P1', 400]], 'the one behind it went all the same');
+  assert.equal(chip(open), '못 보낸 변경 1건');
+  assert.match(open.document.getElementById('toast').textContent, /받지 않은 변경 1건을 따로 두었습니다/);
+  tap(open, '#filters', '완료');
+  assert.deepEqual(shownTitles(open), ['Paper 2'], 'the list says what Zotero has, and not what it would not have');
+
+  // There is nothing to send, so a tap shows what there is — and what can be done about it.
+  server.tried.length = 0;
+  await sendNow(open);
+  assert.equal(server.tried.length, 0, 'it is not sent again by itself: the answer would be the same');
+  assert.deepEqual(menuSays(open), ['못 보낸 변경', '읽기 상태 · Paper 1']);
+  await choose(open, '읽기 상태 · Paper 1');
+  assert.deepEqual(menuSays(open), ['Zotero 서버 오류 (400)', '다시 보내기', '버리기']);
+  await choose(open, '다시 보내기');
+  assert.equal(server.tried.length, 1, 'sent again because it was asked for');
+  assert.equal(chip(open), '못 보낸 변경 1건', 'and refused again, it is still here');
+
+  // Beside one that only waits, the two are told apart, and each says what was said of it.
+  hold(open, {kind: 'rating', key: 'P3', value: 5});
+  server.how = ({method, path}) => (method === 'PATCH' ? no(path === '/items/P1' ? 400 : 500) : null);
+  server.tried.length = 0;
+  await sendNow(open);
+  assert.ok(server.tried.every(write => write.path === '/items/P3'), 'what waits is sent, and what was refused is not');
+  assert.equal(chip(open), '보낼 변경 1건 · 못 보낸 1건');
+  open.document.getElementById('held').dispatchEvent(Object.assign(new open.window.Event('contextmenu'), {preventDefault() {}}));
+  await open.settle(20);
+  assert.deepEqual(menuSays(open), ['못 보낸 변경', '읽기 상태 · Paper 1',
+    'Zotero 서버 오류 (500)', '모두 지금 보내기', '별점 취소 · Paper 3']);
+  await choose(open, '별점 취소 · Paper 3');
+  assert.equal(chip(open), '못 보낸 변경 1건');
+  server.how = onWrites(() => no(400));
+
+  await open.settle(180);                                    // the hold is still being answered: the next tap is its end
+  await sendNow(open);
+  await choose(open, '읽기 상태 · Paper 1');
+  await choose(open, '버리기');
+  assert.deepEqual([waiting(open), chip(open)], [0, ''], 'thrown away because the reader said so');
+  open.document.querySelector('#toast .undo').dispatchEvent(new open.window.Event('click'));
+  await open.settle(10);
+  assert.equal(chip(open), '못 보낸 변경 1건', 'and even that can be taken back');
+
+  server.how = null;
+  await sendNow(open);
+  await choose(open, '읽기 상태 · Paper 1');
+  await choose(open, '다시 보내기');
+  assert.deepEqual([waiting(open), chip(open), statusTags(server.row('P1'))], [0, '', ['/done']], 'once Zotero will have it, it goes');
+
+  // Several at a time are dealt with at a time, and a newer change takes the place of one that was refused.
+  hold(open, {kind: 'status', key: 'P1', value: 'unread', refused: 400}, {kind: 'rating', key: 'P2', value: 9, refused: 400});
+  tap(open, '#detail .seg', '읽는 중');
+  await open.settle(20);
+  assert.deepEqual(queued(open).map(row => row.kind), ['rating'], 'the older status is not left to be sent after the newer');
+  hold(open, {kind: 'tagAdd', key: 'P3', value: 'phage', refused: 413});
+  await sendNow(open);
+  await choose(open, '모두 버리기');
+  assert.equal(waiting(open), 0);
+});
+
+test('a change for a paper that was erased on the Mac is not lost without a word', async () => {
+  const server = livingServer();
+  const open = await boot({server});
+  await open.settle();
+  server.busy = true;
+  await pressStatus(open, '완료');
+  server.busy = false;
+  server.mac.erase('P1');
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open), ['Paper 2', 'Paper 3'], 'the paper is gone from here as well');
+  assert.equal(chip(open), '못 보낸 변경 1건');
+  await sendNow(open);
+  assert.deepEqual(menuSays(open), ['못 보낸 변경', '읽기 상태 · Paper 1'], 'and the change still says which paper it was for');
+  await choose(open, '읽기 상태 · Paper 1');
+  assert.equal(menuSays(open)[0], 'Zotero에서 지워진 항목입니다');
+});
+
+test('what was taken back, or changed again, while the others were going out is not sent as it was', async () => {
+  const server = badDay(livingServer());
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="P2"]');
+  hold(open, ...['P1', 'P2', 'P3'].map(key => ({kind: 'status', key, value: 'done'})));
+  let go = null;
+  server.how = ({method, path}) => (method === 'PATCH' && path === '/items/P1' ? new Promise(resolve => { go = () => resolve(null); }) : null);
+  await sendNow(open, 10);
+  assert.ok(go, 'the first is on its way');
+  tap(open, '#detail .seg', '읽는 중');                                    // P2, which was waiting to be marked done
+  open.window.indexedDB._stores.get('queue').delete('status:P3');          // taken back
+  hold(open, {kind: 'rating', key: 'P3', value: 4});                       // and another change made meanwhile
+  await open.settle(20);
+  go();
+  await open.settle(40);
+  assert.equal(waiting(open), 0);
+  assert.deepEqual(statusTags(server.row('P1')), ['/done']);
+  assert.deepEqual(statusTags(server.row('P2')), ['/reading'], 'what was pressed last is what it is');
+  assert.deepEqual(statusTags(server.row('P3')), [], 'what was taken back did not go');
+  assert.equal(server.row('P3').data.extra, 'Rating: 4', 'and what was changed meanwhile did not have to wait for another day');
+});
+
+test('a note that is refused keeps its words, and is sent again under a new name', async () => {
+  const signal = {on: true};
+  const server = badDay(fakeServer({signal}));
+  let copied = '';
+  const open = await boot({server, nav: {clipboard: {writeText: async text => { copied = text; }}}});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  const words = 'Ask about the operon.\n\nIt may be the retron.';
+  open.document.querySelector('#detail .note-box').value = words;
+  signal.on = false;
+  tap(open, '#detail', '메모 저장');
+  await open.settle(20);
+  assert.equal(chip(open), '보낼 변경 1건');
+
+  signal.on = true;
+  const names = () => server.tried.filter(write => write.method === 'POST').map(write => write.token);
+  const [first] = names();
+  server.how = onWrites(() => notThis(413, 'Note too long'));
+  await sendNow(open);
+  assert.equal(queued(open)[0].refused, 413);
+  assert.equal(names().at(-1), first, 'the one that never left goes out under the name it had');
+  server.tried.length = 0;
+  await sendNow(open);
+  await choose(open, '메모 추가 · Retron Septu defence');
+  assert.deepEqual(menuSays(open), ['Zotero가 받기에 너무 깁니다', '다시 보내기', '내용 복사', '버리기']);
+  await choose(open, '내용 복사');
+  assert.equal(copied, words, 'the words are the reader\u2019s, line breaks and all');
+
+  /* Refused by name in an answer that took the request, a 409 is no locked library, and what Zotero said
+     of it is shown: waiting would only have hidden it. */
+  server.how = onWrites(() => notThis(409, 'Parent item AAA not found'));
+  await sendNow(open);
+  await choose(open, '메모 추가 · Retron Septu defence');
+  await choose(open, '다시 보내기');
+  assert.equal(queued(open)[0].refused, 409);
+  await sendNow(open);
+  await choose(open, '메모 추가 · Retron Septu defence');
+  assert.equal(menuSays(open)[0], 'Parent item AAA not found');
+  // Nor is a 412 said of the note by name the one that says a post had already gone up.
+  server.how = onWrites(() => notThis(412, 'Note is out of date'));
+  await choose(open, '다시 보내기');
+  assert.equal(queued(open)[0].refused, 412);
+  await sendNow(open);
+  await choose(open, '메모 추가 · Retron Septu defence');
+  server.how = null;
+  await choose(open, '다시 보내기');
+  assert.equal(waiting(open), 0);
+  assert.equal(new Set([first, ...names()]).size, 4, 'and after each no, under a name Zotero has not heard before');
+});
+
+test('words written on something that is gone from Zotero are not taken for sent', async () => {
+  const server = badDay(fakeServer({children: MARKED}));
+  const open = await boot({server});
+  await open.settle();
+  hold(open, {kind: 'noteEdit', key: 'N1', value: {key: 'N1', version: 4, text: 'better words', parentKey: 'AAA'}},
+    {kind: 'comment', key: 'M1', value: {key: 'M1', version: 4, comment: 'look again'}},
+    // What was to be done to it, on the other hand, no longer needs doing.
+    {kind: 'noteDelete', key: 'N2', value: {key: 'N2', version: 4}}, {kind: 'unmark', key: 'M2', value: {key: 'M2', version: 4}},
+    {kind: 'recolour', key: 'M3', value: {key: 'M3', version: 4, colour: '#5fb236'}});
+  server.how = ({path}) => (/^\/items\/[NM]\d$/.test(path) ? no(404) : null);
+  await sendNow(open);
+  assert.deepEqual(queued(open).map(row => [row.kind, row.refused]), [['noteEdit', 404], ['comment', 404]]);
+
+  // And a write whose version this phone never knew is still guarded: without one Zotero takes none of them.
+  open.window.indexedDB._stores.get('queue').clear();
+  server.tried.length = 0;
+  hold(open, {kind: 'noteDelete', key: 'AAA', value: {key: 'AAA', version: 0}});
+  server.how = ({method}) => (method === 'PATCH' && server.tried.length === 1 ? no(412) : null);
+  await sendNow(open);
+  assert.equal(server.tried.length, 2, 'refused as out of date, looked up, and sent again');
+  assert.equal(waiting(open), 0);
+});
+
+/* Up to v55 these were kept only when there was no signal, or when Zotero said that it was busy: a stroke
+   drawn while it was falling over was wiped off the page. */
+test('a line, a pencil stroke, a memo and a rubbing-out all outlast a server that falls over', async () => {
+  const server = badDay(fakeServer({children: MARKED}));
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  const {sendMark, sendInk, clearMark, saveMarkComment} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const line = () => sendMark({attachment: 'PDF1', picked: PICKED});
+  const stroke = () => sendInk({attachment: 'PDF1', paths: [[72, 700, 180, 680]], pageHeight: 792});
+
+  for (const status of [409, 500, 502, 504]) {
+    server.how = onWrites(() => no(status));
+    server.tried.length = 0;
+    const [drawn, inked] = [await line(), await stroke()], rubbed = await clearMark({key: 'M1', version: 4});
+    await saveMarkComment('M2', `memo ${status}`);
+    assert.deepEqual([drawn.held, inked.held, rubbed.held], [true, true, true], `${status}: none of them is thrown back`);
+    assert.deepEqual([drawn.offline, inked.offline, rubbed.offline], [false, false, false], `${status}: nor put down to the signal`);
+    assert.match(open.document.getElementById('toast').textContent, /서버가 바빠/);
+    assert.deepEqual(queued(open).map(row => row.kind), ['mark', 'mark', 'unmark', 'comment']);
+    assert.match(chip(open), /4건/);
+
+    /* Nobody knows whether a server that fell over had made the mark first, so it is sent again under the
+       same name, and Zotero can tell. A library that was locked has made nothing. */
+    const first = server.tried.filter(write => write.method === 'POST').map(write => write.token);
+    server.how = null;
+    server.tried.length = 0;
+    await sendNow(open);
+    assert.equal(waiting(open), 0, `${status}: and out they went`);
+    assert.deepEqual(server.tried.map(write => write.method), ['POST', 'POST', 'DELETE', 'PATCH']);
+    assert.equal(server.tried[3].body.annotationComment, `memo ${status}`);
+    const again = server.tried.slice(0, 2).map(write => write.token);
+    if (status === 409) assert.notDeepEqual(again, first); else assert.deepEqual(again, first);
+  }
+
+  // What is refused for good, or because of the key, is said there and then, while the reader is looking.
+  for (const status of [400, 403, 404, 413]) {
+    server.how = onWrites(() => no(status));
+    await assert.rejects(line, error => error.status === status);
+    await assert.rejects(stroke, error => error.status === status);
+  }
+  // And a mark that somebody has changed on the Mac is not rubbed out over their heads.
+  server.how = onWrites(() => no(412));
+  await assert.rejects(() => clearMark({key: 'M1', version: 4}), /먼저 바뀌었습니다/);
+  assert.equal(waiting(open), 0);
+});
+
+test('a line whose answer was lost is not drawn twice, and learns the name it was given', async () => {
+  const fulltext = 'Introduction\n\nThe defense system provided effective protection against a broad range of phages in bacterial hosts.\n\n'
+    + 'Results\n\nExpression of the operon abolished plaque formation across all tested isolates.\n';
+  let up = null;                                             // what Zotero made of the first post
+  const server = badDay(fakeServer({fulltext, children: parent => (parent === 'PDF1' ? (up ? [up] : []) : PDF_CHILD)}));
+  server.how = ({method, body}) => {
+    if (method !== 'POST') return null;
+    if (up) return no(412);
+    up = {key: 'NEW1', version: 43, data: {...body[0], key: 'NEW1', version: 43}};
+    return cutShort();
+  };
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .paper-start', 20);
+  await press(open, '#paper-msg [data-open-article]', 20);
+  const {sendMark, applyPendingMarks} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const picked = {...PICKED, text: 'provided effective protection against a broad range', pageIndex: 0, pageLabel: '1'};
+  const {held, offline} = await sendMark({attachment: 'PDF1', picked});
+  assert.deepEqual([held, offline], [true, true], 'the answer died on its way back, which is no signal like any other');
+  await applyPendingMarks('PDF1');
+  const drawn = () => [...open.document.querySelectorAll('#paper-article mark.art-mark')].map(mark => mark.dataset.markKey || '');
+  assert.deepEqual(drawn(), [''], 'it is on the page, and has no name yet');
+
+  await sendNow(open);
+  assert.equal(waiting(open), 0);
+  const [one, two, ...more] = server.tried.map(write => write.token);
+  assert.deepEqual([one === two, more], [true, []], 'the same name both times, which is how Zotero knew');
+  assert.deepEqual(drawn(), ['NEW1'], 'and now it can be taken off again');
+});
+
 test('a paper shows where it sits, where to read it, and how far it was listened to', async () => {
   const stored = {'np.user': '16265664', 'np.key': 'k'.repeat(24), 'np.pct.AAA': '42'};
   const open = await boot({stored});
@@ -5728,7 +6080,7 @@ test('다중 사용자 Zotero 키 단독 자동 연결 및 Google Drive OAuth·P
   assert.equal(xss.location.hash, '', 'P2-5: malformed #k= link still wipes secrets from address bar');
 });
 
-test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused POST drop, 403 hold, and online write superseding queue', async () => {
+test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused POST set aside, 403 hold, and online write superseding queue', async () => {
   const signal = {on: true};
   const postTokens = [];
   let postMode = 'ok';
@@ -5773,7 +6125,7 @@ test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused 
   assert.equal(postTokens[1], q1[0].token, 'replay reused identical Zotero-Write-Token');
   assert.equal(open.window.indexedDB._stores.get('queue').size, 0, '412 on POST treated as already accepted and removed from queue');
 
-  // P1-2: Refused POST (HTTP 200 with failed.0) drops bad item and flushes the next queued write instead of wedging
+  // P1-2: Refused POST (HTTP 200 with failed.0) is set aside and the next queued write flushed instead of wedging
   signal.on = false;
   await sendMark({attachment: 'GONE_PDF', picked: PICK});
   await sendMark({attachment: 'GOOD_PDF', picked: {...PICK, offset: 40, rects: [[10, 650, 120, 662]]}});
@@ -5782,7 +6134,9 @@ test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused 
   postMode = 'failed_400';
   open.document.getElementById('held').dispatchEvent(new open.window.Event('click'));
   await open.settle(20);
-  assert.equal(open.window.indexedDB._stores.get('queue').size, 0, 'bad refused POST was dropped and subsequent write succeeded');
+  assert.deepEqual(queued(open).map(row => [row.value.parentItem, row.refused]), [['GONE_PDF', 400]],
+    'bad refused POST was set aside and subsequent write succeeded');
+  open.window.indexedDB._stores.get('queue').clear();
 
   // 403 still pauses flush and preserves offline work
   signal.on = false;

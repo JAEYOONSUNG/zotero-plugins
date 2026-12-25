@@ -1,7 +1,8 @@
 /* Waiting out a busy server, and keeping a change until there is signal for it. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {withRetry, waitFor, isOffline, mergeQueue, RETRYABLE} from '../net.js';
+import {withRetry, waitFor, isOffline, mergeQueue, RETRYABLE,
+        isRefused, needsKey, shouldHold, noSignal, wasNotMade} from '../net.js';
 
 const answer = (status, headers = {}) => new Response('', {status, headers});
 const noSleep = () => Promise.resolve();
@@ -53,6 +54,49 @@ test('a note is never sent twice, however the first attempt ended', async () => 
   const response = await withRetry(() => { n++; return Promise.resolve(answer(503)); }, {tries: 1, sleep: noSleep});
   assert.equal(n, 1, 'one try, because the server may have taken it already');
   assert.equal(response.status, 503);
+});
+
+const failed = (status, more = {}) => Object.assign(new Error('no'), status ? {status} : {}, more);
+
+test('a change is given up on only when Zotero will never take it, and kept for everything else', () => {
+  for (const status of [400, 404, 413]) {
+    assert.deepEqual([isRefused(failed(status)), shouldHold(failed(status))], [true, false], `${status} will be the same tomorrow`);
+  }
+  // A locked library, a paper that moved, a guard that was missing, a server that is busy or has fallen over.
+  for (const status of [408, 409, 412, 423, 425, 428, 429, 500, 501, 502, 503, 504, 507, 520]) {
+    assert.deepEqual([isRefused(failed(status)), shouldHold(failed(status))], [false, true], `${status} is about the moment`);
+  }
+  // No number at all: it never left, it died while the answer was being read, or the answer was cut off.
+  for (const error of [failed(0, {offline: true}), new TypeError('Load failed'), new SyntaxError('Unexpected end of JSON input'), new Error('?')]) {
+    assert.equal(shouldHold(error), true, error.message);
+  }
+  // A key that may not write is the reader's to put right, and says nothing about the change.
+  for (const status of [401, 403]) {
+    assert.deepEqual([needsKey(failed(status)), isRefused(failed(status)), shouldHold(failed(status))], [true, false, false]);
+  }
+  // One thing refused by name, in an answer that took the request, is refused for what it is.
+  for (const status of [400, 403, 409]) {
+    const error = failed(status, {refused: true, notMade: true});
+    assert.deepEqual([isRefused(error), needsKey(error), shouldHold(error)], [true, false, false], `${status} by name`);
+  }
+  assert.equal(shouldHold(failed(500, {refused: false, notMade: true})), true, 'unless the fault was the server\u2019s own');
+});
+
+test('what is said about a change that is kept: it was the signal, or it was the server', () => {
+  for (const error of [failed(0, {offline: true}), new TypeError('Load failed')]) assert.equal(noSignal(error), true);
+  for (const error of [failed(409), failed(500), failed(503, {busy: true}), new SyntaxError('Unexpected end of JSON input')]) {
+    assert.equal(noSignal(error), false, error.message);
+  }
+});
+
+test('a post goes out again under the same token, unless Zotero said that it had made nothing of it', () => {
+  // Nobody knows what became of these, and the token is how Zotero can tell. 412 says that it did tell.
+  for (const error of [failed(0, {offline: true}), new TypeError('Load failed'), failed(412), failed(500), failed(502), failed(504)]) {
+    assert.equal(wasNotMade(error), false, String(error.status || error.message));
+  }
+  for (const error of [failed(400), failed(404), failed(409), failed(413), failed(500, {notMade: true})]) {
+    assert.equal(wasNotMade(error), true, String(error.status));
+  }
 });
 
 test('changing a paper twice while offline leaves one change, and notes all of them', () => {

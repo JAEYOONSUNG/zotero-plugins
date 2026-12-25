@@ -54,6 +54,34 @@ export async function withRetry(run, {
   return last;
 }
 
+/* What is to become of a change Zotero did not take. Both the one just pressed and the ones waiting
+   to go ask here, so that neither gives up on something the other would keep.
+
+   Only three answers are about the change itself and will be the same tomorrow: it makes no sense to
+   Zotero (400), what it was about is gone (404), or it is too long (413). One thing refused by name in
+   an answer that took the rest is the same, whatever its number (`refused`). Every other answer is
+   about the moment — a library locked by another write (409), a paper that moved again (412), a server
+   that fell over — and so is one that never finished arriving, which has no number at all. */
+const FOR_GOOD = new Set([400, 404, 413]);
+const statusOf = error => Number(error && error.status) || 0;
+export const isRefused = error => Boolean(error && error.refused) || FOR_GOOD.has(statusOf(error));
+
+/* A key that may not write says nothing about the change, and nothing at all goes out until the
+   reader has put the key right. */
+export const needsKey = error => !isRefused(error) && (statusOf(error) === 401 || statusOf(error) === 403);
+
+/* Whether a change that has just failed is kept on the phone to be sent again. */
+export const shouldHold = error => !isRefused(error) && !needsKey(error);
+
+/* Whether it was the signal, for what is said about it: one that never left, or died on its way back. */
+export const noSignal = error => Boolean(error && error.offline) || (!statusOf(error) && isOffline(error));
+
+/* A post carries a token, and Zotero answers 412 to one it has already dealt with. That is what makes
+   it safe to send a post again when the answer to it was lost. After an answer that said no it is the
+   opposite: the same token could be told "already taken" about something that was never made. */
+export const wasNotMade = error => Boolean(error && error.notMade)
+  || (statusOf(error) >= 400 && statusOf(error) < 500 && statusOf(error) !== 412);
+
 /* What a change the reader made is, kept so it can be sent later. Not the fields to write — the
    intention — because by the time there is signal again the paper may have moved on, and
    "mark it done" still means the same thing while a list of tags would not. */
