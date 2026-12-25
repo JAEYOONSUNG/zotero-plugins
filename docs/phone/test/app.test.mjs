@@ -5221,7 +5221,7 @@ test('a slow signal is waited for: the paper’s own file is opened and read, no
   open = await again(open, server, {nav: {onLine: false}});
   await press(open, '#detail .listen-start', 30);
   assert.ok(said(open).some(line => /grown overnight/.test(line)));
-  assert.match(on(open, 'listen-warn').textContent, /다른 파일의 본문을 읽습니다 · supplement\.pdf/);
+  assert.match(on(open, 'listen-warn').textContent, /다른 파일의 본문을 읽습니다 · supplement\.pdf\n폰 음성 · /);
 });
 
 test('words that come late to a paper the Mac’s voice is already reading bring the phone’s own voice with them', async () => {
@@ -5374,7 +5374,11 @@ test('the app does not give way while a paper or a voice is on its way to this p
 test('a long menu keeps its rows whole and is scrolled, and a line about what happened is as wide as it needs to be', async () => {
   const css = read('app.css');
   assert.match(/^\.menu-row \{([^}]*)\}/m.exec(css)[1], /flex:none/, 'a row squeezed to 44 pixels had its words over the next one');
-  assert.match(/^\.toast \{([^}]*)\}/m.exec(css)[1], /width:max-content/, 'half the screen was all it had from left:50%');
+  const toast = /^\.toast \{([^}]*)\}/m.exec(css)[1], warn = /^\.warn-line \{([^}]*)\}/m.exec(css)[1];
+  assert.match(toast, /width:max-content/, 'half the screen was all it had from left:50%');
+  assert.match(toast, /word-break:keep-all/, 'a Korean word is not broken in the middle');
+  for (const line of [toast, warn]) assert.match(line, /overflow-wrap:anywhere/, 'and the name of a file, which has no spaces, stays on the screen');
+  assert.match(warn, /white-space:pre-line/, 'two things said are two lines');
   const open = await boot();
   await open.settle(5);
   const {TOAST, toastFor} = await import(new URL(`../app.js?boot=${boots}`, here));

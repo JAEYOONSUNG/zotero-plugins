@@ -4613,7 +4613,7 @@ function paintWarning() {
   const note = $('listen-warn');
   if (!note) return;
   const words = listen.saying === 'raw' ? otherWords(listen.instead) : '';
-  const text = listen.player ? [words, screenWarning(listen.saying, !!listen.baked)].filter(Boolean).join(' ') : '';
+  const text = listen.player ? [words, screenWarning(listen.saying, !!listen.baked)].filter(Boolean).join('\n') : '';
   note.textContent = text;
   note.hidden = !text;
 }

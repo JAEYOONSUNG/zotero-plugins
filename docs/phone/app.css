@@ -663,7 +663,8 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 
 .toast { position:fixed; left:50%; bottom:calc(var(--bottom) + 78px); transform:translateX(-50%);
          background:var(--ink); color:var(--card); padding:10px 16px; border-radius:999px; font-size:14px;
-         font-weight:500; z-index:50; width:max-content; max-width:85vw; text-align:center; box-shadow:var(--over);
+         font-weight:500; z-index:50; width:max-content; max-width:85vw; text-align:center;
+         word-break:keep-all; overflow-wrap:anywhere; box-shadow:var(--over);
          display:flex; align-items:center; gap:12px; }
 /* The way to take back what the line is about, for as long as the line is up. */
 .toast .undo { flex:none; font-size:14px; font-weight:700; color:var(--card); opacity:.72;
@@ -734,7 +735,8 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 #listen.driving .play-btn.pulse { transform:scale(.92); }
 @media (prefers-reduced-motion:reduce) { .listen-flash { transition:none } }
 /* Said once, under the place and the time left: this voice stops when the screen does. */
-.warn-line { font-size:12px; line-height:1.35; color:var(--muted); margin:4px 0 0; }
+/* What is said there may be two things, a line each, and may have the name of a file in it, which has no spaces. */
+.warn-line { font-size:12px; line-height:1.35; color:var(--muted); margin:4px 0 0; white-space:pre-line; overflow-wrap:anywhere; }
 #listen.driving .warn-line { font-size:14px; }
 .player-meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .player-row { display:flex; align-items:center; justify-content:center; gap:20px; }
