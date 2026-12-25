@@ -48,6 +48,7 @@ const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scop
               drive: 'np.drive', chain: 'np.chain', vol: 'np.vol', reads: 'np.reads', lang: 'np.lang', said: 'np.said', theme: 'np.theme',
               paperMode: 'np.paper.mode', artScroll: 'np.art.scroll.', sepia: 'np.pdf.sepia', barFold: 'np.paper.barfold', pinRatio: 'np.pin.ratio', colOpen: 'np.col.open',
               trLayout: 'np.tr.layout', trRatio: 'np.tr.ratio', trKey: 'np.tr.key', audioCloud: 'np.cloud.audio',
+              held: 'np.held',        // changes waiting to be sent that the database would not take
               // Which mark the reader last made, and in which colour: the next one is made the same way.
               markKind: 'np.mark.kind', markColour: 'np.mark.colour', markTip: 'np.mark.tip',
               inkColour: 'np.ink.colour', inkWidth: 'np.ink.width',
@@ -101,12 +102,33 @@ function toast(text, {undo = null} = {}) {
 }
 
 /* ---------- the phone's own copy ---------- */
+/* How long the database may take to open. It takes a moment; one that has taken this long is not going to. */
+export const OPENING = 4000;
+/* What is said when it lets the app down. A browser's own words for it are about servers and quotas; the
+   last of them are kept for whoever copies the diagnostics. */
+let storageSaid = '';
+function storageTrouble(error) {
+  storageSaid = `${(error && error.name) || 'Error'}: ${(error && error.message) || error}`;
+  return Object.assign(new Error(error && error.name === 'QuotaExceededError'
+    ? t('저장 공간이 부족합니다') : t('이 폰의 저장소를 쓸 수 없습니다. 앱을 닫았다가 다시 여세요.')), {cause: error});
+}
+
 /* One store for items, one for collections, one for the sync version. IndexedDB so a library of
-   a few thousand papers opens instantly and works with no signal. */
+   a few thousand papers opens instantly and works with no signal.
+
+   iOS takes the connection away from an app it has put in the background, and may cut off what was being
+   written just then. So a connection that has gone is opened again and what was asked is asked once more:
+   there is nothing here that comes out differently for having been done twice. And a write that is turned
+   down for want of room ends in an abort and nothing else, so that is listened for like any other failure,
+   or whoever asked would wait for good, and everything behind them. */
 const DB = (() => {
-  let open = null;
+  let open = null, link = null;            // the connection: asked for, and then had
+  const letGo = db => { if (link === db) open = link = null; };
   const ready = () => open || (open = new Promise((resolve, reject) => {
     const req = indexedDB.open('nonmun', 7);
+    let late = false;
+    // An older page that stands in the way (blocked) is waited for as well, and for as long.
+    const clock = setTimeout(() => { late = true; open = null; reject(new Error('IndexedDB did not open')); }, OPENING);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', {keyPath: 'key'});
@@ -124,17 +146,34 @@ const DB = (() => {
       // Redundant credential mirror so localStorage-only eviction on iOS silently recovers the session.
       if (!db.objectStoreNames.contains('auth')) db.createObjectStore('auth', {keyPath: 'key'});
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => { open = null; reject(req.error); };
-    req.onblocked = () => { open = null; reject(new Error('IDB blocked')); };
+    req.onsuccess = () => {
+      clearTimeout(clock);
+      const db = req.result;
+      if (late) { db.close(); return; }
+      link = db;
+      db.onclose = () => letGo(db);
+      // A newer build that has to change the database could not while this page held on to it.
+      db.onversionchange = () => { letGo(db); db.close(); };
+      resolve(db);
+    };
+    req.onerror = () => { clearTimeout(clock); open = null; reject(req.error); };
   }));
-  const run = async (store, mode, fn) => {
-    const db = await ready();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, mode), out = fn(tx.objectStore(store));
-      tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : out);
-      tx.onerror = () => reject(tx.error);
-    });
+  const run = async (store, mode, fn, again = true) => {
+    let db = null;
+    try {
+      db = await ready();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(store, mode);
+        tx.onerror = tx.onabort = event => reject(tx.error || event?.target?.error || new Error('IndexedDB gave no reason'));
+        const out = fn(tx.objectStore(store));
+        tx.oncomplete = () => resolve(out && out.result !== undefined ? out.result : out);
+      });
+    } catch (error) {
+      // No room for it, or no way of storing it: the second time would be the same.
+      if (!again || /^(?:QuotaExceeded|Data|DataClone)Error$/.test(error && error.name)) throw storageTrouble(error);
+      if (db && link === db) { letGo(db); db.close(); }
+      return run(store, mode, fn, false);
+    }
   };
   return {
     all: store => run(store, 'readonly', s => s.getAll()),
@@ -151,13 +190,9 @@ const DB = (() => {
         held.onsuccess = () => { if (!(held.result && held.result.version > row.version)) s.put(row); };
       }
     }),
-    /* One row changed where it lies, and only if it still lies there: what was taken back in the
-       meantime does not come back because something was written down about it. */
-    amend: (store, key, change) => run(store, 'readwrite', s => {
-      const held = s.get(key);
-      held.onsuccess = () => { if (held.result) s.put(change(held.result)); };
-    }),
     remove: (store, keys) => run(store, 'readwrite', s => { for (const key of keys) s.delete(key); }),
+    /* Some in and some out: both, or neither. */
+    swap: (store, rows, keys) => run(store, 'readwrite', s => { for (const row of rows) s.put(row); for (const key of keys) s.delete(key); }),
     clear: store => run(store, 'readwrite', s => s.clear())
   };
 })();
@@ -700,6 +735,7 @@ async function sync({full = false} = {}) {
     state.busy = false;
     spinSync(false);
     showSyncBar(0, 0);
+    if (!state.items.length) render();        // or it would go on saying that the papers are on their way
     if (pendingFullSync && account.ready) {
       pendingFullSync = false;
       sync({full: true});
@@ -790,7 +826,8 @@ async function freshItem(key) {
   return row;
 }
 
-/* Applied here first so the screen never lies about what was pressed, then sent. */
+/* A change that waits is on the screen from the moment it is kept, and not before: one that could be
+   neither sent nor kept must not look as if it had been made. */
 function applyLocally(key, kind, value) {
   const item = liveItem(key);
   if (!item || !INTENT[kind]) return;
@@ -816,8 +853,8 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
     if (!item) throw new Error('이 논문을 찾을 수 없습니다.');
     const holdIt = async (offline = false) => {
       if (offline) lastWriteOfflineAt = Date.now();
-      applyLocally(key, kind, value);
       await holdWrite({kind, key, value});
+      applyLocally(key, kind, value);
       if (!quiet) toast(heldSaid(offline));
       return {item: liveItem(key), held: true, offline};
     };
@@ -826,8 +863,8 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
     // If other queued writes already exist for this item, append in order so older intents cannot overwrite newer ones.
     const pendingOther = (await heldWrites()).some(row => row.key === key && (EACH_ITS_OWN.has(kind) || queueKey(row) !== targetKey));
     if (pendingOther) {
-      applyLocally(key, kind, value);
       await holdWrite({kind, key, value});
+      applyLocally(key, kind, value);
       if (!flushWrites.busy && navigator.onLine !== false && (Date.now() - lastWriteOfflineAt > 5000)) {
         void flushWrites({quiet: true});
       }
@@ -865,13 +902,59 @@ const addColToItem = (item, colKey, opts) => writeIntent(item.key, 'colAdd', col
 const removeColFromItem = (item, colKey, opts) => writeIntent(item.key, 'colRemove', colKey, opts);
 
 /* ---------- changes waiting for signal ---------- */
+/* Where they wait. The database is the place for them, but it does not always take one: the phone may be
+   full, or its storage not answering. What it does not take is noted beside the key instead, which is a
+   store of its own — by its name, the row as it should be or null for one that is to go — and is moved
+   into the database as soon as that takes things again. Only when neither will have it is a change not
+   kept, and then whoever made it is told so.
+
+   One thing at a time, or a change could be moved from the one to the other while it was being taken out. */
+const SPARE = 1e6;             // characters at most: the key and the settings live there too, and need room
+const Waiting = (() => {
+  let known = [];              // what the database held when it last answered
+  let turn = Promise.resolve();
+  const inTurn = job => { const next = turn.then(job); turn = next.catch(() => {}); return next; };
+  const noted = () => { try { return Object(JSON.parse(localStorage.getItem(KEYS.held))); } catch (_) { return {}; } };
+  const note = changes => {
+    const text = JSON.stringify(changes);
+    if (text === '{}') localStorage.removeItem(KEYS.held);
+    else if (text.length > SPARE) throw new Error('no room');
+    else localStorage.setItem(KEYS.held, text);
+  };
+  const over = (rows, changes) => [...rows.filter(row => !(row.id in changes)), ...Object.values(changes).filter(Boolean)];
+  const write = async changes => {
+    const all = {...noted(), ...changes};
+    try { await DB.swap('queue', Object.values(all).filter(Boolean), Object.keys(all).filter(id => !all[id])); }
+    catch (trouble) {
+      try { note({...noted(), ...changes}); } catch (_) { throw trouble; }
+      return;
+    }
+    known = over(known, all);
+    note(Object.fromEntries(Object.entries(noted()).filter(([id]) => !(id in all))));
+  };
+  const rows = async () => {
+    if (localStorage.getItem(KEYS.held)) await write({}).catch(() => {});
+    try { known = await DB.all('queue'); } catch (_) {}
+    return over(known, noted());
+  };
+  const named = async id => (await rows()).find(row => row.id === id) || null;
+  const gone = ids => Object.fromEntries(ids.map(id => [id, null]));
+  return {
+    all: () => inTurn(rows),
+    get: id => inTurn(() => named(id)),
+    /* These in, and out with the ones they take the place of. */
+    put: (these, inPlaceOf = []) => inTurn(() => write({...gone(inPlaceOf), ...Object.fromEntries(these.map(row => [row.id, row]))})),
+    remove: ids => inTurn(() => write(gone(ids))),
+    /* One row changed where it lies, and only if it still lies there: what was taken back in the
+       meantime does not come back because something was written down about it. */
+    amend: (id, change) => inTurn(async () => { const row = await named(id); if (row) await write({[id]: change(row)}); }),
+    clear: () => inTurn(async () => write(gone((await rows()).map(row => row.id))))
+  };
+})();
 /* Everything changed here that Zotero does not have, oldest first. Most of it is waiting to go. What
    Zotero will never take as it is (`refused`; net.js says when) lies among it, out of the way of the
    rest, until the reader has dealt with it: it is their change, and not this app's to throw away. */
-async function allWrites() {
-  const rows = await DB.all('queue').catch(() => []);
-  return rows.sort((a, b) => (a.at || 0) - (b.at || 0));
-}
+const allWrites = async () => (await Waiting.all()).sort((a, b) => (a.at || 0) - (b.at || 0));
 const heldWrites = async () => (await allWrites()).filter(row => !row.refused);
 /* What is said of a change that stays on this phone for now. */
 const heldSaid = offline => (offline
@@ -909,6 +992,8 @@ function fallbackWriteToken(id) {
    last, a new one when Zotero has said that it made nothing of it. */
 const tokenAfter = (error, token) => (wasNotMade(error) ? writeTokenFor() : token);
 let holding = Promise.resolve();
+/* Resolves once the change is really kept. When it cannot be, this rejects, and the reader is told: up to
+   v55 it answered as if it had been, and a change that was nowhere was said to be saved. */
 function holdWrite(write) {
   const id = write.id || newWriteId(write.kind, write.key);
   const next = holding.then(async () => {
@@ -917,23 +1002,24 @@ function holdWrite(write) {
     const incoming = {...write, at: Date.now(), id, name: about ? displayTitleOf(about) : ''};
     const queue = mergeQueue(before, incoming);
     const droppedIds = before.filter(row => !queue.includes(row)).map(row => row.id);
-    /* The new row first, then the ones it takes the place of — never clear the entire store. The others
+    /* The new row, and out with the ones it takes the place of — never clear the entire store. The others
        are left as they lie: written back as they were a moment ago, one that went out meanwhile would
        be waiting again. */
-    if (queue.includes(incoming)) await DB.put('queue', [incoming]);
-    if (droppedIds.length) await DB.remove('queue', droppedIds).catch(() => {});
+    await Waiting.put(queue.includes(incoming) ? [incoming] : [], droppedIds);
     paintHeld(queue);
     return id;
   });
   holding = next.catch(() => {});
-  return next.catch(() => id);
+  return next.catch(error => {
+    throw Object.assign(new Error(t('보내지도, 이 폰에 저장하지도 못했습니다. 저장 공간을 확인하고 다시 시도하세요.')), {cause: error});
+  });
 }
 function dropQueued(predicate) {
   const next = holding.then(async () => {
     const before = await allWrites();
     const drop = before.filter(predicate);
     if (!drop.length) return 0;
-    await DB.remove('queue', drop.map(row => row.id)).catch(() => {});
+    await Waiting.remove(drop.map(row => row.id));
     paintHeld(before.filter(row => !drop.includes(row)));
     return drop.length;
   });
@@ -1023,7 +1109,7 @@ async function paperOf({kind, key, value}) {
    goes back to being what Zotero says it is. */
 async function putAside(write, error) {
   const status = Number(error.status) || 400;
-  await DB.amend('queue', write.id, row => ({...row, refused: status, why: String(error.says || error.message || '')})).catch(() => {});
+  await Waiting.amend(write.id, row => ({...row, refused: status, why: String(error.says || error.message || '')})).catch(() => {});
   if (!INTENT[write.kind]) return;
   if (status === 404) {
     state.items = state.items.filter(x => x.key !== write.key);
@@ -1037,8 +1123,8 @@ async function putAside(write, error) {
    good; 'later', when this one could not be taken but the next may be; 'stop', when none would be. */
 async function sendHeld(id) {
   // Read at its turn: what was undone, or set to something else, while others went out is not sent.
-  const write = await DB.get('queue', id).catch(() => null);
-  if (!write || write.id !== id || write.refused) return 'gone';
+  const write = await Waiting.get(id);
+  if (!write || write.refused) return 'gone';
   const token = POSTS.has(write.kind) ? write.token || fallbackWriteToken(id) : '';
   try { await deliver(write, token); }
   catch (error) {
@@ -1047,10 +1133,10 @@ async function sendHeld(id) {
     if (isRefused(error)) { await putAside(write, error); return 'refused'; }
     const said = {tried: (write.tried || 0) + 1, why: String(error.message || '')};
     if (token) said.token = tokenAfter(error, token);
-    await DB.amend('queue', id, row => ({...row, ...said})).catch(() => {});
+    await Waiting.amend(id, row => ({...row, ...said})).catch(() => {});
     return 'later';
   }
-  await DB.remove('queue', [id]).catch(() => {});
+  await Waiting.remove([id]).catch(() => {});
   return 'sent';
 }
 
@@ -7278,16 +7364,21 @@ export async function saveMarkComment(key, comment) {
     await dropQueued(row => queueKey(row) === queueKey({kind: 'comment', key}));
     toast('메모를 저장했습니다');
   } catch (error) {
-    // Changed on the Mac first (412): what was written there is not written over without the reader knowing.
-    if (error.status !== 412 && shouldHold(error)) {
-      await holdWrite({kind: 'comment', key, value: {key, comment, version: held.version || 0}});
-      toast(heldSaid(noSignal(error)));
-      return;
-    }
+    const why = await keptOrWhy(error, {kind: 'comment', key, value: {key, comment, version: held.version || 0}});
+    if (!why) return;
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
     syncPaperMarks();
-    toast(error.message);
+    toast(why.message);
   }
+}
+/* A change to a mark that did not reach Zotero: kept for later, and said to be. Or else the reason it was
+   not, so that whoever asked can put the mark back as it was and say why. One changed on the Mac first
+   (412) is not kept: what was written there is not written over without the reader knowing. */
+async function keptOrWhy(error, write) {
+  if (error.status === 412 || !shouldHold(error)) return error;
+  try { await holdWrite(write); } catch (unkept) { return unkept; }
+  toast(heldSaid(noSignal(error)));
+  return null;
 }
 
 function drawMarkBar(mode, info) {
@@ -9911,14 +10002,11 @@ async function recolourMark(hex) {
     paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
     await dropQueued(row => queueKey(row) === queueKey({kind: 'recolour', key}));
   } catch (error) {
-    if (error.status !== 412 && shouldHold(error)) {
-      await holdWrite({kind: 'recolour', key, value: {key, version: held.version || 0, colour: hex}});
-      toast(heldSaid(noSignal(error)));
-      return;
-    }
+    const why = await keptOrWhy(error, {kind: 'recolour', key, value: {key, version: held.version || 0, colour: hex}});
+    if (!why) return;
     paper.marks = paper.marks.map(row => (row.key === key ? held : row));
     syncPaperMarks();
-    toast(error.message);
+    toast(why.message);
   }
 }
 
@@ -10208,7 +10296,7 @@ async function sendAgain(rows) {
   for (const {id, key, kind, value} of rows) {
     const again = {refused: 0, tried: 0, why: ''};
     if (POSTS.has(kind)) again.token = writeTokenFor();
-    await DB.amend('queue', id, row => ({...row, ...again})).catch(() => {});
+    await Waiting.amend(id, row => ({...row, ...again})).catch(() => {});
     applyLocally(key, kind, value);
   }
   await flushWrites({quiet: false});
@@ -10219,7 +10307,7 @@ async function throwAway(rows) {
   await dropQueued(row => ids.has(row.id));
   if (!$('settings').hidden) paintSettings();
   toast(T('변경 {0}건을 버렸습니다', rows.length), {undo: async () => {
-    await DB.put('queue', rows);
+    await Waiting.put(rows);
     paintHeld(await allWrites());
     if (!$('settings').hidden) paintSettings();
   }});
@@ -10296,6 +10384,7 @@ async function copyDiagnostics() {
     `Offline PDFs: ${countFiles(metaRows)} (${totalMb} MB)`,
     `Pending writes: ${queued.length - refused.length}`,
     `Refused writes: ${refused.length}${refused.length ? ` (${[...new Set(refused.map(row => row.refused))].join(', ')})` : ''}`,
+    `Storage: ${storageSaid || 'ok'}${localStorage.getItem(KEYS.held) ? ' · writes held beside it' : ''}`,
     `Dropbox: ${dropbox.linked ? `linked (${dropbox.base})` : 'not linked'}`,
     `Google Drive: ${gdrive.linked ? `linked (${gdrive.base})` : gdrive.expired ? 'expired' : 'not linked'}`,
     `Audio folder: ${audioFolder()}`,
@@ -10392,7 +10481,7 @@ function paintSettings() {
         await Promise.all([
           DB.clear('items').catch(() => {}),
           DB.clear('collections').catch(() => {}),
-          DB.clear('queue').catch(() => {}),
+          Waiting.clear().catch(() => {}),
           DB.clear('translations').catch(() => {}),
           DB.clear('files').catch(() => {}),
           DB.clear('file_meta').catch(() => {}),
@@ -12755,7 +12844,7 @@ function wire() {
       msg.className = 'msg good'; msg.textContent = t('연결되었습니다.');
       $('setup').hidden = true; $('main').hidden = false;
       buildFilters(); paintSortBtn(); paintBakedBtn();
-      await loadCache(); render();
+      await loadCache().catch(() => {}); render();
       loadFacts().catch(() => {});
       loadBaked().catch(() => {});
       sync({full: true});
@@ -12875,7 +12964,9 @@ async function start() {
   buildFilters();
   paintSortBtn();
   paintBakedBtn();
-  await loadCache();
+  /* With what is waiting on top of it: the database may not have taken that either. And one that will not
+     answer is no reason not to open, or there would be a blank page and nobody to say why. */
+  await loadSynced().catch(() => {});
   render();
   restState();
   const syncClock = setInterval(restState, 60000);

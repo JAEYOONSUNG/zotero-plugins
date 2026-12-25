@@ -27,37 +27,74 @@ const COLLECTIONS = [{key: 'C1', version: 5, data: {key: 'C1', name: 'Phage defe
 
 /* The smallest IndexedDB that answers what the app asks of it. Each store remembers the keyPath
    it was made with, because a store keyed by something other than `key` is exactly where a wrong
-   assumption hides: a row put under one name and deleted under another is never deleted. */
+   assumption hides: a row put under one name and deleted under another is never deleted.
+
+   It fails the way a phone's does, when it is told to. `drop()` takes the connections away, as iOS does
+   to an app in the background, and `cut` = n cuts off the n-th transaction from now halfway through.
+   `full`: whatever would put something in is turned down. `shut`: it cannot be opened. `deaf` = n: the
+   next n requests to open it are never answered at all. What is turned down or cut off ends in an abort
+   and nothing else, and leaves the store as it was. */
 function fakeIndexedDB() {
   const stores = new Map();
   const paths = new Map();
   const store = name => { if (!stores.has(name)) stores.set(name, new Map()); return stores.get(name); };
   const idOf = (name, row) => row[paths.get(name) || 'key'];
-  const task = result => { const req = {result, onsuccess: null, onerror: null}; queueMicrotask(() => req.onsuccess && req.onsuccess()); return req; };
-  return {
+  const lost = () => new DOMException('Connection to Indexed Database server lost. Refresh the page to try again', 'UnknownError');
+  const links = [];
+  const idb = {
+    cut: 0, full: false, shut: false, deaf: 0, links,
+    drop({said = true} = {}) {
+      for (const db of links.filter(link => !link.closed)) { db.closed = true; if (said && db.onclose) db.onclose(); }
+    },
     open() {
       const db = {
+        closed: false, onclose: null, onversionchange: null, close() { db.closed = true; },
         objectStoreNames: {contains: name => stores.has(name)},
         createObjectStore(name, options = {}) { store(name); paths.set(name, options.keyPath || 'key'); return {}; },
         transaction(name) {
-          const tx = {oncomplete: null, onerror: null,
+          if (db.closed) throw new DOMException('The database connection is closing.', 'InvalidStateError');
+          const held = store(name), undo = [];
+          let fault = idb.cut > 0 && --idb.cut === 0 ? lost() : null;
+          const task = result => { const req = {result, onsuccess: null, onerror: null}; queueMicrotask(() => !fault && req.onsuccess && req.onsuccess()); return req; };
+          const change = (id, row) => {
+            const had = held.has(id), was = held.get(id);
+            undo.unshift(() => (had ? held.set(id, was) : held.delete(id)));
+            if (row) held.set(id, row); else held.delete(id);
+          };
+          const tx = {error: null, oncomplete: null, onerror: null, onabort: null,
             objectStore: () => ({
-              getAll: () => task([...store(name).values()]),
-              get: key => task(store(name).get(key)),
-              put: row => { store(name).set(idOf(name, row), row); return task(); },
-              delete: key => { store(name).delete(key); return task(); },
-              clear: () => { store(name).clear(); return task(); }
+              getAll: () => task([...held.values()]),
+              get: key => task(held.get(key)),
+              put: row => {
+                if (idb.full) fault ||= new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+                else change(idOf(name, row), row);
+                return task();
+              },
+              delete: key => { change(key); return task(); },
+              clear: () => { for (const id of [...held.keys()]) change(id); return task(); }
             })};
-          queueMicrotask(() => queueMicrotask(() => tx.oncomplete && tx.oncomplete()));
+          queueMicrotask(() => queueMicrotask(() => {
+            if (!fault) { if (tx.oncomplete) tx.oncomplete(); return; }
+            for (const back of undo) back();
+            tx.error = fault;
+            if (tx.onabort) tx.onabort({target: tx});
+          }));
           return tx;
         }
       };
-      const req = {result: db, onupgradeneeded: null, onsuccess: null, onerror: null};
-      queueMicrotask(() => { req.onupgradeneeded && req.onupgradeneeded(); req.onsuccess && req.onsuccess(); });
+      const req = {result: db, error: null, onupgradeneeded: null, onsuccess: null, onerror: null};
+      if (idb.deaf > 0) { idb.deaf--; return req; }
+      links.push(db);
+      queueMicrotask(() => {
+        if (idb.shut) { req.error = lost(); if (req.onerror) req.onerror({target: req}); return; }
+        req.onupgradeneeded && req.onupgradeneeded();
+        req.onsuccess && req.onsuccess();
+      });
       return req;
     },
     _stores: stores
   };
+  return idb;
 }
 
 let boots = 0;
@@ -1321,6 +1358,255 @@ test('a line whose answer was lost is not drawn twice, and learns the name it wa
   const [one, two, ...more] = server.tried.map(write => write.token);
   assert.deepEqual([one === two, more], [true, []], 'the same name both times, which is how Zotero knew');
   assert.deepEqual(drawn(), ['NEW1'], 'and now it can be taken off again');
+});
+
+/* ---- the phone's own storage on a bad day ---- */
+/* iOS takes the database away from an app it has put in the background and cuts off what was being
+   written just then, and a phone that is full turns writes down. Up to v55 a change made after the first
+   was said to be saved and was not, and after either of the others nobody ever answered: the change was
+   lost, and everything behind it waited for good. */
+const reopened = (open, server) =>
+  boot({server, idb: open.window.indexedDB, stored: Object.fromEntries(open.storage)});
+
+test('a change made after iOS has taken the database away is in it all the same, and goes out once', async () => {
+  const server = badDay(livingServer());
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="P1"]', 20);
+  const idb = open.window.indexedDB;
+  const days = {
+    'the connection had gone, and the page was told': () => idb.drop(),
+    'the connection had gone, and nobody said': () => idb.drop({said: false}),
+    'a newer build had asked for the database': () => {
+      const db = idb.links.at(-1);
+      db.onversionchange();
+      assert.ok(db.closed, 'which this one does not stand in the way of');
+    }
+  };
+  // And wherever in the reading and the writing of it iOS stepped in.
+  for (let nth = 1; nth <= 8; nth++) days[`number ${nth} from there was cut off halfway`] = () => { idb.cut = nth; };
+  let to = ['완료', 'done'], other = ['읽는 중', 'reading'];
+  for (const [what, happens] of Object.entries(days)) {
+    server.how = onWrites(() => no(503));
+    happens();
+    tap(open, '#detail .seg', to[0]);
+    await open.settle(20);
+    assert.deepEqual(queued(open).map(row => row.value), [to[1]], `${what}: the change is in the database`);
+    assert.equal(chip(open), '보낼 변경 1건', what);
+
+    server.how = null;
+    server.tried.length = 0;
+    happens();
+    await sendNow(open, 20);
+    assert.equal(server.tried.length, 1, `${what}: it was sent, and once`);
+    assert.deepEqual(statusTags(server.row('P1')), [`/${to[1]}`], what);
+    assert.deepEqual([waiting(open), chip(open)], [0, ''], `${what}: and it is not still waiting`);
+    idb.cut = 0;
+    [to, other] = [other, to];
+  }
+});
+
+test('a phone with no room left keeps a change beside the key, past being closed, until there is room again', async () => {
+  const server = badDay(livingServer());
+  let open = await boot({server});
+  await open.settle();
+  const idb = open.window.indexedDB;
+  await press(open, '#list .row[data-key="P1"]', 20);
+  server.how = onWrites(() => no(503));
+  idb.full = true;
+  tap(open, '#detail .seg', '완료');
+  await open.settle(20);
+  open.document.querySelectorAll('#detail .rate button')[3].dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(waiting(open), 0, 'the database would not have them');
+  assert.equal(chip(open), '보낼 변경 2건', 'they are kept all the same, and the first did not hold up the second');
+  // But not at any size: the key and the settings are kept in the same place, and must still have room there.
+  open.document.querySelector('#detail .note-box').value = 'a word '.repeat(150000);
+  tap(open, '#detail', '메모 저장');
+  await open.settle(20);
+  assert.match(on(open, 'toast').textContent, /^보내지도, 이 폰에 저장하지도 못했습니다/);
+  assert.equal(chip(open), '보낼 변경 2건');
+
+  // Closed, and opened again with no signal and no more room than there was.
+  server.how = () => { throw new TypeError('Load failed'); };
+  open = await reopened(open, server);
+  await open.settle(20);
+  assert.equal(chip(open), '보낼 변경 2건');
+  tap(open, '#filters', '완료');
+  assert.deepEqual(shownTitles(open), ['Paper 1'], 'the list says what was pressed, and not what it was before that');
+
+  // With room again they go where they belong, whether or not Zotero will have them yet.
+  idb.full = false;
+  server.how = onWrites(() => no(503));
+  await sendNow(open);
+  assert.deepEqual([waiting(open), open.storage.has('np.held')], [2, false]);
+  server.how = null;
+  server.tried.length = 0;
+  await sendNow(open);
+  assert.deepEqual(server.tried.map(write => Object.keys(write.body)), [['tags'], ['extra']], 'each of them once');
+  assert.deepEqual([statusTags(server.row('P1')), server.row('P1').data.extra], [['/done'], 'Rating: 4']);
+  assert.deepEqual([waiting(open), chip(open)], [0, '']);
+});
+
+test('what has gone out is not sent again because the phone could not write that down', async () => {
+  const server = badDay(livingServer());
+  let open = await boot({server});
+  await open.settle();
+  const idb = open.window.indexedDB;
+  hold(open, {kind: 'status', key: 'P1', value: 'done'}, {kind: 'status', key: 'P2', value: 'done'});
+  // The database goes while the first is on its way, and does not come back until the app is next opened.
+  server.how = ({method, path}) => {
+    if (method !== 'PATCH') return null;
+    idb.shut = true;
+    idb.drop();
+    return path === '/items/P1' ? null : no(503);
+  };
+  const sent = key => server.tried.filter(write => write.path === `/items/${key}`).length;
+  await sendNow(open);
+  assert.deepEqual([sent('P1'), waiting(open)], [1, 2], 'it went, and it still lies in the database');
+  assert.match(chip(open), /^보낼 변경 1건/, 'but the phone knows that it went, and that the other has not');
+  open.window.dispatchEvent(new open.window.Event('online'));
+  await open.settle(20);
+  assert.equal(sent('P1'), 1);
+
+  server.mac.edit('P1', {tags: [{tag: '/unread', type: 1}]});            // and then the Mac said otherwise
+  idb.shut = false;
+  server.how = null;
+  open = await reopened(open, server);
+  await open.settle();
+  assert.equal(sent('P1'), 1, 'nor was it sent by the app that was opened after that');
+  assert.deepEqual(statusTags(server.row('P1')), ['/unread'], 'what the Mac said stands');
+  assert.deepEqual(statusTags(server.row('P2')), ['/done'], 'and the other went when it could');
+  assert.deepEqual([waiting(open), open.storage.has('np.held')], [0, false], 'and both have been cleared away');
+});
+
+test('what can be neither sent nor kept is said to be neither, and nothing on the screen says it was made', async () => {
+  const fulltext = 'Introduction\n\nThe defense system provided effective protection against a broad range of phages in bacterial hosts.\n\n'
+    + 'Results\n\nExpression of the operon abolished plaque formation across all tested isolates.\n';
+  const line = {key: 'M1', version: 4, data: {key: 'M1', itemType: 'annotation', parentItem: 'PDF1', annotationType: 'highlight',
+    annotationColor: '#ffd400', annotationText: 'provided effective protection against a broad range', annotationComment: '',
+    annotationSortIndex: '00000|000020|00100', annotationPosition: JSON.stringify({pageIndex: 0, rects: [[80, 680, 280, 692]]})}};
+  const server = badDay(fakeServer({fulltext, children: [...PDF_CHILD, line]}));
+  const open = await boot({server});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  server.how = onWrites(() => no(503));
+  const idb = open.window.indexedDB, {localStorage} = open.window, {setItem} = localStorage;
+  idb.full = true;
+  localStorage.setItem = (key, value) => {
+    if (key === 'np.held') throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+    setItem(key, value);
+  };
+  const isToldSo = what => {
+    assert.match(on(open, 'toast').textContent, /^보내지도, 이 폰에 저장하지도 못했습니다/, `${what}: the reader is told`);
+    assert.equal(chip(open), '', `${what}: and nothing says that it waits`);
+    on(open, 'toast').textContent = '';
+  };
+  const status = () => open.document.querySelector('#detail .seg[aria-label="상태"] button[aria-pressed="true"]').textContent;
+
+  tap(open, '#detail .seg', '완료');
+  await open.settle(20);
+  isToldSo('a status');
+  assert.equal(status(), '읽는 중', 'the paper is what it was');
+  tap(open, '#filters', '완료');
+  assert.deepEqual(shownTitles(open), ['Immune sensing in bacteria'], 'in the library too');
+  tap(open, '#filters', '전체');
+  const box = open.document.querySelector('#detail .note-box');
+  box.value = 'Ask about the operon.';
+  tap(open, '#detail', '메모 저장');
+  await open.settle(20);
+  isToldSo('a note');
+  assert.equal(box.value, 'Ask about the operon.', 'and the words are still there to be saved another time');
+
+  await press(open, '#detail .paper-start', 20);
+  await press(open, '#paper-msg [data-open-article]', 20);
+  const {sendMark, saveMarkComment} = await import(new URL(`../app.js?boot=${boots}`, here));
+  const drawn = () => [...open.document.querySelectorAll('#paper-article mark.art-mark')]
+    .map(mark => [mark.dataset.markKey, mark.style.getPropertyValue('--mark'), mark.classList.contains('has-note')]);
+  const asItWas = [['M1', '#ffd400', false]];
+  assert.deepEqual(drawn(), asItWas);
+  await saveMarkComment('M1', 'look again');
+  isToldSo('a memo on a line');
+  assert.deepEqual(drawn(), asItWas);
+  await press(open, '#paper-article mark.art-mark', 10);
+  await press(open, '#paper-mark .dot[aria-label="녹색"]', 20);
+  isToldSo('another colour');
+  assert.deepEqual(drawn(), asItWas);
+  await press(open, '#paper-article mark.art-mark', 10);
+  tap(open, '#paper-mark', '지우기');
+  await open.settle(20);
+  isToldSo('a rubbing-out');
+  assert.deepEqual(drawn(), asItWas);
+  await assert.rejects(() => sendMark({attachment: 'PDF1', picked: PICKED}), /^Error: 보내지도/, 'and a new line is not taken for one that waits');
+
+  // The moment there is room for it, the same press does what it says.
+  idb.full = false;
+  tap(open, '#detail .seg', '완료');
+  await open.settle(20);
+  assert.deepEqual([status(), waiting(open), chip(open)], ['완료', 1, '보낼 변경 1건']);
+  // And a change to a paper that has one waiting already is no different. A star it had not really been
+  // given is given by the next press; one that only looked given would be taken away by it.
+  const star = async () => {
+    open.document.querySelectorAll('#detail .rate button')[3].dispatchEvent(new open.window.Event('click'));
+    await open.settle(20);
+  };
+  idb.full = true;
+  await star();
+  assert.match(on(open, 'toast').textContent, /^보내지도/);
+  assert.equal(chip(open), '보낼 변경 1건', 'what was kept before is still kept');
+  idb.full = false;
+  await star();
+  assert.deepEqual(queued(open).map(row => [row.kind, row.value]), [['status', 'done'], ['rating', 4]]);
+});
+
+test('a phone with no room left still opens a paper, and says why it cannot take in the library', async () => {
+  const server = train();
+  let open = await boot({server, stored: CONNECTED});
+  await open.settle();
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  open.window.indexedDB.full = true;
+  await press(open, '#detail .paper-start', 30);
+  assert.deepEqual(keptFiles(open), [], 'the file could not be put away');
+  assert.doesNotMatch(on(open, 'paper-msg').textContent, /찾는 중|내려받는 중|신호/, 'and was handed over all the same');
+
+  const mac = livingServer();
+  open = await boot({server: mac});
+  await open.settle();
+  mac.mac.add('N1', 'Added on the Mac');
+  open.window.indexedDB.full = true;
+  await syncNow(open);
+  assert.equal(on(open, 'toast').textContent, '저장 공간이 부족합니다');
+  assert.equal(on(open, 'btn-sync').getAttribute('aria-busy'), 'false', 'it is not left turning for good');
+  open.window.indexedDB.full = false;
+  await syncNow(open);
+  assert.ok(shownTitles(open).includes('Added on the Mac'), 'and with room again it is there the next time it is asked');
+});
+
+test('an app whose database does not open, or does not answer, opens all the same', async () => {
+  const server = livingServer(), idb = fakeIndexedDB();
+  let copied = '';
+  idb.shut = true;
+  let open = await boot({server, idb, nav: {clipboard: {writeText: async text => { copied = text; }}}});
+  await open.settle();
+  assert.equal(on(open, 'main').hidden, false);
+  assert.match(on(open, 'toast').textContent, /저장소를 쓸 수 없습니다/, 'it says what is wrong');
+  assert.equal(on(open, 'btn-sync').getAttribute('aria-busy'), 'false');
+  assert.match(on(open, 'list').textContent, /아직 받은 논문이 없습니다/, 'and does not go on saying that the papers are on their way');
+  await press(open, '#btn-settings-main', 10);
+  tap(open, '#settings-body', '진단 정보 복사');
+  await open.settle(5);
+  assert.match(copied, /^Storage: UnknownError: Connection to Indexed Database server lost/m, 'and what the browser said of it can be passed on');
+  idb.shut = false;
+  await syncNow(open);
+  assert.equal(shownTitles(open).length, 3, 'and is well as soon as the database is');
+
+  // A request to open it that is never answered is not waited for longer than it could take.
+  idb.deaf = 1;
+  open = await reopened(open, server);
+  const {OPENING} = await import(new URL(`../app.js?boot=${boots}`, here));
+  await new Promise(done => realAfter(done, OPENING + 50));
+  await open.settle(20);
+  assert.equal(shownTitles(open).length, 3, 'it was asked again, and answered');
 });
 
 test('a paper shows where it sits, where to read it, and how far it was listened to', async () => {
@@ -6311,6 +6597,9 @@ test('v49 structural improvements: file_meta mirror, O(log N) scroll binary sear
 
   // P1-3 & P2-9: Switching accounts mid-sync drops stale sync, wipes per-paper storage, and fetches full new library
   open.window.indexedDB._stores.get('files').set('OLD_F', {key: 'OLD_F', bytes: new Uint8Array(10), size: 10, at: 1});
+  // One change of the old account's still waiting, and one the database would not take, noted beside the key.
+  hold(open, {kind: 'status', key: 'AAA', value: 'done'});
+  open.storage.set('np.held', JSON.stringify({'rating:BBB': {id: 'rating:BBB', kind: 'rating', key: 'BBB', value: 5, at: 2}}));
   holdOldSync = true;
   open.document.getElementById('btn-sync').dispatchEvent(new open.window.Event('click'));
   await open.settle(8);
@@ -6327,6 +6616,8 @@ test('v49 structural improvements: file_meta mirror, O(log N) scroll binary sear
   assert.equal(open.storage.has('np.page.AAA'), false, 'P2-9: cleared old per-paper page number');
   assert.equal(open.storage.has('np.recent'), false, 'P2-9: cleared old recent searches');
   assert.equal(open.window.indexedDB._stores.get('files').size, 0, 'P2-9: cleared old cached PDFs');
+  assert.deepEqual([waiting(open), open.storage.has('np.held'), base.sent.filter(r => r.path.startsWith('/users/99999999') && r.method !== 'GET')],
+    [0, false, []], 'and nothing that was meant for the old library is sent to the new one');
   const syncedKeys = [...open.window.indexedDB._stores.get('items').keys()];
   assert.deepEqual(syncedKeys, ['NEW1'], 'P1-3: stale sync dropped and new account full sync populated clean library');
   assert.equal(open.storage.get('np.version'), '7', 'P1-3: version reflects new account, not old in-flight sync');

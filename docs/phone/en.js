@@ -737,5 +737,9 @@ export default {
   '주석 추가': 'New annotation',
   '주석 삭제': 'Delete annotation',
   '주석 색 변경': 'Recolour annotation',
-  '주석 메모': 'Annotation memo'
+  '주석 메모': 'Annotation memo',
+  '보내지도, 이 폰에 저장하지도 못했습니다. 저장 공간을 확인하고 다시 시도하세요.':
+    'It could not be sent, or saved on this phone. Check the phone’s storage and try again.',
+  '이 폰의 저장소를 쓸 수 없습니다. 앱을 닫았다가 다시 여세요.':
+    'This phone’s storage is not answering. Close the app and open it again.'
 };
