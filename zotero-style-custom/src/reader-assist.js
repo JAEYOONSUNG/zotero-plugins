@@ -253,6 +253,7 @@
   pin:['M12 17v5','M9 4h6l-1 6 3 3v2H7v-2l3-3z'],
   splitH:['M4 5h16v14H4z','M4 13h16'],
   splitV:['M4 5h16v14H4z','M12 5v14'],
+  lineNums:['M10 6h10','M10 12h10','M10 18h10','M4 5.5h2','M4 12h2','M4 18.5h2'],
   zoomIn:['M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12z','M20 20l-4.2-4.2','M11 8v6','M8 11h6'],
   zoomOut:['M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12z','M20 20l-4.2-4.2','M8 11h6']
  };
@@ -331,6 +332,29 @@
  function create({Zotero:Z,runtime}){
   const RA=need('CustomStyleReadAloud','./read-aloud.js'),PC=need('CustomStylePaperChat','./paper-chat.js'),TR=need('CustomStylePaperTranslate','./paper-translate.js');
   const FIG=need('CustomStyleReaderFigures','./reader-figures.js');
+  /* Render a figure/table legend with bold title and panel labels using pure DOM nodes (no HTML parsing).
+     Preserves node.textContent character-for-character for search, copy, and tests. */
+  function renderCaption(doc,node,text,label=''){
+   if(!node)return;
+   const s=String(text||'');
+   if(!s){node.textContent='';return;}
+   const runs=FIG&&typeof FIG.parseCaptionRuns==='function'?FIG.parseCaptionRuns(s,{label}):null;
+   if(!runs||!runs.length||runs.every(r=>r.kind==='text')){node.textContent=s;return;}
+   const frag=doc.createDocumentFragment();
+   for(const r of runs){
+    if(!r||!r.text)continue;
+    if(r.kind==='title'||r.kind==='panel'){
+     const strong=doc.createElementNS(HTML,'strong');
+     strong.setAttribute('class',r.kind==='title'?'sc-cap-title':'sc-cap-panel');
+     strong.textContent=r.text;
+     frag.appendChild(strong);
+    }else{
+     frag.appendChild(doc.createTextNode(r.text));
+    }
+   }
+   if(typeof node.replaceChildren==='function')node.replaceChildren(frag);
+   else{node.textContent='';node.appendChild(frag);}
+  }
   const t=value=>typeof runtime.t==='function'?runtime.t(value):value;
   const T=(key,...values)=>t(key).replace(/\{(\d+)\}/g,(m,i)=>values[Number(i)]);
   const log=error=>{try{Z.logError?.(error);}catch(_){}};
@@ -2076,6 +2100,8 @@
      // render can be the first moment this viewer's document exists, its listener too.
      try{wireFigureLinks(session);}catch(error){log(error);}
      try{drawFigureLinks(session);}catch(error){log(error);}
+     // Preprint line numbers stay hidden across every page pdf.js draws or draws again.
+     try{if(lineNumsHidden())paintLineNumbers(session).catch(log);}catch(error){log(error);}
      // The first page pdf.js paints is the first moment a deferred fit can be measured.
      try{if(session.fitPending&&(session.open||session.figOpen||hasSidePin(session))){session.fitPending=false;fitPage(session,true);centrePage(session);}}catch(error){log(error);}
     },raw);
@@ -2562,6 +2588,128 @@
   const hasSidePin=session=>hasPins(session)&&pinMode(session)==='side';
   const hasBottomPin=session=>hasPins(session)&&pinMode(session)==='bottom';
 
+  /* ---- Preprint margin line numbers, hidden on request ----
+     The running numbers down a bioRxiv/medRxiv margin are covered in the paper's own colour (sampled
+     from the drawn page beside them, so dark and sepia reader themes stay seamless). The boxes come
+     from the page's text once per page; nothing in the PDF or its text layer is changed, so selection,
+     search and annotations are as they were, and turning it off simply takes the covers away. */
+  const LN_ATTR='data-sc-ln';
+  const lineNumsHidden=()=>uiState().lineNums==='hide';
+  function lineBoxesFor(session,pdf,number){
+   const cache=session.lnBoxes||(session.lnBoxes=new Map());
+   if(cache.has(number))return cache.get(number);
+   const job=(async()=>{
+    try{
+     const page=waive(await waive(pdf).getPage(number));
+     const view=Array.from(page.view||[0,0,612,792]).map(Number);
+     const tc=waive(await waive(page).getTextContent());
+     const items=Array.from(tc&&tc.items||[]).map(it=>{const w=waive(it);return {str:String(w&&w.str||''),width:Number(w&&w.width)||0,height:Number(w&&w.height)||0,transform:w&&w.transform?Array.from(w.transform).map(Number):null};});
+     return {view,rotate:Number(page.rotate)||0,boxes:typeof FIG.findLineNumberBoxes==='function'?FIG.findLineNumberBoxes(items,view):[]};
+    }catch(_){return {view:[0,0,612,792],rotate:0,boxes:[]};}
+   })();
+   cache.set(number,job);
+   return job;
+  }
+  // A colour of the paper just left of a box, read off a drawn page canvas; white when it cannot be read.
+  function paperColourAt(canvas,fx,fy){
+   try{
+    const ctx=canvas.getContext('2d');if(!ctx||typeof ctx.getImageData!=='function')return '#ffffff';
+    const gap=Math.max(2,Math.round(canvas.width*0.004));
+    const px=Math.max(0,Math.min(canvas.width-1,Math.round(fx*canvas.width)-gap));
+    const py=Math.max(0,Math.min(canvas.height-1,Math.round(fy*canvas.height)));
+    const d=ctx.getImageData(px,py,1,1).data;
+    return `rgb(${d[0]},${d[1]},${d[2]})`;
+   }catch(_){return '#ffffff';}
+  }
+  const boxFractions=(b,view)=>{
+   const vx0=Math.min(view[0],view[2]),vy1=Math.max(view[1],view[3]);
+   const W=Math.abs(view[2]-view[0])||612,H=Math.abs(view[3]-view[1])||792;
+   return {left:(b[0]-vx0)/W,top:(vy1-b[3])/H,width:(b[2]-b[0])/W,height:(b[3]-b[1])/H};
+  };
+  // Paint the boxes straight onto a canvas we drew ourselves (figure previews, pin drawer, lightbox).
+  function paintLineBoxesOn(canvas,info){
+   if(!canvas||!(canvas.width>0)||!info||!info.boxes.length||info.rotate%360)return false;
+   let ctx=null;try{ctx=canvas.getContext('2d');}catch(_){}
+   if(!ctx)return false;
+   for(const b of info.boxes){
+    const f=boxFractions(b,info.view);
+    ctx.fillStyle=paperColourAt(canvas,f.left,f.top+f.height/2);
+    ctx.fillRect(Math.floor(f.left*canvas.width)-1,Math.floor(f.top*canvas.height)-1,Math.ceil(f.width*canvas.width)+2,Math.ceil(f.height*canvas.height)+2);
+   }
+   return true;
+  }
+  async function paintLineNumbers(session){
+   if(session.destroyed||session.lnPainting)return;
+   session.lnPainting=true;
+   try{
+    for(const which of ['primary','secondary']){
+     const doc=viewerDoc(session.reader,which);if(!doc)continue;
+     if(!lineNumsHidden()){for(const n of [...doc.querySelectorAll('['+LN_ATTR+']')])try{n.remove();}catch(_){}continue;}
+     const win=viewerWindow(session.reader,which);
+     const app=win&&waive(win.PDFViewerApplication);
+     const pdf=app&&waive(app.pdfDocument);if(!pdf)continue;
+     const pv=app&&waive(app.pdfViewer);
+     const turned=Number(pv&&pv.pagesRotation)||0;
+     for(const pageEl of [...doc.querySelectorAll('.page[data-page-number]')]){
+      const canvas=pageEl.querySelector('canvas');
+      if(!canvas||!(canvas.width>0)||pageEl.querySelector('['+LN_ATTR+']'))continue;
+      const info=await lineBoxesFor(session,pdf,Number(pageEl.getAttribute('data-page-number')));
+      if(session.destroyed||!lineNumsHidden())return;
+      if(!info.boxes.length||(info.rotate+turned)%360||!pageEl.isConnected||pageEl.querySelector('['+LN_ATTR+']'))continue;
+      for(const b of info.boxes){
+       const f=boxFractions(b,info.view);
+       const cover=doc.createElementNS(HTML,'div');
+       cover.setAttribute(LN_ATTR,'1');
+       cover.style.cssText=`position:absolute;left:${(f.left*100).toFixed(3)}%;top:${(f.top*100).toFixed(3)}%;width:${(f.width*100).toFixed(3)}%;height:${(f.height*100).toFixed(3)}%;background:${paperColourAt(canvas,f.left,f.top+f.height/2)};pointer-events:none;z-index:2;`;
+       pageEl.appendChild(cover);
+      }
+     }
+    }
+   }catch(error){log(error);}
+   finally{session.lnPainting=false;}
+  }
+  function setLineNumbersHidden(session,hide){
+   uiState().lineNums=hide?'hide':'show';
+   // The live self-check presses this on a probe reader; only a person's press is remembered.
+   if(!(session&&session.probing))persistUI();
+   for(const s of sessions.values()){
+    try{clearPageCanvasCache(s);}catch(_){}
+    paintLineNumbers(s).then(()=>{
+     if(s.destroyed)return;
+     paintLineNumbersButton(s);
+     if(s.figOpen&&s.figHeld)try{showFigure(s,s.figHeld);}catch(_){}
+     if(hasPins(s))try{drawPinCanvas(s);}catch(_){}
+     if(s.lbItem&&s.lb&&!s.lb.root.hidden)try{drawLightboxCanvas(s,s.lbItem);}catch(_){}
+    }).catch(log);
+   }
+  }
+  function paintLineNumbersButton(session){
+   const b=session.toolbarState&&session.toolbarState.lineNums;if(!b)return;
+   const hidden=lineNumsHidden();
+   try{b.setAttribute('aria-pressed',String(hidden));const label=t(hidden?'줄번호 다시 보기':'프리프린트 줄번호 숨기기');b.title=label;b.setAttribute('aria-label',label);}catch(_){}
+  }
+  /* ---- Zotero's own split view, one press away: side by side, or one above the other ---- */
+  const splitTypeOf=reader=>{try{const c=coreOf(reader);return (c&&(c.splitType||(c._state&&c._state.splitType)))||null;}catch(_){return null;}};
+  function canSplit(reader){
+   try{const c=coreOf(reader);return !!(reader&&(typeof reader.toggleVerticalSplit==='function'||(c&&typeof c.toggleVerticalSplit==='function')));}catch(_){return false;}
+  }
+  function toggleSplit(reader,type){
+   const name=type==='vertical'?'toggleVerticalSplit':'toggleHorizontalSplit';
+   try{if(typeof reader[name]==='function'){reader[name]();return true;}}catch(error){log(error);}
+   try{const c=coreOf(reader);if(c&&typeof c[name]==='function'){c[name]();return true;}}catch(error){log(error);}
+   return false;
+  }
+  function paintSplitButtons(state,reader){
+   if(!state)return;
+   const on=splitTypeOf(reader);
+   const pairs=[[state.splitV,'vertical','좌우로 나눠 보기'],[state.splitH,'horizontal','위아래로 나눠 보기']];
+   for(const[b,type,label]of pairs){
+    if(!b)continue;
+    const pressed=on===type;
+    try{b.setAttribute('aria-pressed',String(pressed));const text=t(pressed?'나눠 보기 닫기':label);b.title=text;b.setAttribute('aria-label',text);}catch(_){}
+   }
+  }
+
   function openExternalURL(url){
    if(!url)return;
    try{if(typeof Z.launchURL==='function'){Z.launchURL(url);return;}}catch(error){log(error);}
@@ -2782,13 +2930,26 @@
      try{
       const page=waive(await waive(pdf).getPage(p));
       const tc=waive(await waive(page).getTextContent());
-      const txt=Array.from(tc&&tc.items||[]).map(it=>String(waive(it).str||'')).join(' ');
+      const rawView=page&&page.view;
+      const view=rawView&&rawView.length>=4?Array.from(rawView):[0,0,612,792];
+      const ox=Math.min(view[0],view[2]),oy=Math.min(view[1],view[3]);
+      const pw=Math.abs(view[2]-view[0])||612,ph=Math.abs(view[3]-view[1])||792;
+      const rawItems=Array.from(tc&&tc.items||[]).map(it=>{
+       const w=waive(it);
+       const tr=w&&w.transform&&w.transform.length>=6?Array.from(w.transform):null;
+       return tr
+        ?{str:String(w.str||''),width:Number(w.width)||0,height:Number(w.height)||0,transform:[tr[0],tr[1],tr[2],tr[3],tr[4]-ox,tr[5]-oy]}
+        :{str:String(w&&w.str||'')};
+      });
+      const txt=typeof FIG.assemblePdfPageText==='function'
+       ?FIG.assemblePdfPageText(rawItems,{pageWidth:pw,pageHeight:ph})
+       :rawItems.map(it=>it.str).join(' ');
       if(txt.trim())pageTexts.set(p,txt);
      }catch(_){}
     }
     if(!pageTexts.size)return;
-    const merged=FIG.recoverFromPageTexts(items,pageTexts,{lastBody,lastRef,tables:true});
-    if(merged.length>items.length||merged.some((f,i)=>!items[i]||(f.text||'').length>(items[i].text||'').length+20)){
+    const merged=FIG.recoverFromPageTexts(items,pageTexts,{lastBody,lastRef,tables:true,geometry:typeof FIG.assemblePdfPageText==='function'});
+    if(merged.length>items.length||merged.some((f,i)=>!items[i]||(f.text||'')!==(items[i].text||''))){
      session.figItems=merged;
      session.figures=figState().tables===true?merged:merged.filter(f=>f.kind==='figure');
     }
@@ -2865,7 +3026,7 @@
    if(fig){
     if(fig.label)fig.label.textContent=figure.label||t('그림');
     if(fig.where)fig.where.textContent=T('{0}쪽',figure.page);
-    if(fig.caption){fig.caption.textContent=figure.text||'';fig.caption.hidden=!figure.text;}
+    if(fig.caption){renderCaption(session.doc,fig.caption,figure.text||'',figure.label||'');fig.caption.hidden=!figure.text;}
     if(fig.activeCard)fig.activeCard.hidden=false;
     const list=allFigItems(session);
     const at=list.findIndex(f=>(f.id&&figure.id?f.id===figure.id:f.label===figure.label&&f.page===figure.page));
@@ -2906,7 +3067,7 @@
    const room=Math.max(140,Math.round(targetCssWidth||400));
    const dpr=Math.min(maxDpr,Number(session.doc.defaultView.devicePixelRatio)||1);
    const bucket=Math.round((room*dpr)/180)*180;
-   const cacheKey=`${number}@${bucket}:${trim?'T':'F'}`;
+   const cacheKey=`${number}@${bucket}:${trim?'T':'F'}:${lineNumsHidden()?'N':'L'}`;
    const cache=session.pageCanvasCache||(session.pageCanvasCache=new Map());
    const hit=cache.get(cacheKey);
    if(hit&&hit.width>0&&hit.height>0){
@@ -2950,6 +3111,11 @@
      }
     }
     try{inner.width=inner.height=0;}catch(_){}
+    if(lineNumsHidden()){
+     const info=await lineBoxesFor(session,pdf,number);
+     if(session.destroyed)return false;
+     paintLineBoxesOn(pane,info);
+    }
     if(trim)trimCanvasWhitespace(pane,session.doc,{pad:Math.max(12,Math.round(10*dpr))});
     // Snapshot trimmed result into bounded LRU cache so switching figures is instant.
     try{
@@ -3131,7 +3297,7 @@
      if(isPinned(session,item))el(doc,'span',{'class':'sc-thumb-pill','data-tone':'accent',text:t('고정됨')},top);
      el(doc,'span',{'class':'sc-thumb-pill',text:`p.${item.page}`},top);
 
-     if(item.text)el(doc,'p',{'class':'sc-thumb-cap',text:item.text},card);
+     if(item.text){const capEl=el(doc,'p',{'class':'sc-thumb-cap'},card);renderCaption(doc,capEl,item.text,item.label||'');}
      const acts=el(doc,'div',{'class':'sc-thumb-actions'},card);
      const zoomBtn=el(doc,'button',{type:'button','class':'sc-thumb-btn','data-safe':'view',text:t('확대')},acts);
      zoomBtn.addEventListener('click',()=>{showFigure(session,item);openLightbox(session,item);});
@@ -3447,7 +3613,7 @@
     pin.modeBtn.replaceChildren(icon(doc,mode==='bottom'?'splitV':'splitH'));
     pin.modeBtn.title=t(mode==='bottom'?'측면 분할':'하단 분할');
    }
-   if(pin.cap){pin.cap.textContent=cur.text||'';pin.cap.hidden=!cur.text;}
+   if(pin.cap){renderCaption(session.doc,pin.cap,cur.text||'',cur.label||'');pin.cap.hidden=!cur.text;}
    paintPinZoom(session);
    drawPinCanvas(session);
   }
@@ -3589,7 +3755,7 @@
    lb.page.textContent=T('{0}쪽',item.page);
    const hasCap=!!item.text;
    const capHidden=!!session.lbCapHidden;
-   lb.cap.textContent=item.text||'';
+   renderCaption(session.doc,lb.cap,item.text||'',item.label||'');
    lb.cap.hidden=!hasCap||capHidden;
    if(lb.capToggle){
     lb.capToggle.hidden=!hasCap;
@@ -4474,6 +4640,17 @@
      if(session.onShortcut)on(session,second,'keydown',session.onShortcut,true);
      if(session.onKey)on(session,second,'keydown',session.onKey,true);
      session.vdoc2=second;
+     // The second pane draws its own pages: hidden line numbers follow it there too.
+     try{
+      const vwin2=viewerWindow(session.reader,'secondary');
+      const bus2=vwin2&&vwin2.PDFViewerApplication&&vwin2.PDFViewerApplication.eventBus;
+      if(bus2&&typeof bus2.on==='function'){
+       const raw2=coreOf(session.reader)?._secondaryView?._iframeWindow;
+       const fn2=contentFunction(()=>{try{if(lineNumsHidden())paintLineNumbers(session).catch(log);}catch(error){log(error);}},raw2);
+       bus2.on('pagerendered',fn2);session.renderWatch2={bus:bus2,fn:fn2};
+      }
+     }catch(error){log(error);}
+     if(lineNumsHidden())paintLineNumbers(session).catch(log);
     }
    }
   }
@@ -4485,6 +4662,8 @@
    off(session,vdoc);
   }
   function detachSecondary(session){
+   const w=session.renderWatch2;session.renderWatch2=null;
+   if(w)try{w.bus.off('pagerendered',w.fn);}catch(_){}
    const vdoc=session.vdoc2;session.vdoc2=null;if(!vdoc)return;
    off(session,vdoc);
   }
@@ -4631,7 +4810,8 @@
    }
    pruneSoon();
   }
-  /* Toolbar buttons: [0] Paper Assistant panel, [1] play/pause read-aloud, [2] Left Navigator Rail (Figures/Refs/Outline). */
+  /* Toolbar buttons: [0] Paper Assistant panel, [1] play/pause read-aloud, [2] Left Navigator Rail (Figures/Refs/Outline),
+     [3] side-by-side split, [4] top-and-bottom split (Zotero's own split view), [5] hide preprint line numbers. */
   function mountToolbar({reader,doc,container}){
    if(stopped)return null;
    const state={};
@@ -4641,7 +4821,14 @@
    listen.appendChild(icon(doc,'play'));
    const nav=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('그림·참고문헌 레일'),'aria-label':t('그림·참고문헌 레일'),'aria-pressed':'false'},container);
    nav.appendChild(icon(doc,'nav'));
-   state.panel=panel;state.listen=listen;state.nav=nav;
+   const splitable=canSplit(reader);
+   const splitV=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('좌우로 나눠 보기'),'aria-label':t('좌우로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
+   splitV.appendChild(icon(doc,'splitV'));
+   const splitH=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('위아래로 나눠 보기'),'aria-label':t('위아래로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
+   splitH.appendChild(icon(doc,'splitH'));
+   const lineNums=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('프리프린트 줄번호 숨기기'),'aria-label':t('프리프린트 줄번호 숨기기'),'aria-pressed':String(lineNumsHidden())},container);
+   lineNums.appendChild(icon(doc,'lineNums'));
+   state.panel=panel;state.listen=listen;state.nav=nav;state.splitV=splitV;state.splitH=splitH;state.lineNums=lineNums;
    const sessionOf=()=>sessions.get(reader)||createSession(reader);
    panel.addEventListener('click',()=>{const s=sessionOf();if(!s)return;s.toolbarState=state;setOpen(s,!s.open);});
    listen.addEventListener('click',async()=>{
@@ -4649,8 +4836,18 @@
     try{await togglePlay(s);}catch(error){log(error);if(!s.open)setOpen(s,true,{remember:false});say(s,describe(error),true);}
    });
    nav.addEventListener('click',()=>{const s=sessionOf();if(!s)return;s.toolbarState=state;setFigureOpen(s,!s.figOpen);});
+   const splitPress=type=>{
+    if(!toggleSplit(reader,type))return;
+    const repaint=()=>{paintSplitButtons(state,reader);const s=sessions.get(reader);if(s){try{attachViewer(s);}catch(error){log(error);}}};
+    repaint();
+    try{const w=doc.defaultView;if(w&&w.setTimeout){w.setTimeout(repaint,120);w.setTimeout(repaint,600);}}catch(_){}
+   };
+   splitV.addEventListener('click',()=>splitPress('vertical'));
+   splitH.addEventListener('click',()=>splitPress('horizontal'));
+   lineNums.addEventListener('click',()=>{const s=sessionOf();if(s)s.toolbarState=state;setLineNumbersHidden(s,!lineNumsHidden());paintLineNumbersButton(s||{toolbarState:state});});
+   paintSplitButtons(state,reader);paintLineNumbersButton({toolbarState:state});
    const s=sessions.get(reader);if(s){s.toolbarState=state;panel.setAttribute('aria-pressed',String(!!s.open));nav.setAttribute('aria-pressed',String(!!s.figOpen));}
-   return {remove(){panel.remove();listen.remove();nav.remove();const cur=sessions.get(reader);if(cur&&cur.toolbarState===state)cur.toolbarState=null;}};
+   return {remove(){for(const b of [panel,listen,nav,splitV,splitH,lineNums])b.remove();const cur=sessions.get(reader);if(cur&&cur.toolbarState===state)cur.toolbarState=null;}};
   }
   function releaseWindow(win){for(const[reader,session]of [...sessions])if(reader._window===win)destroySession(session);}
 
@@ -4912,16 +5109,42 @@
      const win=doc.defaultView;
      let box=null;try{box=node.getBoundingClientRect();}catch(_){}
      const at=box?{clientX:Math.round(box.left+box.width/2),clientY:Math.round(box.top+box.height/2)}:{clientX:0,clientY:0};
+     /* The options have to be a CONTENT object. A plain chrome dictionary handed to a content
+        constructor crosses an Xray, which shows the constructor none of its properties: the event
+        came out bubbling but NOT cancelable, so preventDefault() did nothing and the probe reported
+        "the pointerup was not taken" on a build where it was. cloneInto is what the rest of this
+        file uses to reach pdf.js, and a PointerEvent carries the coordinates the handler reads
+        instead of them being bolted on afterwards. */
      const send=(type,cancelable)=>{
-      const event=new win.Event(type,{bubbles:true,cancelable});
-      try{Object.defineProperty(event,'clientX',{value:at.clientX});Object.defineProperty(event,'clientY',{value:at.clientY});}catch(_){}
+      const init=toContent({bubbles:true,cancelable,composed:true,
+        clientX:at.clientX,clientY:at.clientY,button:0,buttons:type==='pointerdown'?1:0,
+        pointerId:1,pointerType:'mouse',isPrimary:true},win);
+      let event=null;
+      for(const Kind of [win.PointerEvent,win.MouseEvent,win.Event]){
+       if(!Kind)continue;
+       try{event=new Kind(type,init);break;}catch(_){}
+      }
+      if(!event)return null;
       node.dispatchEvent(event);
       return event;
      };
+     /* What decides whether the paper scrolls away is not defaultPrevented but whether the press ever
+        REACHES Zotero's listener, which sits on the viewer's window in the bubble phase (reader.js:
+        PDFView._init / _handlePointerUp -> navigate()). A capture listener on the document stops it
+        first, so the question to ask is "did the window see it?". 0.59.73 measured a cancelable
+        PointerEvent whose defaultPrevented stayed false although the figure opened on it — the flag
+        is not the thing that protects the page, so it is reported beside the answer, not as it. */
+     let sawIt=null;
+     const spy=event=>{sawIt={defaultPrevented:!!event.defaultPrevented};};
+     try{win.addEventListener('pointerup',spy,false);}catch(_){}
      try{send('pointerdown',true);}catch(_){}
      let up=null;
-     try{up=send('pointerup',true);}catch(_){return false;}
-     return {pressed:true,way:'pointerup',taken:!!(up&&up.defaultPrevented),at};
+     try{up=send('pointerup',true);}catch(_){}
+     try{win.removeEventListener('pointerup',spy,false);}catch(_){}
+     if(!up)return false;
+     return {pressed:true,way:'pointerup',taken:!!up.defaultPrevented,cancelable:!!up.cancelable,
+             reachedWindow:!!sawIt,atWindow:sawIt,
+             kind:String(up.constructor&&up.constructor.name||'Event'),at};
     },
     selectionPopup(params,append){return selectionPopup({reader,doc:session.doc,params,append});},
     readAloudState:()=>builtInState(reader),

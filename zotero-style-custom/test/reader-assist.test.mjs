@@ -112,10 +112,11 @@ function fixture({prefs={},settings={},structured=paper(),withSpeech=true,voices
 test('the toolbar gets panel, listen and navigator buttons; opening moves the reader over and closing puts it back',async()=>{
  const f=fixture();await f.sync();
  const buttons=[...f.container.querySelectorAll('button')];
- assert.equal(buttons.length,3);
+ assert.equal(buttons.length,6);
  assert.equal(buttons[0].getAttribute('data-safe'),'view');
  assert.equal(buttons[1].getAttribute('data-opens'),'audio','the ▶ button says it plays audio');
  assert.equal(buttons[2].getAttribute('data-safe'),'view','the navigator rail button is view-only');
+ for(const b of buttons.slice(3))assert.equal(b.getAttribute('data-safe'),'view','split and line-number buttons only change the view');
  assert.equal(f.panel().hidden,true);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'');
  f.press(buttons[0]);await settle();
  assert.equal(f.panel().hidden,false);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'372px');
@@ -127,6 +128,16 @@ test('the toolbar gets panel, listen and navigator buttons; opening moves the re
  assert.equal(buttons[2].getAttribute('aria-pressed'),'true');
  f.press(buttons[2]);await settle(20);
  assert.equal(f.doc.querySelector('.sc-fig').hidden,true);
+ // Hide preprint line numbers: a remembered view toggle.
+ const ln=buttons[5];
+ assert.equal(ln.getAttribute('aria-pressed'),'false');
+ f.press(ln);await settle(10);
+ assert.equal(ln.getAttribute('aria-pressed'),'true');
+ assert.equal(f.runtime.cache.readerAssist.lineNums,'hide');
+ assert.equal(ln.getAttribute('aria-label'),'Show line numbers again');
+ f.press(ln);await settle(10);
+ assert.equal(ln.getAttribute('aria-pressed'),'false');
+ assert.equal(f.runtime.cache.readerAssist.lineNums,'show');
  f.toolbar.remove();assert.equal(f.container.querySelectorAll('button').length,0);
  f.stop();assert.equal(f.panel(),null);
 });
@@ -1272,7 +1283,14 @@ test('셀프체크가 누르는 방식도 진짜 손가락과 같다 — click�
  await settle(20);
  assert.ok(pressed&&pressed.pressed,'the link was found and pressed');
  assert.equal(pressed.way,'pointerup','pressed with the event Zotero acts on, not click');
+ /* The options must reach the constructor as a CONTENT object: a chrome dictionary across an Xray
+    shows it nothing, and the event comes out bubbling but not cancelable, so preventDefault() does
+    nothing and the probe reports a leak that is its own. */
+ assert.equal(pressed.cancelable,true,'the probe\u2019s own event can be cancelled, or it cannot judge a leak');
  assert.equal(pressed.taken,true,'and the press was taken, so Zotero does not navigate on it');
+ /* The answer that decides whether the paper scrolls away: Zotero listens on the viewer's WINDOW in
+    the bubble phase, so what matters is that the press never gets there. */
+ assert.equal(pressed.reachedWindow,false,'the press was stopped before the viewer window');
  assert.equal(zoteroSaw,0,'Zotero\u2019s own window listener never saw it');
  assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'the figure opened');
  assert.equal(diag.pressLink(99),false,'a figure with no link on the page says so');
@@ -2809,5 +2827,42 @@ test('20회 개선 검증: PDF iframe 안에서도 ESC 계층 닫기, Shift+클�
  }
 
  diag.release();
+ f.stop();
+});
+
+test('레전드 제목과 패널 라벨((A)/(B)/a,/b,)만 안전하게 <strong>으로 볼드 처리하고 일반 본문은 볼드하지 않는다',async()=>{
+ const legend='Figure 2 | The number and orientation of MANTIS sites influence efficiency. (A) Schematic with Vitamin A, Lipid A, and a = 0.05 shown in (B). (B) Plaque counts.';
+ const paper={
+  title:'MANTIS defence',
+  abstract:'Summary.',
+  sections:[{heading:'Results',level:1,page:0,kind:'body',paragraphs:[para(0,'See Fig. 2 for restriction.')]}],
+  captions:[{kind:'figure',label:'Figure 2',text:legend,page:1}],
+  references:[],footnotes:[],skipped:{headers:[],footers:[],pageNumbers:[],equations:[],tables:[],other:[]},stats:{pages:2}
+ };
+ const f=fixture({structured:paper});
+ await f.sync();
+ const s=f.sessionOf();
+ await s.figuresPromise;
+ // Open Navigator Rail
+ f.press(f.container.querySelectorAll('button')[2]);
+ await settle(30);
+ const assertCapDom=(node,where)=>{
+  assert.ok(node,`${where} exists`);
+  assert.equal(node.textContent,legend,`${where} keeps exact textContent`);
+  const titles=[...node.querySelectorAll('strong.sc-cap-title')].map(n=>n.textContent);
+  const panels=[...node.querySelectorAll('strong.sc-cap-panel')].map(n=>n.textContent);
+  assert.deepEqual(titles,['Figure 2 | The number and orientation of MANTIS sites influence efficiency.'],`${where} bolds title`);
+  assert.deepEqual(panels,['(A)','(B)'],`${where} bolds only real panel labels, not Vitamin A or prose cross-ref (B)`);
+ };
+ assertCapDom(f.doc.querySelector('.sc-fig-caption'),'active card caption');
+ assertCapDom(f.doc.querySelector('.sc-thumb-cap'),'gallery thumb caption');
+ // Pin to verify Pin Drawer caption
+ f.press(f.doc.querySelector('.sc-fig-active-actions button:nth-child(2)'));
+ await settle(15);
+ assertCapDom(f.doc.querySelector('.sc-pin-cap'),'pin drawer caption');
+ // Open Lightbox to verify Lightbox caption
+ f.press(f.doc.querySelector('.sc-fig-active-actions button:nth-child(1)'));
+ await settle(15);
+ assertCapDom(f.doc.querySelector('.sc-lb-cap'),'lightbox caption');
  f.stop();
 });

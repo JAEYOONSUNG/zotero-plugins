@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   normalizeRun, repairLigatures, rawOffset, mentionSpans, matchMention,
-  parseCaptionText, extractPaperGuide, citationSpans,
+  parseCaptionText, parseCaptionRuns, cleanRecoveredCaption, continueCaption, extractPaperGuide, citationSpans,
   isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
   orderPageItems, buildArticle, tokenizeParagraph,
   extractAffiliationsFromText, parseOpenAlexAffiliations,
@@ -504,4 +504,52 @@ test('space-separated captions, letter-spaced Science & heading-less PNAS refs, 
   assert.equal(hardAffs[1].n, 'DNA-Protein Interactions Unit, University of Bristol, UK');
   assert.equal(hardAffs[2].n, 'Sarafan ChEM-H, Stanford University, Stanford, CA, USA');
   assert.equal(hardAffs[3].n, 'School of Medicine, Tokyo Medical University');
+});
+
+test('parseCaptionRuns and cleanRecoveredCaption match desktop zero-false-positive legend bolding and bioRxiv sanitization', () => {
+  const check = (txt, wantTitle, wantPanels, opts) => {
+    const runs = parseCaptionRuns(txt, opts);
+    assert.equal(runs.map(r => r.text).join(''), txt);
+    assert.equal((runs.find(r => r.kind === 'title') || {}).text || null, wantTitle);
+    assert.deepEqual(runs.filter(r => r.kind === 'panel').map(r => r.text), wantPanels);
+  };
+  check('Figure 2 | The number and orientation of MANTIS recognition sites influence restriction efficiency. (A) Schematic. (B) Counts.',
+    'Figure 2 | The number and orientation of MANTIS recognition sites influence restriction efficiency.', ['(A)', '(B)']);
+  check('Fig. 4 | Lung pathology. a, H&E staining. b, T and B cell counts. c, Titres.',
+    'Fig. 4 | Lung pathology.', ['a,', 'b,', 'c,']);
+  check('Fig. 1 | Cell atlas. a Schematic of workflow. b UMAP of cells. Scale bar, 10 µm.',
+    'Fig. 1 | Cell atlas.', ['a', 'b']);
+  check('Fig. 2. Cryo-EM maps. (A) Density. (B to D) Close-ups. (E) Curves.',
+    'Fig. 2. Cryo-EM maps.', ['(A)', '(B to D)', '(E)']);
+  check('Figure 2. (a) XRD patterns, (b) Raman spectra, and (c) SEM images.',
+    'Figure 2.', ['(a)', '(b)', '(c)']);
+  check('그림 2. 실험 개요 (가) 세포 배양 모식도. (나) 정량 분석.',
+    '그림 2. 실험 개요', ['(가)', '(나)']);
+  // Anti-false-positive checks
+  check('Figure 4. Comparison. A. thaliana and B. subtilis with Vitamin A, Lipid A, poly(A), (a)biotic, a = 0.05, see e.g. (A) and (B) in Fig. 1a, b. A, C, G, T denote nucleotides.',
+    'Figure 4. Comparison.', []);
+  check('Figure 2 shows that uptake was saturable. We then tested transport.', null, []);
+  check('We had three aims: (a) to test uptake; (b) to map sites; (c) to model flux.', null, []);
+  check('Figure 3. SDS-PAGE. Lanes: A, marker; B, lysate; C, eluate.', 'Figure 3. SDS-PAGE.', []);
+  // BioRxiv cleanup + continuation
+  const raw = 'Figure 2 | Sites in fl uence 1370 e \u01AF iciency. (A) Schematic, showing . CC-BY 4.0 International license perpetuity. It is made available under a preprint (which was not certified by peer review) is the author/funder, who has granted bioRxiv a license to display the preprint in The copyright holder for this this version posted September 24, 2026. ; https://';
+  assert.equal(cleanRecoveredCaption(raw), 'Figure 2 | Sites influence efficiency. (A) Schematic, showing');
+  const p1 = 'Figure 2 | Sites influence efficiency. (A) Schematic, showing';
+  const p2 = 'restriction across strains. (B) Quantification.\n\nFigure 3 | Next.';
+  assert.equal(continueCaption(p1, new Map([[1, p1], [2, p2]]), 1),
+    'Figure 2 | Sites influence efficiency. (A) Schematic, showing restriction across strains. (B) Quantification.');
+});
+
+test('phone: equation outline lines are dropped and margin line numbers are found like on the desktop', async () => {
+  const {cleanOutlineHeading, findLineNumberBoxes, extractPaperGuide} = await import('../figures.js');
+  assert.equal(cleanOutlineHeading('Phage strength = 1 \u2212 Eqn 2 mean AUC\u25CC\u0302\uF8BD'), '');
+  assert.equal(cleanOutlineHeading('Plasmid transformation assay'), 'Plasmid transformation assay');
+  const guide = extractPaperGuide(new Map([[1, 'Methods\nWe assayed.']]), {bookmarks: [
+    {title: 'Liquid media infection assays', page: 1}, {title: 'Resistance = Eqn 1 AUC\u25CC\u0302\uF8BD', page: 1}
+  ]});
+  assert.ok(!guide.outline.some(o => /=/.test(o.heading)), 'no equation in the outline');
+  const it = (str, x, y, w = 14, fs = 8) => ({str, width: w, height: fs, transform: [fs, 0, 0, fs, x, y]});
+  const items = [];
+  for (let i = 0; i < 10; i++) items.push(it(String(100 + i), 36, 700 - i * 20), it('Body line', 90, 700 - i * 20, 400, 10));
+  assert.equal(findLineNumberBoxes(items, [0, 0, 612, 792]).length, 10);
 });

@@ -10,7 +10,7 @@
 
 import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf,
         toPdfPath, simplifyStroke, inkBounds, DEFAULT_INK_WIDTH} from './marks.js';
-import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems, orderPageLines} from './figures.js';
+import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems, orderPageLines, findLineNumberBoxes} from './figures.js';
 
 export const MAX_PIXELS = 4e6;   // one page's canvas, about an A4 at 200dpi: iOS gives up well above this
 export const ZOOMS = [1, 1.25, 1.5, 2, 3];
@@ -60,6 +60,38 @@ export function trimCanvasBounds(data, width, height, {pad = 12, threshold = 246
   if (cw < width * 0.22 || ch < height * 0.18) return null;
   if (cw * ch >= width * height * (1 - minShrink)) return null;
   return {x: x0, y: y0, width: cw, height: ch};
+}
+
+/* Paint PDF-space boxes (preprint margin line numbers) out of a drawn, unrotated page canvas, each
+   in the colour of the paper just outside it, so night, sepia and coloured pages stay seamless. */
+export function paintLineBoxes(canvas, boxes, view) {
+  if (!canvas || !(canvas.width > 0) || !(canvas.height > 0) || !Array.isArray(boxes) || !boxes.length) return false;
+  let ctx = null;
+  try { ctx = canvas.getContext('2d'); } catch (_) { ctx = null; }
+  if (!ctx || typeof ctx.fillRect !== 'function') return false;
+  const v = Array.isArray(view) && view.length >= 4 ? view.map(Number) : [0, 0, 612, 792];
+  const vx0 = Math.min(v[0], v[2]), vy1 = Math.max(v[1], v[3]);
+  const W = Math.abs(v[2] - v[0]) || 612, H = Math.abs(v[3] - v[1]) || 792;
+  const sx = canvas.width / W, sy = canvas.height / H;
+  const gap = Math.max(2, Math.round(canvas.width * 0.004));
+  const colourAt = (x, y) => {
+    try {
+      const px = Math.max(0, Math.min(canvas.width - 1, Math.round(x)));
+      const py = Math.max(0, Math.min(canvas.height - 1, Math.round(y)));
+      const d = ctx.getImageData(px, py, 1, 1).data;
+      return `rgb(${d[0]},${d[1]},${d[2]})`;
+    } catch (_) { return '#ffffff'; }
+  };
+  let painted = 0;
+  for (const b of boxes) {
+    const x = (b[0] - vx0) * sx, y = (vy1 - b[3]) * sy;
+    const w = (b[2] - b[0]) * sx, h = (b[3] - b[1]) * sy;
+    if (!(w > 0 && h > 0)) continue;
+    ctx.fillStyle = colourAt(x - gap, y + h / 2);
+    ctx.fillRect(Math.floor(x) - 1, Math.floor(y) - 1, Math.ceil(w) + 2, Math.ceil(h) + 2);
+    painted++;
+  }
+  return painted > 0;
 }
 
 export function trimCanvas(canvas, opts = {}) {
@@ -481,10 +513,21 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   let guide = null;
   const drawn = new Map();   // page number -> {canvas, task, scale}
   const pageItemsCache = new Map();   // bounded LRU: page number -> {view, items}
+  const previewTasks = new WeakMap(); // target canvas -> {token, task}
+  if (root.style && typeof root.style.removeProperty === 'function') root.style.removeProperty('--pdf-zoom');
+  onZoom(1);
 
   const measure = () => {
-    width = Math.max(120, root.clientWidth || root.offsetWidth || 320);
+    const firstW = frames[0] && frames[0].frame && frames[0].frame.clientWidth
+      ? frames[0].frame.clientWidth / Math.max(0.001, zoom) : 0;
+    width = Math.max(120, firstW || root.clientWidth || root.offsetWidth || 320);
     density = Math.min(2, (typeof devicePixelRatio === 'number' && devicePixelRatio) || 1);
+  };
+  const centerCrop = () => {
+    if (zoom <= 1.001 && root.classList && root.classList.contains('crop')) {
+      const extra = (root.scrollWidth || 0) - (root.clientWidth || 0);
+      if (extra > 2) root.scrollLeft = Math.round(extra / 2);
+    }
   };
 
   async function layout() {
@@ -552,6 +595,8 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     try {
       await task.promise;
       if (dead) return;
+      if (hideLineNumbers) await paintOutLineNumbers(n, pageObject, canvas);
+      if (dead || drawn.get(n)?.canvas !== canvas) return;
       slot.frame.textContent = '';
       slot.textLayer = null;
       slot.frame.appendChild(canvas);
@@ -783,7 +828,9 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
               p.setAttribute('d', d);
               p.setAttribute('fill', 'none');
               p.setAttribute('stroke', mark.colour || '#ffd400');
-              p.setAttribute('stroke-width', String(mark.width || DEFAULT_INK_WIDTH));
+              const sw = Number(mark.width || DEFAULT_INK_WIDTH);
+              p.setAttribute('stroke-width', String(sw));
+              if (sw >= 9) p.setAttribute('stroke-opacity', '0.38');
               p.setAttribute('stroke-linecap', 'round');
               p.setAttribute('stroke-linejoin', 'round');
               svg.appendChild(p);
@@ -967,6 +1014,25 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   /* ---- the fingers, trackpad & Apple Pencil ---- */
   let pinch = null, gestureZoom = 0, lastTap = null, settle = null, touchStartAt = null, lastLinkTouch = 0, lastMarkTouch = 0;
   let drawMode = {on: false, colour: '#ff6666', width: DEFAULT_INK_WIDTH};
+  /* Preprint margin line numbers, painted out of the drawn page in the paper's own colour when the
+     reader asks for it. The boxes are found once per page from its text and kept. */
+  let hideLineNumbers = false;
+  const lineBoxCache = new Map();
+  const lineBoxesOf = (n, pageObject) => {
+    if (lineBoxCache.has(n)) return lineBoxCache.get(n);
+    const job = pageObject.getTextContent()
+      .then(tc => ({view: Array.from(pageObject.view || [0, 0, 612, 792]).map(Number), rotate: Number(pageObject.rotate) || 0,
+        boxes: findLineNumberBoxes((tc && tc.items) || [], Array.from(pageObject.view || [0, 0, 612, 792]).map(Number))}))
+      .catch(() => ({view: [0, 0, 612, 792], rotate: 0, boxes: []}));
+    lineBoxCache.set(n, job);
+    return job;
+  };
+  async function paintOutLineNumbers(n, pageObject, canvas) {
+    if (!hideLineNumbers || !canvas || !(canvas.width > 0)) return false;
+    const info = await lineBoxesOf(n, pageObject);
+    if (!info.boxes.length || info.rotate % 360) return false;
+    return paintLineBoxes(canvas, info.boxes, info.view);
+  }
   let activeInk = null, lastPenAt = 0, penSeen = false;
   const hasStylusTouch = touches => !!(touches && [...touches].some(t => t && t.touchType === 'stylus'));
 
@@ -995,7 +1061,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       // Once Apple Pencil is active, fingers pan/scroll instead of leaving palm smears.
       return;
     }
-    if (activeInk) return;
+    if (activeInk) {
+      if (activeInk.id !== event.pointerId) finishInk({pointerId: activeInk.id}, true);
+      else return;
+    }
     const hit = slotAt(event.clientX, event.clientY);
     if (!hit) return;
     try { event.preventDefault(); } catch (_) {}
@@ -1006,11 +1075,13 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
     svg.setAttribute('preserveAspectRatio', 'none');
     const pathEl = svgEl('path');
-    const x0 = event.clientX - rect.left, y0 = event.clientY - rect.top;
+    const x0 = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
+    const y0 = Math.max(0, Math.min(rect.height, event.clientY - rect.top));
     pathEl.setAttribute('fill', 'none');
     pathEl.setAttribute('stroke', drawMode.colour || '#ff6666');
     const pxWidth = Math.max(1.5, (drawMode.width || DEFAULT_INK_WIDTH) * (rect.width / (slot.view.width || rect.width)));
     pathEl.setAttribute('stroke-width', String(Math.round(pxWidth * 100) / 100));
+    if ((drawMode.width || 0) >= 9) pathEl.setAttribute('stroke-opacity', '0.38');
     pathEl.setAttribute('stroke-linecap', 'round');
     pathEl.setAttribute('stroke-linejoin', 'round');
     pathEl.setAttribute('d', `M${Math.round(x0 * 10) / 10} ${Math.round(y0 * 10) / 10}`);
@@ -1021,7 +1092,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       pointerType: event.pointerType || 'touch',
       at: Date.now(),
       slot, rect, svg, pathEl,
-      points: [{x: event.clientX, y: event.clientY}],
+      points: [{x: rect.left + x0, y: rect.top + y0}],
       d: `M${Math.round(x0 * 10) / 10} ${Math.round(y0 * 10) / 10}`
     };
   };
@@ -1029,14 +1100,20 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     if (!activeInk || event.pointerId !== activeInk.id) return;
     if (event.pointerType === 'pen') lastPenAt = Date.now();
     try { event.preventDefault(); } catch (_) {}
+    const liveRect = activeInk.slot.frame.getBoundingClientRect ? activeInk.slot.frame.getBoundingClientRect() : activeInk.rect;
+    const rect = liveRect && liveRect.width && liveRect.height ? liveRect : activeInk.rect;
     const batch = typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : [event];
     const events = batch && batch.length ? batch : [event];
     for (const ev of events) {
+      const rxRaw = Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+      const ryRaw = Math.max(0, Math.min(rect.height, ev.clientY - rect.top));
+      const normX = activeInk.rect.left + rxRaw * (activeInk.rect.width / (rect.width || 1));
+      const normY = activeInk.rect.top + ryRaw * (activeInk.rect.height / (rect.height || 1));
       const last = activeInk.points[activeInk.points.length - 1];
-      if (Math.hypot(ev.clientX - last.x, ev.clientY - last.y) < 1.2) continue;
-      activeInk.points.push({x: ev.clientX, y: ev.clientY});
-      const rx = Math.round((ev.clientX - activeInk.rect.left) * 10) / 10;
-      const ry = Math.round((ev.clientY - activeInk.rect.top) * 10) / 10;
+      if (Math.hypot(normX - last.x, normY - last.y) < 1.2) continue;
+      activeInk.points.push({x: normX, y: normY});
+      const rx = Math.round((normX - activeInk.rect.left) * 10) / 10;
+      const ry = Math.round((normY - activeInk.rect.top) * 10) / 10;
       activeInk.d += ` L${rx} ${ry}`;
     }
     activeInk.pathEl.setAttribute('d', activeInk.d);
@@ -1089,12 +1166,33 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       // Never convert Apple Pencil + resting palm into a pinch-zoom.
       if ((activeInk && activeInk.pointerType === 'pen') || stylus) return;
       if (activeInk) finishInk({pointerId: activeInk.id}, true);
-      pinch = {gap: fingerGap(event.touches), zoom};
+      const slot = frames[page - 1];
+      const anchor = slot ? {
+        page,
+        down: ((root.scrollTop || 0) - (slot.frame.offsetTop || 0)) / (slot.frame.offsetHeight || 1),
+        across: (root.scrollLeft || 0) + (root.clientWidth || 0) / 2,
+        startZoom: zoom
+      } : null;
+      pinch = {gap: fingerGap(event.touches), zoom, anchor};
       touchStartAt = null;
       clearTimeout(settle);
     } else if (!drawMode.on && event.touches && event.touches.length === 1) {
       touchStartAt = {x: event.touches[0].clientX, y: event.touches[0].clientY, at: Date.now()};
     }
+  };
+  const restoreAnchor = anchor => {
+    if (!anchor) return;
+    const slot = frames[(anchor.page || page) - 1];
+    if (!slot) return;
+    const back = afterZoom({
+      down: anchor.down, across: anchor.across,
+      pageTop: slot.frame.offsetTop || 0,
+      pageHeight: slot.frame.offsetHeight || 1,
+      viewWidth: root.clientWidth || 0,
+      ratio: zoom / (anchor.startZoom || 1)
+    });
+    root.scrollTop = back.top;
+    root.scrollLeft = back.left;
   };
   const onTouchMove = event => {
     if (drawMode.on && hasStylusTouch(event.touches)) {
@@ -1107,7 +1205,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   };
   const onTouchEnd = event => {
     if (pinch && (!event.touches || event.touches.length < 2)) {
+      const anchor = pinch.anchor;
       pinch = null;
+      restoreAnchor(anchor);
+      centerCrop();
       // Drawn again once the fingers have settled, so a wobble does not start a render each frame.
       clearTimeout(settle);
       settle = setTimeout(redraw, 140);
@@ -1143,8 +1244,16 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     if (hit) onMarkTap(hit.mark, hit);
   };
   // Trackpad pinch-to-zoom: Safari sends gesturestart/change/end; Chrome/Firefox send ctrlKey wheel.
+  let gestureAnchor = null;
   const onGestureStart = event => {
     try { event.preventDefault(); } catch (_) {}
+    const slot = frames[page - 1];
+    gestureAnchor = slot ? {
+      page,
+      down: ((root.scrollTop || 0) - (slot.frame.offsetTop || 0)) / (slot.frame.offsetHeight || 1),
+      across: (root.scrollLeft || 0) + (root.clientWidth || 0) / 2,
+      startZoom: zoom
+    } : null;
     gestureZoom = zoom;
     clearTimeout(settle);
   };
@@ -1156,7 +1265,11 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   const onGestureEnd = event => {
     if (!gestureZoom) return;
     try { event.preventDefault(); } catch (_) {}
+    const anchor = gestureAnchor;
+    gestureAnchor = null;
     gestureZoom = 0;
+    restoreAnchor(anchor);
+    centerCrop();
     clearTimeout(settle);
     settle = setTimeout(redraw, 140);
   };
@@ -1192,7 +1305,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       page = 1;
       onPage(1, doc.numPages);
       onStatus({type: 'ready', pages: doc.numPages});
-      if (!deferDraw || (root.hidden === false && (root.clientWidth || 0) > 0)) { measure(); look(); sizeFrames(); }
+      if (!deferDraw || (root.hidden === false && (root.clientWidth || 0) > 0)) { measure(); look(); sizeFrames(); centerCrop(); }
       return doc.numPages;
     },
     goto(n) {
@@ -1235,6 +1348,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
         root.scrollTop = back.top;
         root.scrollLeft = back.left;
       }
+      if (draw) centerCrop();
       return zoom;
     },
     get zoom() { return zoom; },
@@ -1427,34 +1541,79 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     async renderPageTo(n, canvas, {maxWidth = 900, maxPixels: cap = MAX_PIXELS, trim = false} = {}) {
       if (!doc || !canvas || dead) return false;
       const num = Math.max(1, Math.min(doc.numPages, Math.round(Number(n) || 1)));
+      const prev = previewTasks.get(canvas);
+      const token = ((prev && prev.token) || 0) + 1;
+      if (prev && prev.task && typeof prev.task.cancel === 'function') {
+        try { prev.task.cancel(); } catch (_) {}
+      }
+      previewTasks.set(canvas, {token, task: null});
       try {
         const pageObject = await doc.getPage(num);
-        if (dead) return false;
+        if (dead || (previewTasks.get(canvas)?.token !== token)) return false;
         const view = pageObject.getViewport({scale: 1});
         const dpr = Math.min(2, (typeof devicePixelRatio === 'number' && devicePixelRatio) || 1);
         const {canvas: scale} = fitScale(view, maxWidth, {zoom: 1, density: dpr, maxPixels: cap});
         const viewport = pageObject.getViewport({scale});
-        canvas.width = Math.round(viewport.width);
-        canvas.height = Math.round(viewport.height);
-        const ctx = canvas.getContext('2d', {alpha: false});
+        const w = Math.round(viewport.width), h = Math.round(viewport.height);
+        const scratch = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+        const scratchCtx = scratch && typeof scratch.getContext === 'function' ? scratch.getContext('2d', {alpha: false}) : null;
+        const target = scratchCtx ? scratch : canvas;
+        target.width = w;
+        target.height = h;
+        const ctx = scratchCtx || canvas.getContext('2d', {alpha: false});
         if (!ctx) return false;
-        await pageObject.render({canvasContext: ctx, viewport}).promise;
-        if (!dead && trim) trimCanvas(canvas, {pad: Math.max(10, Math.round(8 * dpr))});
-        return !dead;
+        const task = pageObject.render({canvasContext: ctx, viewport});
+        previewTasks.set(canvas, {token, task});
+        await task.promise;
+        if (dead || (previewTasks.get(canvas)?.token !== token)) return false;
+        if (hideLineNumbers) await paintOutLineNumbers(num, pageObject, target);
+        if (dead || (previewTasks.get(canvas)?.token !== token)) return false;
+        if (trim) trimCanvas(target, {pad: Math.max(10, Math.round(8 * dpr))});
+        if (target !== canvas) {
+          canvas.width = target.width;
+          canvas.height = target.height;
+          const outCtx = canvas.getContext('2d', {alpha: false});
+          if (outCtx && typeof outCtx.drawImage === 'function') outCtx.drawImage(target, 0, 0);
+        }
+        return !dead && previewTasks.get(canvas)?.token === token;
       } catch (_) { return false; }
     },
     setDrawMode({on = false, colour = drawMode.colour, width = drawMode.width} = {}) {
       drawMode = {on: !!on, colour: colour || '#ff6666', width: Number(width) || DEFAULT_INK_WIDTH};
-      if (!drawMode.on && activeInk) finishInk({pointerId: activeInk.id}, true);
+      if (!drawMode.on) {
+        if (activeInk) finishInk({pointerId: activeInk.id}, true);
+        penSeen = false;
+        if (root.classList) root.classList.remove('pen-seen');
+      }
       if (root.classList) root.classList.toggle('pen-on', drawMode.on);
       return drawMode.on;
     },
-    resize() { measure(); redraw(); sizeFrames(); },
+    /* Preprint margin line numbers off (or back on): every drawn page is drawn again. */
+    setHideLineNumbers(on) {
+      const next = !!on;
+      if (next === hideLineNumbers) return hideLineNumbers;
+      hideLineNumbers = next;
+      if (doc && !dead) redraw();
+      return hideLineNumbers;
+    },
+    resize() {
+      const slot = frames[page - 1];
+      const down = slot && slot.frame.offsetHeight
+        ? ((root.scrollTop || 0) - (slot.frame.offsetTop || 0)) / slot.frame.offsetHeight : null;
+      measure();
+      redraw();
+      sizeFrames();
+      if (slot && down !== null && slot.frame.offsetHeight) {
+        root.scrollTop = Math.max(0, Math.round((slot.frame.offsetTop || 0) + down * slot.frame.offsetHeight));
+      }
+      centerCrop();
+    },
     destroy() {
       dead = true;
       guide = null;
       if (activeInk) finishInk({pointerId: activeInk.id}, true);
       if (root.classList) root.classList.remove('pen-on', 'pen-seen');
+      if (root.style && typeof root.style.removeProperty === 'function') root.style.removeProperty('--pdf-zoom');
       clearTimeout(settle);
       clearTimeout(sayingSelection);
       try { root.ownerDocument.removeEventListener('selectionchange', onSelectionChange); } catch (_) {}

@@ -125,10 +125,13 @@ async function startup({ id, version, rootURI }) {
         // With the reader check only: one summary, one question and one stopped question through the AI account
         // bridge, measured end to end (style-custom-reader-check.json, "ai").
         readerAI: Zotero.Prefs.get("extensions.style-custom.selfCheckReader", true) === true
-          && Zotero.Prefs.get("extensions.style-custom.selfCheckReaderAI", true) === true
+          && Zotero.Prefs.get("extensions.style-custom.selfCheckReaderAI", true) === true,
+        // The attachment key of the PDF the reader check should open first (e.g. a margin-numbered preprint).
+        readerKey: String(Zotero.Prefs.get("extensions.style-custom.selfCheckReaderKey", true) || "")
       };
       for (const flag of ["selfCheck", "selfCheckRepair", "selfCheckFill", "selfCheckShots", "selfCheckReader", "selfCheckReaderAI"]) Zotero.Prefs.set("extensions.style-custom." + flag, false, true);
       Zotero.Prefs.set("extensions.style-custom.selfCheckDemoSeed", "", true);
+      Zotero.Prefs.set("extensions.style-custom.selfCheckReaderKey", "", true);
       const reportPath = PathUtils.join(Zotero.DataDirectory.dir, "style-custom-selfcheck.json");
       setTimeout(() => {
         globalThis.CustomStyleSelfCheck

@@ -207,7 +207,7 @@ test('a spied call from the reader modules is recorded and swallowed; anyone els
 
 /* ---- the run, against a fake Zotero ---------------------------------------- */
 
-function liveFake({speakDuringCheck = false, existingReader = false} = {}) {
+function liveFake({speakDuringCheck = false, existingReader = false, focused = true} = {}) {
   const {Z, win, io} = libraryFake();
   const calls = {open: [], reserve: [], closed: 0, guard: [], writes: [], selected: []};
   const {document: vdoc} = parseHTML('<html><body><div id="viewerContainer"></div><div class="page" data-page-number="1"><div class="textLayer"><span>Hello world text.</span></div></div></body></html>');
@@ -219,7 +219,7 @@ function liveFake({speakDuringCheck = false, existingReader = false} = {}) {
   Z.Reader.open = async (...args) => { calls.open.push(args); Z.Reader._readers.push(reader); return reader; };
   Z.Reader._registeredListeners = [{type: 'renderTextSelectionPopup', handler() {}}];
   if (existingReader) Z.Reader._readers.push(reader);
-  Z.getMainWindow = () => ({...win, document: {hasFocus: () => true}, Zotero_Tabs: {...win.Zotero_Tabs, selectedID: 'zotero-pane', select: id => calls.selected.push(id), _history: [[{data: {itemID: 102}}]]}});
+  Z.getMainWindow = () => ({...win, document: {hasFocus: () => focused}, Zotero_Tabs: {...win.Zotero_Tabs, selectedID: 'zotero-pane', select(id) { calls.selected.push(id); this.selectedID = id; }, _history: [[{data: {itemID: 102}}]]}});
   Z.HTTP = {request: async () => ({})};
   Z.DataDirectory = {dir: '/data'};
   const handle = {
@@ -657,4 +657,116 @@ test('safeJSON survives Gecko DeadObject proxies that throw on every trap includ
   assert.equal(parsed.steps[0].data.rect, '[dead object]');
   assert.deepEqual(parsed.steps[0].data.list, [1, '[dead object]', {nested: '[dead object]'}]);
   assert.equal(parsed.steps[0].data.ok, 42);
+});
+
+test('the page whose text the links are drawn on is the one pdf.js is left looking at', async () => {
+  /* Two live runs in a row said "0 page(s) with text laid out" on a document whose page 1 had just
+     been laid out with 45 spans. The helper asked for three pages, scrolling to each in turn, and
+     pdf.js lets go of the layers of a page it is no longer looking at — so the links were drawn over
+     a page whose text layer had been thrown away a moment earlier. The mentions are in the body, so
+     one page is asked for: the body page, and the viewer is left on it. */
+  const f = liveFake();
+  const handle = f.runtime.readerAssist.diagnose(f.reader, {});
+  handle.figures = async () => ({list: [{label: 'Fig. 1', number: 1, page: 3}, {label: 'Fig. 2', number: 2, page: 4}, {label: 'Fig. 3', number: 3, page: 6}], atEnd: true});
+  handle.drawLinks = async () => 0;
+  handle.linkSample = () => [];
+  const view = f.reader._internalReader._primaryView._iframeWindow;
+  for (const el of view.document.querySelectorAll('.textLayer')) el.remove();
+  const asked = [], wentTo = [];
+  const states = new Map();
+  view.PDFViewerApplication.pdfDocument.getPage = async n => ({n});
+  const pdfViewer = {
+    currentScaleValue: '1.5', currentScale: 1.5, pagesCount: 8, _page: 1,
+    get currentPageNumber() { return this._page; },
+    set currentPageNumber(n) { this._page = n; wentTo.push(n); },
+    getPageView: i => { const n = i + 1; if (!states.has(n)) states.set(n, {renderingState: 0, pdfPage: null, setPdfPage(p) { this.pdfPage = p; }}); return states.get(n); },
+    renderingQueue: {renderView(pv) { asked.push([...states].find(([, v]) => v === pv)[0]); pv.renderingState = 1; }},
+    forceRendering() {}
+  };
+  view.PDFViewerApplication.pdfViewer = pdfViewer;
+  await Live.run(f.Z, f.runtime, {io: f.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+  assert.ok(asked.length, 'pdf.js was asked for a page');
+  assert.deepEqual([...new Set(asked)], [1], `only the body page is asked for (asked ${asked.join(', ')})`);
+  assert.deepEqual([...new Set(wentTo)].filter(n => n !== 1), [], `and the viewer is never scrolled off it (went to ${wentTo.join(', ') || 'nowhere'})`);
+  assert.equal(pdfViewer.currentPageNumber, 1, 'it is left looking at the page the links were drawn on');
+});
+
+test('three links that are all reference citations is not a figure link: the step says so instead of passing on the count', async () => {
+  /* The live run of 2026-11-28 15:33 passed this step on "3 link(s) on the pages laid out" while not
+     one of the three was a figure link — drawFigureLinks counts the citation links it draws in the
+     same total, and the page it had laid out (the title page) names no figure at all. Figure links
+     are counted on their own now, and the page asked for is the one the extracted text says names a
+     figure first. */
+  const f = liveFake();
+  const handle = f.runtime.readerAssist.diagnose(f.reader, {});
+  handle.figures = async () => ({list: [{label: 'Fig. 1', number: 1, page: 3}], atEnd: true});
+  handle.drawLinks = async () => 3;      // three links drawn — all of them reference citations
+  handle.linkSample = () => [];          // and not one figure link among them
+  const report = await Live.run(f.Z, f.runtime, {io: f.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+  const step = report.steps.find(s => s.name.startsWith('figures: the paper'));
+  assert.ok(step, 'the step ran');
+  assert.equal(step.pass, false, 'a count of three citation links is not a figure link');
+  assert.match(step.detail, /0 figure link\(s\) of 3 link\(s\) in all/, 'the figure links are counted on their own');
+
+  // One real figure link passes, and its size is reported.
+  const g = liveFake();
+  const h2 = g.runtime.readerAssist.diagnose(g.reader, {});
+  h2.figures = async () => ({list: [{label: 'Fig. 2', number: 2, page: 4}], atEnd: true});
+  h2.drawLinks = async () => 3;
+  h2.linkSample = () => [{figure: '2', w: 44, h: 11}];
+  const ok = await Live.run(g.Z, g.runtime, {io: g.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+  const good = ok.steps.find(s => s.name.startsWith('figures: the paper'));
+  assert.match(good.detail, /1 figure link\(s\) of 3 link\(s\) in all/);
+  assert.match(good.detail, /fig 2 44x11/);
+});
+
+test('a page never laid out, a page with no figure link, and a link with no size are three different answers', () => {
+  /* The run of 2026-11-28 15:48 said "page 2 names a figure and got no figure link" when page 2 had
+     never been laid out at all — it asked whether ANY page had text rather than the page it had
+     asked for. Reading that as a broken feature is exactly the mistake the numbers are there to
+     prevent. */
+  const P = Live.figureLinkProblems;
+  assert.deepEqual(P({names: 2, laid: 45, figureLinks: [{figure: '1', w: 44, h: 11}], drawn: 4}), [],
+    'a figure link with a size on the page that names it is the whole feature working');
+
+  const nothingNamed = P({names: null, laid: 0, figureLinks: [], drawn: 3});
+  assert.match(nothingNamed[0], /never names a figure/);
+
+  const notLaidOut = P({names: 2, laid: 0, figureLinks: [], drawn: 3, hidden: true});
+  assert.match(notLaidOut[0], /p\. 2 .*never finished laying it out/);
+  assert.match(notLaidOut[0], /window is hidden/, 'and why, when that is the reason');
+  assert.doesNotMatch(notLaidOut[0], /got no figure link/, 'not reported as the feature failing');
+  assert.doesNotMatch(P({names: 2, laid: 0, figureLinks: [], drawn: 3, hidden: false})[0], /window is hidden/);
+
+  const broken = P({names: 2, laid: 45, figureLinks: [], drawn: 3});
+  assert.match(broken[0], /page 2 is laid out \(45 spans\) and got no figure link \(3 link\(s\) of any kind\)/,
+    'a laid-out page with citation links but no figure link is the feature failing');
+
+  const flat = P({names: 2, laid: 45, figureLinks: [{figure: '1', w: 44, h: 0}], drawn: 1});
+  assert.match(flat[0], /has no size \(44x0\)/);
+});
+
+test('a page the links are read from needs the tab selected, and only while Zotero has no focus', async () => {
+  /* Zotero deactivates a reader tab nobody is looking at, so pdf.js has no visible page to render and
+     forceRendering() finds nothing to do. Page 1 is laid out when the document loads; every page
+     asked for afterwards — p. 2, where this paper first says "Fig. 1" — needs the tab to be the
+     selected one. Under the same guard the step above already uses: never while the reader is in it. */
+  const away = liveFake({focused: false});
+  const h1 = away.runtime.readerAssist.diagnose(away.reader, {});
+  h1.figures = async () => ({list: [{label: 'Fig. 1', number: 1, page: 3}], atEnd: true});
+  h1.drawLinks = async () => 0;
+  h1.linkSample = () => [];
+  const left = await Live.run(away.Z, away.runtime, {io: away.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+  assert.ok(away.calls.selected.includes('tab-check'), `the check's own tab was given the stage (selected ${away.calls.selected.join(', ') || 'nothing'})`);
+  assert.ok(left.notes.some(n => /tab was selected while Zotero had no focus/.test(n)), 'and the report says so');
+  assert.equal(away.calls.selected.at(-1), 'zotero-pane', 'the tab that was there is put back');
+
+  // The reader is in Zotero: nothing is selected, whatever it costs the measurement.
+  const here = liveFake({focused: true});
+  const h2 = here.runtime.readerAssist.diagnose(here.reader, {});
+  h2.figures = async () => ({list: [{label: 'Fig. 1', number: 1, page: 3}], atEnd: true});
+  h2.drawLinks = async () => 0;
+  h2.linkSample = () => [];
+  await Live.run(here.Z, here.runtime, {io: here.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
+  assert.ok(!here.calls.selected.includes('tab-check'), `nothing was selected under the reader's hands (selected ${here.calls.selected.join(', ') || 'nothing'})`);
 });

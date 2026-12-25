@@ -1363,8 +1363,8 @@ test('a held sentence offers the two things that are not starting the voice ther
   sent.dispatchEvent(event);
   await new Promise(r => setTimeout(r, 560));
   const rows = [...open.document.querySelectorAll('.menu.float .menu-row')].map(r => r.textContent.trim());
-  assert.deepEqual(rows, ['문장 복사', '여기서부터 듣기', '1쪽 보기'],
-    'copy it, read from it, or go to the page it is on');
+  assert.deepEqual(rows, ['문장 복사', '메모에 저장', '여기서부터 듣기', '1쪽 보기'],
+    'copy it, save it as a note, read from it, or go to the page it is on');
 
   // Copying takes the sentence as the voice says it, not as the screen has broken it up.
   let copied = '';
@@ -1899,9 +1899,9 @@ test('the top of a paper reads like its title page', async () => {
   assert.equal(hero.querySelector('.kv'), null, 'nothing is labelled like a form');
   assert.equal(hero.querySelector('b'), null);
   // What it is filed under, and the taps a paper offers, read as chips rather than wide buttons.
-  assert.deepEqual([...hero.querySelectorAll('.tags .chip')].map(c => c.textContent), ['Phage defence']);
+  assert.deepEqual([...hero.querySelectorAll('.tags .chip')].map(c => c.textContent), ['Phage defence', '+ 컬렉션']);
   assert.deepEqual([...hero.querySelectorAll('.pills > *')].map(c => c.textContent),
-    ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX']);
+    ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX', 'Markdown', 'RIS']);
   assert.equal(hero.querySelector('.pills .out').getAttribute('href'), 'https://doi.org/10.1126/science.abc1234');
   // Nothing on this screen is styled by hand in the markup.
   assert.equal([...open.document.querySelectorAll('#detail-body [style]')]
@@ -1915,8 +1915,8 @@ test('the settings screen is groups of rows, not a form', async () => {
   await open.settle();
   const body = open.document.getElementById('settings-body');
   const heads = [...body.querySelectorAll('.set-head')].map(h => h.textContent);
-  assert.deepEqual(heads, ['Zotero', '번역', '앱', '라이브러리', 'Dropbox — PDF 원본', 'Google Drive — PDF 원본', '홈 화면 앱'],
-    'who this phone is first, then translation, clouds, and what it holds');
+  assert.deepEqual(heads, ['Zotero', '번역', '앱', '읽기 설정', '독서 현황', '라이브러리', 'Dropbox — PDF 원본', 'Google Drive — PDF 원본', '홈 화면 앱'],
+    'who this phone is first, then translation, reading defaults, stats, clouds, and what it holds');
   // Every group is a card of rows with a quiet label above it and the explaining below.
   for (const group of body.querySelectorAll('.set-group')) {
     assert.ok(group.querySelector('.card.rows'), 'a card of rows');
@@ -1938,7 +1938,7 @@ test('the settings screen is groups of rows, not a form', async () => {
     'Zotero API key, translation AI key, Dropbox app key/folder, and Google Drive client ID/secret/folder are rows');
   // What can be pressed stands in the tint that says so, and what cannot be undone is red.
   const go = [...body.querySelectorAll('.set-go')].map(b => b.textContent);
-  assert.deepEqual(go, ['API 키 저장', '번역 키 저장', '업데이트 확인', '앱 새로 받기', 'PDF 비우기',
+  assert.deepEqual(go, ['API 키 저장', '번역 키 저장', '업데이트 확인', '앱 새로 받기', '단축키 보기', '진단 정보 복사', 'PDF 비우기',
     '라이브러리 다시 받기', '연결', '폴더만 저장', 'Google Drive 연결', 'Google Drive 폴더 저장',
     '키까지 함께 담기', '키 복사', '백업 파일 저장']);
 });
@@ -1974,7 +1974,7 @@ test('a paper comes out as BibTeX a reference manager will take', async () => {
   open.document.querySelectorAll('#list .row')[0].dispatchEvent(new open.window.Event('click', {bubbles: true}));
   await open.settle();
   const pills = [...open.document.querySelectorAll('#detail .hero .pills > *')].map(p => p.textContent);
-  assert.deepEqual(pills, ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX']);
+  assert.deepEqual(pills, ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX', 'Markdown', 'RIS']);
 });
 
 test('what changed is said once and quietly, not a thousand papers over again', async () => {
@@ -2299,7 +2299,7 @@ test('what is not reading itself sits behind one button over a paper', async () 
   assert.equal(menu.hidden, false);
   assert.equal($id('paper-more').getAttribute('aria-expanded'), 'true', 'and it says so to a reader who cannot see it');
   assert.deepEqual([...menu.querySelectorAll('.menu-row')].map(b => b.textContent.trim()),
-    ['야간 모드', '세피아 모드', '확대', '축소', '다른 앱으로 열기']);
+    ['야간 모드', '세피아 모드', '명조체', '줄간격 · 보통', '여백 줄이기', '줄번호 숨기기', '확대', '축소', '폭 맞춤', '읽기 완료', '다른 앱으로 열기']);
   // Turning the page dark is one thing, then the menu is out of the way again.
   click($id('paper-night'));
   assert.equal(menu.hidden, true);
@@ -4549,7 +4549,7 @@ test('polluted line-numbered titles are cleaned, confirmed via Crossref/fulltext
   const hero = doc.querySelector('#detail-body .hero');
   assert.equal(hero.querySelector('.name').textContent, 'Dual ATPase-activated DNA hemimethylation and cleavage by the MANTIS defence system');
   assert.equal(hero.querySelector('.doi').textContent, 'doi:10.64898/2026.09.23.753747');
-  assert.deepEqual([...hero.querySelectorAll('.pills > *')].map(c => c.textContent), ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX']);
+  assert.deepEqual([...hero.querySelectorAll('.pills > *')].map(c => c.textContent), ['DOI 열기', '링크 복사', '인용 복사', 'BibTeX', 'Markdown', 'RIS']);
   const doiBar = hero.querySelector('.doi-bar');
   assert.equal(doiBar.hidden, false);
   assert.equal(doiBar.querySelector('.doi-code').textContent, '10.64898/2026.09.23.753747');
