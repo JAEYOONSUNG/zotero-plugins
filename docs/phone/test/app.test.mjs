@@ -131,9 +131,13 @@ function fakeServer({items = ITEMS, collections = COLLECTIONS, children = null, 
   let refused = 0;
   const page = (rows, url) => {
     const limit = Number(url.searchParams.get('limit') || 25), start = Number(url.searchParams.get('start') || 0);
-    const slice = rows.slice(start, start + limit);
-    return new Response(JSON.stringify(slice), {status: 200, headers: {
-      'Total-Results': String(rows.length), 'Last-Modified-Version': '42', 'Content-Type': 'application/json'}});
+    const named = url.searchParams.get('itemKey') || url.searchParams.get('collectionKey');
+    const mine = named ? rows.filter(row => named.split(',').includes(row.key)) : rows;
+    // Every key and the version it is at, all at once: what the phone holds itself against.
+    const body = url.searchParams.get('format') === 'versions'
+      ? Object.fromEntries(mine.map(row => [row.key, row.version])) : mine.slice(start, start + limit);
+    return new Response(JSON.stringify(body), {status: 200, headers: {
+      'Total-Results': String(mine.length), 'Last-Modified-Version': '42', 'Content-Type': 'application/json'}});
   };
   const fetchImpl = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url);
@@ -731,6 +735,239 @@ test('a busy server is waited out rather than reported as a failure', async () =
   await open.settle();
   assert.ok(tries >= 3, `the listing was asked for again (${tries})`);
   assert.equal(open.document.querySelectorAll('#list .row').length, 3, 'and the library arrived');
+});
+
+/* A library that moves on the way the real one does: every write is one version, every answer says
+   which version it was read at, `since` is honoured, and the trash is listed only when asked for.
+   The server above says 42 to everything, and a phone that skips what the Mac did passes on that. */
+function livingServer(count = 3) {
+  let version = 100;
+  const items = new Map(), shelves = new Map(), erased = [], sent = [];
+  const write = (key, data) => {
+    version++;
+    items.set(key, {key, version, data: {...items.get(key)?.data, ...data, key, version}});
+  };
+  const paper = (title, added) => ({itemType: 'journalArticle', title, date: '2026', creators: [], tags: [],
+    collections: [], extra: '', dateAdded: new Date(added).toISOString()});
+  const mac = {
+    add: (key, title) => write(key, paper(title, Date.UTC(2026, 5, 1) + version)),
+    edit: write,
+    shelve: (key, name) => { version++; shelves.set(key, {key, version, data: {key, version, name, parentCollection: false}}); },
+    trash: key => write(key, {deleted: 1}),
+    restore: key => write(key, {deleted: undefined}),
+    erase: key => { version++; items.delete(key); erased.push({key, version}); }
+  };
+  for (let i = 1; i <= count; i++) write(`P${i}`, paper(`Paper ${i}`, Date.UTC(2026, 0, 1) - i * 864e5));
+
+  const reply = (url, init) => {
+    const method = init.method || 'GET', rest = url.pathname.replace('/users/16265664', '');
+    const ask = name => url.searchParams.get(name), since = Number(ask('since') || 0);
+    sent.push(`${method} ${rest}${url.search}`);
+    const answer = (body, status = 200, headers = {}) => new Response(body === null ? null : JSON.stringify(body),
+      {status, headers: {'Last-Modified-Version': String(version), ...headers}});
+    if (rest === '/deleted') return answer({items: erased.filter(e => e.version > since).map(e => e.key), collections: []});
+    if (/\/children$/.test(rest)) return answer([]);
+    if (/\/fulltext$/.test(rest)) return answer(null, 404);
+    if (rest === '/items' || rest === '/collections') {
+      const named = (ask('itemKey') || ask('collectionKey'))?.split(','), start = Number(ask('start') || 0);
+      const rows = [...(rest === '/items' ? items : shelves).values()]
+        .filter(row => row.version > since && (ask('includeTrashed') || !row.data.deleted) && (!named || named.includes(row.key)))
+        .sort((a, b) => b.version - a.version);          // what changed last comes first, as it does there
+      const total = {'Total-Results': String(rows.length)};
+      return ask('format') === 'versions'
+        ? answer(server.says || Object.fromEntries(rows.map(row => [row.key, row.version])), 200, total)
+        : answer(rows.slice(start, start + Number(ask('limit') || 25)), 200, total);
+    }
+    const row = items.get(rest.split('/')[2]);
+    if (!row) return answer(null, 404);
+    if (method === 'GET') return answer(row);
+    if (server.busy) return answer(null, 503, {'Retry-After': '0'});
+    if (row.version > Number(init.headers['If-Unmodified-Since-Version'])) return answer(null, 412);
+    write(row.key, JSON.parse(init.body));
+    return answer(null, 204);
+  };
+  /* `busy` takes no writes; `says` answers the versions listing with something else; `between` runs
+     once an answer has been written and before it arrives, which is where the Mac gets in. */
+  const server = {mac, sent, busy: false, says: null, between: null,
+    row: key => items.get(key), get version() { return version; },
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url), answered = reply(url, init);
+      if (server.between) await server.between(url);
+      return answered;
+    }};
+  return server;
+}
+const shownTitles = open => [...open.document.querySelectorAll('#list .row h2')].map(h => h.textContent);
+const waiting = open => open.window.indexedDB._stores.get('queue').size;
+const tap = (open, where, label) => [...open.document.querySelectorAll(`${where} button`)]
+  .find(b => b.textContent === label).dispatchEvent(new open.window.Event('click'));
+async function syncNow(open, rounds = 40) {
+  open.document.getElementById('btn-sync').dispatchEvent(new open.window.Event('click'));
+  await open.settle(rounds);
+}
+
+test('a change made here does not hide what the Mac changed before it', async () => {
+  const server = livingServer();
+  const open = await boot({server});
+  await open.settle();
+  const stopped = server.version;
+  assert.equal(open.storage.get('np.version'), String(stopped), 'the phone knows how far it has got');
+
+  server.mac.add('N1', 'Added on the Mac');
+  server.mac.edit('P3', {title: 'Renamed on the Mac'});
+  await pressStatus(open, '완료');
+  assert.equal(server.version, stopped + 3, 'the phone wrote after the Mac had');
+  assert.equal(open.storage.get('np.version'), String(stopped), 'a write says nothing about what came before it');
+
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open).sort(), ['Added on the Mac', 'Paper 1', 'Paper 2', 'Renamed on the Mac'],
+    'both of the Mac\u2019s changes arrived');
+  assert.equal(open.storage.get('np.version'), String(server.version), 'and now it has got that far');
+  tap(open, '#filters', '완료');
+  assert.deepEqual(shownTitles(open), ['Paper 1'], 'what was marked here is still marked');
+});
+
+test('what the Mac adds while the answers are still arriving is asked for next time, not jumped over', async () => {
+  const server = livingServer(150);
+  const open = await boot({server});
+  await open.settle();
+  for (let i = 1; i <= 150; i++) server.mac.edit(`P${i}`, {extra: 'Citations: 1'});
+  const first = server.version;
+  server.between = url => {
+    if (!url.pathname.endsWith('/items') || url.searchParams.get('start') !== '0') return;
+    server.between = null;
+    server.mac.add('LATE', 'Added between two pages');
+  };
+  server.sent.length = 0;
+  await syncNow(open);
+  assert.equal(server.sent.filter(r => /^GET \/items\?since=/.test(r)).length, 2, 'it took two pages');
+  assert.ok(!shownTitles(open).includes('Added between two pages'), 'the second one could not have had it');
+  assert.equal(open.storage.get('np.version'), String(first), 'so the phone stops at the older page');
+  await syncNow(open);
+  assert.equal(shownTitles(open)[0], 'Added between two pages', 'and the next sync brings it');
+
+  // The collections are asked for before any paper, so theirs is the page that counts — the first of two, here.
+  const shelves = open.window.indexedDB._stores.get('collections');
+  for (let i = 1; i <= 120; i++) server.mac.shelve(`S${i}`, `Shelf ${i}`);
+  server.between = url => {
+    if (!url.pathname.endsWith('/collections')) return;
+    server.between = null;
+    server.mac.shelve('LATER', 'Made between two pages');
+  };
+  await syncNow(open);
+  assert.equal(shelves.size, 120, 'the shelf made meanwhile was too late for either page');
+  await syncNow(open);
+  assert.equal(shelves.has('LATER'), true, 'and is in the next sync');
+});
+
+test('a paper thrown away on the Mac leaves the phone at once, and comes back when it is taken out of the trash', async () => {
+  const server = livingServer();
+  const open = await boot({server});
+  await open.settle();
+  server.mac.trash('P2');
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open), ['Paper 1', 'Paper 3'], 'it does not wait for the trash to be emptied');
+  server.mac.restore('P2');
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open), ['Paper 1', 'Paper 2', 'Paper 3']);
+
+  // A change still waiting here for a paper thrown away there reaches it, and does not put it back in the list.
+  server.busy = true;
+  await pressStatus(open, '완료');
+  assert.equal(waiting(open), 1);
+  server.mac.trash('P1');
+  server.busy = false;
+  await syncNow(open);
+  assert.equal(waiting(open), 0, 'nothing is left waiting');
+  assert.deepEqual(server.row('P1').data.tags.map(t => t.tag), ['/done'], 'the paper has the change');
+  assert.deepEqual(shownTitles(open), ['Paper 2', 'Paper 3'], 'and stays in the trash');
+});
+
+test('what was pressed here is not taken back by a sync that had not heard of it', async () => {
+  const server = livingServer();
+  const open = await boot({server});
+  await open.settle();
+  await pressStatus(open, '읽는 중');              // the next sync brings this back, as it does any change
+
+  let arrive = null;
+  server.between = url => (url.pathname.endsWith('/items') && url.searchParams.has('since')
+    ? new Promise(resolve => { arrive = resolve; }) : null);
+  await syncNow(open, 10);
+  assert.ok(arrive, 'the page has left Zotero and not arrived');
+  tap(open, '#detail .seg', '완료');
+  await open.settle(10);
+  assert.deepEqual(server.row('P1').data.tags.map(t => t.tag), ['/done'], 'and the change overtook it');
+  server.between = null;
+  arrive();
+  await open.settle(40);
+  tap(open, '#filters', '완료');
+  assert.deepEqual(shownTitles(open), ['Paper 1'], 'the older copy did not go over the newer one');
+
+  // Nor while the change is still on this phone, because Zotero is too busy to take it.
+  server.busy = true;
+  tap(open, '#detail .seg', '읽는 중');
+  await open.settle(20);
+  server.sent.length = 0;
+  await syncNow(open);
+  assert.ok(server.sent.some(r => r.startsWith('PATCH')), 'it was tried again');
+  assert.equal(waiting(open), 1, 'and is still waiting');
+  tap(open, '#filters', '읽는 중');
+  assert.deepEqual(shownTitles(open), ['Paper 1'], 'the screen says what was pressed, not what Zotero last heard');
+});
+
+test('a phone that had already skipped something finds it by itself, without starting over', async () => {
+  const server = livingServer();
+  const open = await boot({server});
+  await open.settle();
+  // As v55 left it: a write moved the phone past a paper added, one renamed and one erased.
+  server.mac.add('N1', 'Never arrived');
+  server.mac.edit('P2', {title: 'Renamed since'});
+  server.mac.erase('P3');
+  open.storage.set('np.version', String(server.version));
+  open.storage.delete('np.checked');
+  server.sent.length = 0;
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open), ['Never arrived', 'Paper 1', 'Renamed since']);
+  assert.match(open.document.getElementById('sync-state').textContent, /3건 갱신/, 'and it says so');
+  const byName = server.sent.filter(r => r.includes('itemKey='));
+  assert.equal(byName.length, 1);
+  assert.match(byName[0], /N1/);
+  assert.match(byName[0], /P2/);
+  assert.doesNotMatch(byName[0], /P1/, 'only what was missing or out of date was fetched');
+
+  // Not at every sync, but again when a week has gone by.
+  const checks = () => server.sent.filter(r => r.includes('format=versions')).length;
+  const once = checks();
+  await syncNow(open);
+  assert.equal(checks(), once, 'it does not check again straight away');
+  open.storage.set('np.checked', String(Date.now() - 8 * 864e5));
+  await syncNow(open);
+  assert.ok(checks() > once, 'but does a week later');
+
+  // An answer that lists nothing must not empty the phone, nor pass for a check that was made.
+  for (const says of [{}, []]) {
+    server.says = says;
+    open.storage.delete('np.checked');
+    await syncNow(open);
+    assert.equal(shownTitles(open).length, 3, `${JSON.stringify(says)} clears nothing`);
+    assert.equal(open.storage.has('np.checked'), false, `and ${JSON.stringify(says)} leaves the check still to be made`);
+  }
+  server.says = null;
+
+  // Nor do collections it cannot make sense of keep it from looking at the papers.
+  open.window.indexedDB._stores.get('collections').set('OLD', {key: 'OLD', version: 1, data: {key: 'OLD', name: 'Old', deleted: true}});
+  server.mac.edit('P1', {title: 'Skipped as well'});
+  open.storage.set('np.version', String(server.version));
+  await syncNow(open);
+  assert.ok(shownTitles(open).includes('Skipped as well'), 'the paper was found all the same');
+  server.mac.edit('P1', {title: 'Paper 1'});
+  await syncNow(open);
+
+  // A phone whose own copy is gone says it is up to date and shows nothing. It asks again instead.
+  open.window.indexedDB._stores.get('items').clear();
+  open.storage.set('np.checked', String(Date.now()));
+  await syncNow(open);
+  assert.deepEqual(shownTitles(open), ['Never arrived', 'Paper 1', 'Renamed since'], 'the library came back');
 });
 
 test('a paper shows where it sits, where to read it, and how far it was listened to', async () => {

@@ -40,7 +40,7 @@ export const BUILD = 'nonmun-v55';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
-              pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', last: 'np.last', tip: 'np.tip',
+              pct: 'np.pct.', seen: 'np.seen.', synced: 'np.synced', checked: 'np.checked', last: 'np.last', tip: 'np.tip',
               lastListen: 'np.last.listen', lastListenAt: 'np.last.listen.at',
               lastRead: 'np.last.read', lastReadAt: 'np.last.read.at', draft: 'np.draft.',
               read: 'np.read', recent: 'np.recent', kind: 'np.lastkind', of: 'np.of.', meta: 'np.meta.',
@@ -139,6 +139,14 @@ const DB = (() => {
     all: store => run(store, 'readonly', s => s.getAll()),
     get: (store, key) => run(store, 'readonly', s => s.get(key)),
     put: (store, rows) => run(store, 'readwrite', s => { for (const row of rows) s.put(row); }),
+    /* What Zotero sent, except where this phone already holds something newer: a page that set out
+       before a change made here had arrived must not put the older copy back over it. */
+    merge: (store, rows) => run(store, 'readwrite', s => {
+      for (const row of rows) {
+        const held = s.get(row.key);
+        held.onsuccess = () => { if (!(held.result && held.result.version > row.version)) s.put(row); };
+      }
+    }),
     remove: (store, keys) => run(store, 'readwrite', s => { for (const key of keys) s.delete(key); }),
     clear: store => run(store, 'readwrite', s => s.clear())
   };
@@ -364,18 +372,20 @@ async function api(path, {method = 'GET', body = null, headers = {}, tries = nul
   return response;
 }
 
-/* Every page of a listing, following Total-Results rather than guessing. */
+/* Every page of a listing, following Total-Results rather than guessing. What comes back is the
+   OLDEST library version any page was read at, or 0 when that is not known. Whatever changed while
+   the rest was still arriving is newer than that, so a sync that starts from there asks for it. */
 async function fetchAll(path, onPage, {auth = null, isStale = null} = {}) {
   const limit = 100;
-  let start = 0, total = Infinity, version = 0;
+  let start = 0, total = Infinity, version = Infinity;
   while (start < total) {
-    if (isStale && isStale()) return version;
+    if (isStale && isStale()) return 0;
     const sep = path.includes('?') ? '&' : '?';
     const response = await api(`${path}${sep}limit=${limit}&start=${start}`, {auth});
     total = Number(response.headers.get('Total-Results') || 0);
-    version = Math.max(version, Number(response.headers.get('Last-Modified-Version') || 0));
+    version = Math.min(version, Number(response.headers.get('Last-Modified-Version') || 0));
     const rows = await response.json();
-    if (isStale && isStale()) return version;
+    if (isStale && isStale()) return 0;
     if (onPage) await onPage(rows, start + rows.length, total);
     start += rows.length;
     if (!rows.length) break;
@@ -474,6 +484,14 @@ async function loadCache() {
   }).catch(() => {});
 }
 
+/* The phone's copy with what is still waiting to be sent put back on top of it: a row that has just
+   come from Zotero knows nothing of a change made here that has not gone yet, and the screen must
+   not take back what was pressed. */
+async function loadSynced() {
+  await loadCache();
+  for (const write of await heldWrites()) applyLocally(write.key, write.kind, write.value);
+}
+
 /* The button says, by turning, that the library is being fetched — the one place the app has to
    show that it is doing something and not simply stuck. */
 function spinSync(on) {
@@ -481,6 +499,46 @@ function spinSync(on) {
   if (!button) return;
   button.classList.toggle('spinning', !!on);
   button.setAttribute('aria-busy', String(!!on));
+}
+
+/* A sync asks only for what came after the version it last stopped at, so a paper that version once
+   jumped over is never asked for again — and up to v55 it did jump: a change made here moved it past
+   whatever the Mac had changed in between. So the phone also holds itself against the library: every
+   key Zotero has and the version it is at, in one answer with no pages to slip between. What is
+   missing here, or older than it says, is fetched by name; what is here and no longer there goes. */
+const CHECK_EVERY = 7 * 24 * 3600_000;
+const checkedLately = () => {
+  const age = Date.now() - (Number(localStorage.getItem(KEYS.checked)) || 0);
+  return age >= 0 && age < CHECK_EVERY;
+};
+async function checkWhole({auth, isStale}) {
+  let found = 0, sure = true;
+  for (const [store, path, byName] of [
+    ['collections', '/collections?', 'collectionKey'], ['items', '/items?includeTrashed=1&', 'itemKey']]) {
+    const live = await (await api(`${path}format=versions`, {auth})).json();
+    const here = new Map((await DB.all(store)).map(row => [row.key, Number(row.version) || 0]));
+    /* Nothing listed while this phone holds something is not taken at its word, or it would clear the
+       phone: a library that really was emptied says so through /deleted. The check stays due. */
+    if (!live || Array.isArray(live) || !Object.keys(live).length) {
+      if (here.size) sure = false;
+      continue;
+    }
+    const want = Object.keys(live).filter(key => !(here.get(key) >= live[key]));
+    for (let i = 0; i < want.length; i += 50) {
+      const rows = await (await api(`${path}${byName}=${want.slice(i, i + 50).join(',')}&limit=50`, {auth})).json();
+      if (isStale()) return 0;
+      await DB.merge(store, rows);
+      found += rows.length;
+      $('sync-state').textContent = `${Math.min(i + 50, want.length).toLocaleString()} / ${want.length.toLocaleString()}`;
+      showSyncBar(i + 50, want.length);
+    }
+    const gone = [...here.keys()].filter(key => !(key in live));
+    if (isStale()) return 0;
+    if (gone.length) await DB.remove(store, gone);
+    found += gone.length;
+  }
+  if (sure) localStorage.setItem(KEYS.checked, String(Date.now()));
+  return found;
 }
 
 let syncGen = 0;
@@ -508,17 +566,19 @@ async function sync({full = false} = {}) {
 
     // Collections first: the list can group by them as soon as the items land.
     const colls = [];
-    await fetchAll(`/collections${since ? `?since=${since}` : ''}`, rows => colls.push(...rows), {auth, isStale: stale});
+    const collsAt = await fetchAll(`/collections${since ? `?since=${since}` : ''}`, rows => colls.push(...rows), {auth, isStale: stale});
     if (stale()) return;
     if (colls.length) await DB.put('collections', colls);
     if (stale()) return;
 
-    // Items. Without a version this is the whole library; with one, only what changed.
+    /* Items. Without a version this is the whole library; with one, only what changed. The trash is
+       asked for too: a paper put there on the Mac is neither listed nor among the deleted until the
+       trash is emptied, and would stay on this phone until then. */
     let seen = 0;
-    const version = await fetchAll(`/items${since ? `?since=${since}` : ''}`, async (rows, done, total) => {
+    const itemsAt = await fetchAll(`/items?${since ? `since=${since}&` : ''}includeTrashed=1`, async (rows, done, total) => {
       if (stale()) return;
       seen = done;
-      await DB.put('items', rows);
+      await DB.merge('items', rows);
       if (stale()) return;
       $('sync-state').textContent = `${done.toLocaleString()} / ${total.toLocaleString()}`;
       showSyncBar(done, total);
@@ -537,8 +597,10 @@ async function sync({full = false} = {}) {
     }
 
     if (stale()) return;
+    // The one place this moves, and only as far as the oldest answer: never past what is held here.
+    const version = Math.min(collsAt, itemsAt);
     if (version) account.version = version;
-    await loadCache();
+    await loadSynced();
     if (stale()) return;
     pruneStaleScope();
     render();
@@ -548,6 +610,17 @@ async function sync({full = false} = {}) {
     $('sync-state').textContent = seen ? T('{0}건 갱신', seen.toLocaleString()) : t('최신');
     // The Mac bakes while the phone is in a pocket: a refresh asks the folder again, not just Zotero.
     loadBaked({refresh: true}).catch(() => {});
+
+    /* Checked whole when it was just taken in whole, once a week after that, and whenever the phone
+       holds no papers at all. The sync itself is done by now, so a check that fails says nothing and
+       is simply still due next time. */
+    if (since && state.items.length && checkedLately()) return;
+    const found = await checkWhole({auth, isStale: stale}).catch(() => 0);
+    if (!found || stale()) return;
+    await loadSynced();
+    if (stale()) return;
+    render({keep: true});
+    $('sync-state').textContent = T('{0}건 갱신', (seen + found).toLocaleString());
   } catch (error) {
     if (stale()) return;
     if (error.status === 403) { $('sync-state').textContent = ''; showKeyTrouble(); }
@@ -627,7 +700,8 @@ async function patchItem(item, data) {
   await DB.put('items', [next]);
   const at = state.items.findIndex(x => x.key === item.key);
   if (at >= 0) state.items[at] = next;
-  if (account.version && version > account.version) account.version = version;
+  /* The version the library was last synced to is left alone. This write may have come back as 104
+     to a phone that stopped at 100, and only a sync can find out what the Mac did at 101 to 103. */
   return next;
 }
 
@@ -639,7 +713,9 @@ async function freshItem(key) {
   const row = await response.json();
   await DB.put('items', [row]);
   const at = state.items.findIndex(x => x.key === key);
-  if (at >= 0) state.items[at] = row; else state.items.push(row);
+  // Put in the trash on the Mac meanwhile: the change still goes to it, but the list does not show it.
+  if (!isPaper(row)) state.items = state.items.filter(x => x.key !== key);
+  else if (at >= 0) state.items[at] = row; else state.items.push(row);
   return row;
 }
 
@@ -9995,7 +10071,7 @@ function paintSettings() {
         ];
         const exactKeys = new Set([
           KEYS.bakedKeys, KEYS.bakedOnly, KEYS.offlineOnly, KEYS.cachedPapers, KEYS.recentViewed,
-          KEYS.synced, KEYS.recent,
+          KEYS.synced, KEYS.checked, KEYS.recent,
           KEYS.last, KEYS.kind, KEYS.lastRead, KEYS.lastReadAt,
           KEYS.lastListen, KEYS.lastListenAt, KEYS.colOpen, FILE_META_FLAG
         ]);

@@ -92,7 +92,7 @@ Google Drive path matching supports relative `attachments:...` paths, macOS Clou
 ## Features
 
 ### Library & organisation
-- **Full library, fast incremental sync:** pages in thousands of items once (`IndexedDB`) and pulls only changes afterwards (`?since=`, `/deleted`).
+- **Full library, fast incremental sync:** pages in thousands of items once (`IndexedDB`) and pulls only changes afterwards (`?since=`, `/deleted`, the trash included). Once a week it holds itself against Zotero's own list of keys and versions and fetches whatever is missing or out of date, without being asked.
 - **Six sort orders with section headings:** Recently added, Recently viewed, Recently modified, Year, Rating, and Title, with an edge index rail for jumping through long lists.
 - **Gestures & batch actions:** swipe left/right on a row to toggle reading status (with live preview and **Undo**), long-press for quick actions (Listen, Open PDF, Copy citation, Share, Status), or enter multi-select to update status/ratings across many papers at once.
 - **Resume card:** the top of the library surfaces where you last stopped reading or listening, with progress bar and one-tap resume.
