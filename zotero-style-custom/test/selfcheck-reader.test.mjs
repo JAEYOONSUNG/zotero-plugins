@@ -771,46 +771,107 @@ test('a page the links are read from needs the tab selected, and only while Zote
   assert.ok(!here.calls.selected.includes('tab-check'), `nothing was selected under the reader's hands (selected ${here.calls.selected.join(', ') || 'nothing'})`);
 });
 
+/* A page 1 of made-up text: pieces side by side on lines, a number small and raised. A number with * has a link. */
+const pageOne = lines => {
+  const spans = [], links = [];
+  lines.forEach((texts, row) => { let left = 40; for (const raw of texts) {
+    const text = raw.replace(/\*$/, ''), small = /^\s*\d/.test(text), top = 20 + row * 20 - (small ? 2 : 0), width = Math.max(3, text.length * 5), height = small ? 7 : 12;
+    const rect = {left, top, right: left + width, bottom: top + height, width, height};
+    spans.push({text, rect}); if (text !== raw) links.push(rect); left += width;
+  } });
+  return [spans, links, [1, 2, 3, 4, 5, 6, 7, 8, 9]];
+};
+test('the raised numbers of page 1 are read from its shapes: which stand in the text, which beside an author or before an address', () => {
+  const read = lines => Live.raisedNumbers(...pageOne(lines));
+  assert.deepEqual(read([['Moss grows on stone', '1*', '. It drinks the rain', '2,3', ' and keeps it']]), {cited: 2, missed: ['2,3'], named: []});
+  // Authors, with a hyphen or a small word in the name, in one piece or in many.
+  assert.deepEqual(read([['Mira Fenwick', '1', ', Gu-rong Bax', '2*', ' & Ina', ' ', 'della Fonte', '3*']]).named, ['2', '3']);
+  assert.deepEqual(read([['Mira Fenwick', '1', ', Sol p', 'ark', '2', ', Otto Brandel', '3']]), {cited: 0, missed: [], named: []}, 'a name cut in pieces is not a word of the text');
+  // An address has its number in front; a citation after "ref." or a full stop is no address.
+  assert.deepEqual(read([['Institute of Moss, Norland. ', '2*', 'School of Ferns', ' ', '3*', 'Fern College']]).named, ['2', '3']);
+  assert.deepEqual(read([['by hand (ref. ', '4*', '). In the Northern Hills.', '5*', ' The moss']]).named, []);
+  assert.deepEqual(read([['found in the Northern States.', '6 *', 'Moss grows']]).named, [], 'nor is one that stands right after the word before it');
+  assert.deepEqual(read([['It was seen by Mira Fenwick', '4*', ', then by Otto Brandel', '5*', '.']]).named, [], 'people named in a sentence');
+  assert.deepEqual(read([['(Moss–Fern)', '4*'], ['(Fern–Moss)', '5*']]).named, [], 'short names in brackets');
+  assert.deepEqual(read([['P=0.04; I', '2*', '=0%, CI 0.5; P=0.06; I', '2*', '=0%']]).named, [], 'nor are the letters of a formula');
+  assert.deepEqual(read([['Mosses hold water', '4*'], ['Mosses hold water', '4']]).missed, ['4'], 'a link is the one of its own line');
+  // A program named in the text can look like a name, but it stands alone.
+  assert.deepEqual(read([['tools such as mossfinder', '4*', ', ', 'Moss Prospector', '5*', ' and leafcount', '6*']]).named, []);
+  // Numbers beyond the reference list, and numbers of the size of the text, name nothing in it.
+  assert.equal(read([['pages of moss', '44', 'more moss', '45']]).cited, 0);
+  const [spans, links] = pageOne([['pages of moss', '4']]); spans[1].rect.height = 12;
+  assert.equal(Live.raisedNumbers(spans, links, [4]).cited, 0);
+});
+
 test('the raised reference numbers of page 1 are counted on their own and one is pressed; a page without any says so', async () => {
   /* 0.59.79 took these links away on page 1 of many papers and every step still passed. */
   const NAME = 'references: a raised number in the text of page 1';
-  const links = [{label: '[1]', numbers: [1], node: 'bracket'}, {label: '5–7', numbers: [5, 6, 7], node: 'raised'}];
-  const go = async ({found = links, opens = [5, 6, 7], closes = true, text = []} = {}) => {
+  const bracket = {label: '[1]', numbers: [1], node: 'bracket'};
+  const GOOD = [['Moss grows on stone', '5–7*', '. It drinks the rain', '2*']];
+  const go = async ({lines = GOOD, other = [bracket], opens = [5, 6, 7], closes = true, selected = '', already = false} = {}) => {
     const f = liveFake(), handle = f.runtime.readerAssist.diagnose(f.reader, {});
     handle.session = {...handle.session, refs: Array.from({length: 9}, (_, i) => ({num: i + 1}))};
-    let open = false; const pressed = [];
+    const vdoc = f.reader._internalReader._primaryView._iframeWindow.document, layer = vdoc.querySelector('.textLayer');
+    let open = already, drawn = false; const pressed = [];
+    const place = (node, rect) => { node.getBoundingClientRect = () => rect; return node; };
+    place(layer.querySelector('span'), {left: 0, top: 0, right: 90, bottom: 12, width: 90, height: 12});
+    const [spans, rects] = pageOne(lines || []);
+    if (!lines) layer.textContent = '';
+    for (const s of spans) { const span = vdoc.createElement('span'); span.textContent = s.text; layer.appendChild(place(span, s.rect)); }
+    const raised = rects.map(rect => { const label = spans.find(s => s.rect === rect).text.trim(); return {label, numbers: label === '5–7' ? [5, 6, 7] : label.split(',').map(Number), node: place(vdoc.createElement('div'), rect)}; });
+    vdoc.defaultView.getSelection = () => ({toString: () => selected});
     handle.figures = async () => ({list: [], atEnd: false});
-    handle.drawLinks = handle.redrawLinks = async () => found.length;
-    handle.citationLinks = page => page === 1 ? found : [];
-    handle.pressLink = (number, node) => { pressed.push(node); open = opens.length > 0; return {pressed: true}; };
+    handle.drawLinks = async () => 0;
+    handle.redrawLinks = async () => { drawn = true; return raised.length; };
+    handle.citationLinks = page => page === 1 && drawn ? [...other, ...raised] : [];
+    handle.pressLink = (number, node) => { pressed.push(raised.findIndex(link => link.node === node)); open = opens.length > 0; return {pressed: true}; };
     handle.citationState = () => ({open, numbers: open ? opens : []});
     handle.closeCitation = () => { if (closes) open = false; };
-    const vdoc = f.reader._internalReader._primaryView._iframeWindow.document;
-    const box = (node, height) => { node.getBoundingClientRect = () => ({left: 0, top: 0, right: 90, bottom: height, width: 90, height}); };
-    box(vdoc.querySelector('.textLayer span'), 12);
-    for (const word of text) { const span = vdoc.createElement('span'); span.textContent = word; box(span, /^\d/.test(word) ? 7 : 12); vdoc.querySelector('.textLayer').appendChild(span); }
     const report = await Live.run(f.Z, f.runtime, {io: f.fileIO, paths: {join: (...p) => p.join('/')}, els: null, sleep: fast, after: never, paperText: PT, windowWaitMs: 0});
     return {step: report.steps.find(s => s.name.startsWith(NAME)), pressed, open};
   };
   const good = await go();
   assert.equal(good.step.pass, true, good.step.detail);
-  assert.match(good.step.detail, /1 raised reference number\(s\) linked \(5–7\), 1 other reference link\(s\)/);
+  assert.match(good.step.detail, /2 raised reference number\(s\) linked \(5–7 · 2\), 1 other reference link\(s\), 2 small number\(s\)/);
   assert.match(good.step.detail, /pressed 5–7: reference 5, 6, 7 opened and closed/);
-  assert.deepEqual(good.pressed, ['raised'], 'the raised number is pressed, once');
+  assert.deepEqual(good.pressed, [0], 'one raised number is pressed, once');
   assert.equal(good.open, false, 'nothing is left open');
   assert.match((await go({opens: [9]})).step.detail, /pressing 5–7 opened reference 9/);
   assert.equal((await go({opens: [9]})).step.pass, false);
   assert.match((await go({opens: []})).step.detail, /pressing 5–7 opened nothing/);
   assert.equal((await go({closes: false})).step.pass, false, 'a popover that stays is a failure');
-  const none = await go({found: [links[0]]});
+  const none = await go({lines: []});
   assert.equal(none.step.pass, true);
   assert.match(none.step.detail, /no raised reference number in the text of page 1/);
   assert.deepEqual(none.pressed, []);
-  // What 0.59.79 did: the numbers are there, after the words of the text, and not one of them is a link.
-  const lost = await go({found: [], text: ['moss grows on stone', '1', '. It drinks the rain', '2,3', ' and keeps it for weeks', '4–6']});
+  // What 0.59.79 did, and what the first 0.59.80 did to some papers: numbers of the text without a link, all of them or a part.
+  const TEXT = ['Moss grows on stone', '1', '. It drinks the rain', '2,3', ' and keeps it for weeks', '4–6'];
+  const lost = await go({lines: [TEXT]});
   assert.equal(lost.step.pass, false);
-  assert.match(lost.step.detail, /none of the raised reference numbers in the text of page 1 is a link .* 3 small number\(s\) right after a word/);
-  // Names and addresses are not words of the text, and numbers beyond the reference list name nothing in it.
-  const cover = await go({found: [], text: ['Mira Fenwick', '1,2', ', Otto Brandel', '2', ', Ines Calloway', '3', 'Institute of Moss, Norland.', '2', 'School of Ferns', '3', 'pages of moss', '44', 'more moss', '45', 'still moss', '46']});
+  assert.match(lost.step.detail, /3 raised numbers in the text of page 1 have no link \(1 · 2,3 · 4–6\)/);
+  const partly = await go({lines: [TEXT, ['while ferns stand above', '5–7*', ' and look on']]});
+  assert.equal(partly.step.pass, false, 'one link does not speak for the others');
+  assert.match(partly.step.detail, /3 raised numbers .* have no link .* pressed 5–7/);
+  const marks = await go({lines: [[...TEXT.slice(0, 4), ' while ferns stand above', '5–7*']]});
+  assert.equal(marks.step.pass, true, 'two can be footnote marks: ' + marks.step.detail);
+  // An author with a link, though the text has all of its own.
+  const author = await go({lines: [['Mira Fenwick', '1', ', Gu-rong Bax', '2*'], ...GOOD]});
+  assert.equal(author.step.pass, false);
+  assert.match(author.step.detail, /the number of an author or an address has a link \(2\)/);
+  // The owner's own paper: with text selected or a reference open, nothing is pressed or closed.
+  const reading = await go({selected: 'moss'});
+  assert.equal(reading.step.pass, true, reading.step.detail);
+  assert.match(reading.step.detail, /not pressed: text is selected in the paper/);
+  assert.deepEqual(reading.pressed, []);
+  const open = await go({already: true});
+  assert.equal(open.step.pass, true, open.step.detail);
+  assert.match(open.step.detail, /not pressed: a reference is already open/);
+  assert.deepEqual([open.pressed, open.open], [[], true], 'the reference the owner has open stays open');
+  // Names and addresses are not words of the text.
+  const cover = await go({lines: [['Mira Fenwick', '1,2', ', Otto Brandel', '2', ', Ines Calloway', '3'], ['Institute of Moss, Norland. ', '2', 'School of Ferns ', '3', 'Fern College']]});
   assert.equal(cover.step.pass, true, cover.step.detail);
+  // No text laid out says nothing about the links, so it is not a pass.
+  const blank = await go({lines: null});
+  assert.equal(blank.step.pass, false);
+  assert.match(blank.step.detail, /laid out no text on page 1/);
 });

@@ -482,6 +482,42 @@
     return [...pageEl.querySelectorAll('.textLayer span')].filter(s => !s.querySelector('span'))
       .map(s => ({text: s.textContent || '', rect: rectOf(s)})).filter(s => s.rect && s.rect.width > 0 && clean(s.text));
   }
+  /* What page 1 itself says about its small raised numbers, for the check of its reference links. It is told by
+     the shapes on the page alone, never by the rule that draws the links, or one mistake would hide the other.
+     `spans` are all the pieces of the text layer in order, blank ones too, `links` the boxes drawn on it, and
+     `known` the numbers of the references.
+     missed: numbers standing right after a word of the text, with no link. A few can be footnote marks.
+     named: numbers with a link that belong to an author or an address. An author's stands after nothing but a name,
+     and so does the one before or after it ("Mira Fenwick², Min-seo della Fern³"): a program named in the text
+     can look like a name, but not two in a row. An address has its number in front ("Norland. ²School of Ferns"). */
+  function raisedNumbers(spans, links, known) {
+    const small = /^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/, seen = [];
+    const linked = r => links.some(l => l && Math.abs(l.left - r.left) < 3 && Math.abs(l.top - r.top) < 3);
+    const isName = text => {
+      const words = text.match(/[\p{L}'\u2019\u2010\u2011-]+/gu) || [];
+      return /^[^\d()]*\p{L}\s*$/u.test(text) && words.filter(w => /^\p{Lu}/u.test(w)).length > 1
+        && words.every(w => /^\p{Lu}|^(?:and|und|et|y|e|de|del|della|der|den|di|da|dos|van|von|la|le|al|el|bin|ten|ter)$/u.test(w));
+    };
+    let before = '', last = null, number = null; // the text since the last number or the start of the line, and its last piece
+    for (const s of spans) {
+      const text = clean(s.text);
+      if (!text || !s.rect || !(s.rect.width > 0)) { if (s.text) before += ' '; continue; }
+      if (number) { number.address = number.apart && /^\p{Lu}/u.test(s.text); number = null; }
+      if (last && small.test(text) && s.rect.height < last.rect.height * 0.85) {
+        if (text.match(/\d+/g).every(n => known.includes(Number(n)))) {
+          const apart = /\s$/.test(before) || /^\s/.test(s.text);
+          seen.push(number = {text, linked: linked(s.rect), apart, address: false, name: isName(before),
+            word: /(?<!\p{L})\p{Ll}{4,}$/u.test(clean(last.text))});
+        }
+        before = ''; last = null; continue;
+      }
+      if (last && Math.min(last.rect.bottom, s.rect.bottom) <= Math.max(last.rect.top, s.rect.top)) before = '';
+      before += s.text; last = s;
+    }
+    const cited = seen.filter(n => n.word);
+    return {cited: cited.length, missed: cited.filter(n => !n.linked).map(n => n.text),
+      named: seen.filter((n, i) => n.linked && (n.address || (n.name && [seen[i - 1], seen[i + 1]].some(o => o && o.name)))).map(n => n.text)};
+  }
   // The box an absolutely positioned child is placed in: the page element's padding box.
   function paddingBox(el) {
     const r = rectOf(el);
@@ -881,10 +917,9 @@
           detail: `p. ${page} "${truncate(unit.text, 50)}": ${px.length} box(es) ${inside ? 'inside' : 'OUTSIDE'} the page, ${Math.round(agree.coverage * 100)}% on text-layer spans, ${Math.round(agree.recall * 100)}% of its words in the ${agree.spans} spans it touches (need 50%/50%)`};
       });
 
-      /* 0.59.79 took the reference links off page 1 of every paper that has an e-mail address there and no
-         heading, and nothing here noticed: this counts them on their own and presses one. A paper whose first
-         page cites nothing by a raised number (a cover page, [1], names and years) passes and says so; one where
-         small numbers follow the words of the text (never a name: those have a capital) and none is a link fails. */
+      /* 0.59.79 took the reference links off page 1 of many papers, 0.59.80 at first of some and gave a few to
+         authors, and nothing here noticed: this reads the page on its own (raisedNumbers) and presses one link.
+         A page 1 that cites nothing by a raised number (a cover page, [1], names and years) passes and says so. */
       await check('references: a raised number in the text of page 1 opens the reference it names', async () => {
         if (!handle.citationLinks) return {pass: true, detail: 'this build has no reference links'};
         await handle.figures();
@@ -892,17 +927,23 @@
         await handle.redrawLinks(); // the steps before this one changed the zoom, which takes drawn links off a page
         const laid = Number((paint.got[0] || {}).spans) || 0;
         const links = handle.citationLinks(1), raised = links.filter(link => /^\d/.test(link.label));
-        const box = pageBox(1);
-        const spans = textSpans(box && box.el), known = ((handle.session || {}).refs || []).length;
-        const cited = spans.filter((s, i) => i && /^\d{1,3}(?:\s*[,\u2013\u2014-]\s*\d{1,3})*$/.test(clean(s.text))
-          && clean(s.text).match(/\d+/g).every(n => Number(n) >= 1 && Number(n) <= known)
-          && /(?<!\p{L})\p{Ll}{4,}$/u.test(clean(spans[i - 1].text)) && s.rect.height < spans[i - 1].rect.height * 0.85).length;
-        const data = {laid, links: links.length, raised: raised.map(link => link.label), smallNumbersAfterAWord: cited};
-        const count = `${raised.length} raised reference number(s) linked${raised.length ? ' (' + raised.map(link => link.label).join(' · ') + ')' : ''}, ${links.length - raised.length} other reference link(s), ${cited} small number(s) right after a word of the text`;
+        const box = pageBox(1), known = ((handle.session || {}).refs || []).map(ref => Number(ref.num));
+        const pieces = box && box.el ? [...box.el.querySelectorAll('.textLayer span')].filter(s => !s.querySelector('span')) : [];
+        const seen = raisedNumbers(pieces.map(s => ({text: s.textContent || '', rect: rectOf(s)})), raised.map(link => link.node && rectOf(link.node)), known);
+        const data = {laid, links: links.length, raised: raised.map(link => link.label), ...seen};
+        const count = `${raised.length} raised reference number(s) linked${raised.length ? ' (' + raised.map(link => link.label).join(' · ') + ')' : ''}, ${links.length - raised.length} other reference link(s), ${seen.cited} small number(s) right after a word of the text`;
         if (!laid) return {pass: false, data, detail: `pdf.js laid out no text on page 1${paint.hidden ? ' (the window is hidden)' : ''}`};
+        const problems = [];
         // One or two can be footnote marks or a word cut at a line end.
-        if (!raised.length && cited > 2) return {pass: false, data, detail: `none of the raised reference numbers in the text of page 1 is a link \u00b7 ${count}`};
-        if (!raised.length) return {pass: true, data, detail: `no raised reference number in the text of page 1 · ${count}`};
+        if (seen.missed.length > 2) problems.push(`${seen.missed.length} raised numbers in the text of page 1 have no link (${seen.missed.join(' · ')})`);
+        if (seen.named.length) problems.push(`the number of an author or an address has a link (${seen.named.join(' · ')})`);
+        const answer = (rest, more = {}) => ({pass: !problems.length, data: {...data, ...more}, detail: [...problems, count + rest].join(' \u00b7 ')});
+        if (!raised.length) return answer(problems.length ? '' : ' \u00b7 no raised reference number in the text of page 1');
+        /* This can be the paper its owner is reading. A press does nothing while text is selected there, and would
+           take away the reference they have open: neither says anything about the link, so it is left alone. */
+        const win = box.el.ownerDocument.defaultView;
+        let selected = ''; try { selected = clean(win.getSelection() || ''); } catch (ignored) {}
+        if (selected || handle.citationState().open) return answer(` \u00b7 not pressed: ${selected ? 'text is selected in the paper' : 'a reference is already open'}`, {pressed: null});
         await sleep(750); // one press is one answer: a second one within 700 ms is swallowed
         const want = raised[0], pressed = handle.pressLink(0, want.node);
         for (let i = 0; i < 20 && !handle.citationState().open; i++) await sleep(100);
@@ -910,13 +951,11 @@
         handle.closeCitation();
         const after = handle.citationState();
         await sleep(750);
-        const problems = [];
         if (!pressed) problems.push('the link could not be pressed');
         if (!shown.open) problems.push(`pressing ${want.label} opened nothing`);
         else if (String(shown.numbers) !== String(want.numbers)) problems.push(`pressing ${want.label} opened reference ${shown.numbers.join(', ') || '?'}`);
         if (after.open) problems.push('the reference stayed open after it was closed');
-        return {pass: !problems.length, data: {...data, pressed: want.label, shown: shown.numbers},
-          detail: (problems.length ? problems.join(' ; ') + ' \u00b7 ' : '') + `${count} \u00b7 pressed ${want.label}: reference ${shown.numbers.join(', ') || 'none'} opened${after.open ? '' : ' and closed'}`};
+        return answer(` \u00b7 pressed ${want.label}: reference ${shown.numbers.join(', ') || 'none'} opened${after.open ? '' : ' and closed'}`, {pressed: want.label, shown: shown.numbers});
       });
 
       await check('figures: pressing a link opens the figure beside the text, not over it', async () => {
@@ -1506,7 +1545,7 @@
   }
 
   const api = {run, safeJSON, figureLinkProblems, bridgeWatch, parseBridgeLog, headingsOf, summaryShape, citationsIn, REPORT_FILE, READER_MODULES, parseColor, contrastRatio, textContrast, backdrop, toRect, intersect, area, overlapRatio, besideNotUnder, within, oneRow, overflowing,
-    percentToPx, overlayAgreement, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
+    percentToPx, overlayAgreement, raisedNumbers, rankAttachment, orderCandidates, chooseAttachment, pickAttachment, doiOf, bodyUnits, extractionSummary, measurePanel, rowFits,
     createSpies, guards, guardSpeech, isLocalURL, listenersOf, paddingBox, textSpans, truncate};
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.CustomStyleSelfCheckReader = api;

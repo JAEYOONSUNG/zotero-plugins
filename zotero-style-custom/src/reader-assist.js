@@ -4072,6 +4072,8 @@
    }
    return out;
   }
+  // A hyphenated word is one word, known by its first letter: "Min-young" is a name, and "young" alone would not be.
+  const WORDS=/\p{L}+(?:[-\u2010\u2011'\u2019]\p{L}+)*/gu,isWord=word=>/^\p{Ll}[^\p{Lu}]{2,}$/u.test(word);
   /* Find bracketed ([1–5]), author-year ((Tesson et al., 2022)), AND superscript numeric (1–5, 6, 12–14)
      inline reference citations on one laid-out PDF page. */
   function citationBoxes(doc,pageEl,layer,refs,pageNum,prose=null){
@@ -4102,21 +4104,44 @@
        its getBoundingClientRect() is 0x0 and its textContent is a whole subtree. Counting those as
        neighbours exhausts the four-span lookback on a tagged PDF (Nature, Science, a Word export)
        and every superscript citation in it is silently skipped. */
-    const spans=Array.from(layer.querySelectorAll('span:not(.markedContent)')).filter(s=>s.childNodes.length&&String(s.textContent||'').trim());
-    /* Page 1 also carries the names and addresses of the authors, whose superscripts ("Anna Olina²˒⁴",
+    const laid=Array.from(layer.querySelectorAll('span:not(.markedContent),br'));
+    const spans=laid.filter(s=>s.childNodes.length&&String(s.textContent||'').trim());
+    /* Page 1 also carries the names and addresses of the authors, whose superscripts ("Mira Fenwick²˒⁴",
        "¹Institute of …") are never citations. Where they stand differs from paper to paper: above a heading,
-       above a text that has none, or in small print under it. What does not differ is that they stand after a
-       name or an address, not after the words of a sentence. So a number on page 1 is a citation when the
-       letters before it are found in the page's prose. Letters only: the extractor drops the superscripts. */
-    const letters=value=>String(value||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}]+/gu,'');
-    const said=letters(prose&&prose.said),filed=letters(prose&&prose.filed);
+       above a text that has none, or in small print under it. Two things do not differ.
+       The number of an address belongs to the word after it, so a space stands before it:
+       "… Oslo. ²Institute of". A citation belongs to the word before it: "systems¹⁻⁵ have". */
+    const apart=new Set(),newWord=new Set();let space=false,line=false;
+    if(pageNum===1)for(const s of laid){
+     const t=String(s.textContent||'');
+     if(!t.trim()){if(t)space=true;else if(s.tagName==='BR')line=true;continue;}
+     if(space||/^\s/.test(t))apart.add(s);
+     if(line||apart.has(s))newWord.add(s);
+     space=/\s$/.test(t);line=false;
+    }
+    /* And the number of an author stands after a name, not after the words of a sentence: a number on page 1 is a
+       citation when the letters before it are found in the page's prose. Letters only: the extractor drops the
+       superscripts. */
+    const letters=value=>String(value||'').replace(/[^\p{L}]+/gu,'');
+    const said=letters(prose&&prose.said),filed=letters(prose&&prose.filed),named=letters(prose&&prose.named);
     const inSentence=i=>{
-     let before='';
-     for(let j=i-1;j>=0&&letters(before).length<16;j--)before=String(spans[j].textContent||'')+' '+before;
+     // 16 letters are enough. They never take 64 pieces of text, except on a page made to send every number back to its start.
+     let before='',found=0;
+     for(let j=i-1;j>=Math.max(0,i-64)&&found<16;j--){
+      const piece=String(spans[j].textContent||'');
+      before=piece+(newWord.has(spans[j+1])?' ':'')+before;found+=letters(piece).length;
+     }
+     before=FIG.repairLigatures(before); // as the extractor did: some fonts are read as "acƟons"
      const tail=letters(before).slice(-16);
      if(tail.length<4)return false;
-     // Prose found among the front matter has to end in a word of prose here too, or the last author would pass.
-     return said.includes(tail)||(filed.includes(tail)&&(before.match(/\p{L}+/gu)||[]).slice(-2).some(word=>/^\p{Ll}{4,}$/u.test(word)));
+     const [last='',second='']=(before.match(WORDS)||[]).slice(-2).reverse(),inText=said.includes(tail),inNames=named.includes(tail);
+     // What stands in the text and in a list of names too is an author the text names, unless it ends in a word of prose.
+     if(inText&&!apart.has(spans[i])&&(!inNames||isWord(last)))return true;
+     /* Prose found among the front matter has to end in words of prose here too, or the last author would pass. So has
+        the text before a space, and then no word may follow: "(ref. ¹²)", "in our work ¹⁴.", but not "the ¹³C".
+        Where letters have no capitals ("이끼는 자란다.¹") the full stop tells a sentence from a name. */
+     return !inNames&&(inText||filed.includes(tail))&&(isWord(last)||(second.length>3&&isWord(second))||/\p{Lo}\.\s*$/u.test(before))
+      &&!(apart.has(spans[i])&&/^\s*\p{L}/u.test(spans[i+1]?String(spans[i+1].textContent||''):''));
     };
     for(let i=1;i<spans.length;i++){
      const sp=spans[i];
@@ -4168,14 +4193,19 @@
   }
   /* The prose of page n as the extractor read it: `said`, its sentences and captions, and `filed`, what it put
      aside with the names, addresses and dates, where the first lines of an abstract set beside them can end up.
-     Prose is known by its words: in a list of names or an address nearly all of them begin with a capital. */
+     Prose is known by its words: in a list of names or an address nearly all of them begin with a capital. Such a
+     list is `named`, wherever it was: the text names its authors too ("These authors contributed equally: …"). */
   function proseOfPage(structured,n){
-   const paper=structured||{},said=[];
-   const isProse=text=>{const words=text.match(/\p{L}{4,}/gu)||text.match(/\p{L}+/gu)||[];return words.filter(word=>/^\p{Lu}/u.test(word)).length*3<=words.length*2;};
+   const paper=structured||{},said=[],named=[];
+   const isProse=(text,least)=>{const words=(text.match(WORDS)||[]).filter(word=>word.length>=least);return words.filter(word=>/^\p{Lu}/u.test(word)).length*3<words.length*2;};
    const here=rows=>(rows||[]).filter(row=>row&&Number(row.page)+PAGE_BASE===n).map(row=>String(row.text||''));
-   for(const section of paper.sections||[])if(section&&section.kind!=='back')for(const paragraph of section.paragraphs||[])said.push(...here(paragraph.sentences));
-   return {said:[...said,...here(paper.captions)].filter(isProse).join(' '),
-           filed:here(paper.skipped&&paper.skipped.other).flatMap(text=>text.split(/(?<=[.!?])\s+/)).filter(isProse).join(' ')};
+   const proseIn=(texts,least)=>texts.filter(text=>isProse(text,least)||!named.push(text)).join(' ');
+   // The back matter is read too: a list of abbreviations after the abstract makes the extractor file the whole introduction there.
+   for(const section of paper.sections||[])for(const paragraph of section&&section.paragraphs||[])said.push(...here(paragraph.sentences));
+   // The small words count in the text, where a sentence can name an office or two, and not in the front matter: "Université de la Forêt".
+   return {said:proseIn([...said,...here(paper.captions)],1),
+           filed:proseIn(here(paper.skipped&&paper.skipped.other).flatMap(text=>text.split(/(?<=[.!?])\s+/)),4),
+           named:named.join(' ')};
   }
   function drawFigureLinks(session,{force=false}={}){
    const items=allFigItems(session),refs=session.refs||[];

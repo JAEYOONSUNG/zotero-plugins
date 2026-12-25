@@ -2910,7 +2910,8 @@ test('1페이지 저자 소속 위첨자(2,4 / 2,6)에는 참고문헌 점선 �
  f.stop();
 });
 
-/* Page 1 as pdf.js lays it out: [text, left, top, width, height] per span. All of it is made up. */
+/* Page 1 as pdf.js lays it out: [text, left, top, width, height] per span, BR where a line ends. All of it is made up. */
+const BR=null;
 async function firstPage(rows,{sections=[],captions=[],filed=[],pages=1}={}){
  const f=fixture({structured:{title:'A made-up study of moss',abstract:'',sections,captions,
   references:Array.from({length:12},(_,i)=>({page:9,text:`${i+1}. Writer${i+1}, A. et al. Made-up reference number ${i+1}. J. Moss 20${10+i}.`})),
@@ -2921,7 +2922,9 @@ async function firstPage(rows,{sections=[],captions=[],filed=[],pages=1}={}){
   const page=f.viewDoc.querySelector(`.page[data-page-number="${n}"]`);
   page.getBoundingClientRect=()=>({left:0,top:0,right:600,bottom:800,width:600,height:800});
   const layer=f.viewDoc.createElement('div');layer.className='textLayer';
-  for(const [text,left,top,width,height] of rows){
+  for(const row of rows){
+   if(row===BR){layer.appendChild(f.viewDoc.createElement('br'));continue;}
+   const [text,left,top,width,height]=row;
    const span=f.viewDoc.createElement('span');span.textContent=text;
    span.getBoundingClientRect=()=>({left,top,right:left+width,bottom:top+height,width,height});
    layer.appendChild(span);
@@ -2981,10 +2984,102 @@ test('첫 쪽에서 저자 줄이 본문으로, 초록 첫 줄이 저자 쪽으�
  p.end();
 });
 
+const back=(...texts)=>[{heading:'Abbreviations',level:1,page:0,kind:'back',paragraphs:[para(0,...texts)]}];
+// Lays the texts of one line side by side: a number is small and raised, everything else is of the size of the text.
+const line=(top,...texts)=>{let left=60;return texts.map(text=>{const small=/^\s*\d/.test(text),width=Math.max(2,text.length*(small?4:6)),row=[text,left,small?top-2:top,width,small?8:12];left+=width;return row;});};
+
+test('초록 뒤 약어 목록 때문에 첫 쪽 본문이 뒷부분으로 나뉘어도 본문 번호에 링크가 달린다',async()=>{
+ const p=await firstPage([...NAMES,...line(300,'Mosses dry out in summer','4',' and wake with the rain','5,6','.'),...ADDRESSES],
+  {sections:back('MO Moss organ.','Mosses dry out in summer and wake with the rain.')});
+ assert.deepEqual(p.labels(1),['4','5,6']);
+ p.end();
+});
+
+test('하이픈이 든 이름과 소문자가 낀 성 옆의 번호에는 링크가 달리지 않는다',async()=>{
+ const p=await firstPage([...line(100,'Gu-rong Bax','1',', To-ping Tal','2',', Mi-young Lim','3',' & Ina della Fonte','4'),BR,
+  ...line(120,'Ottoline van Bergenfeld','5'),BR,...line(140,'Sol p','ark','6',', Bergthora Bj\u00a8ornsdal','8'),BR,
+  ...line(300,'Mosses dry out in summer','7','.')],
+  {sections:prose('Mosses dry out in summer.'),
+   filed:['Gu-rong Bax, To-ping Tal, Mi-young Lim & Ina della Fonte','Sol park, Bergthora Bj\u00a8ornsdal, Mira Fenwick & Ines Calloway','Received in May from Bergthora Bj\u00a8ornsdal, the mosses were kept dry and cold for many weeks.','Received in May from Ottoline van Bergenfeld, the mosses were kept dry and cold for many weeks.']});
+ assert.deepEqual(p.labels(1),['7']);
+ p.end();
+});
+
+test('저자 이름이 본문 문장 안에 한 번 더 나와도 저자 줄의 번호에는 링크가 달리지 않고, 소속이 섞인 문장과 같은 말로 끝난 본문에는 달린다',async()=>{
+ const p=await firstPage([...NAMES,...line(300,'Mosses dry out in summer','4','.'),...ADDRESSES],
+  {sections:prose('Mosses dry out in summer.','These authors contributed equally to the work on moss: Mira Fenwick, Otto Brandel & Ines Calloway.',
+    'Moss House, Stone Yard, Northtown, Norland, Fern Hall, Old Mill Road, Southtown, Sudland, Reed Barn, Westtown, Vestland where mosses dry out in summer.'),
+   filed:['Mira Fenwick, Otto Brandel & Ines Calloway']});
+ assert.deepEqual(p.labels(1),['4']);
+ p.end();
+});
+
+test('다음 쪽으로 이어지는 문장에 소속 줄이 끼어들어도 앞에 빈칸이 있는 소속 번호에는 링크가 달리지 않는다',async()=>{
+ const p=await firstPage([...line(300,'When mosses dry they fold','3',' and'),BR,
+  ...line(740,'Institute of Moss, Northtown, Norland. ','2','School of Ferns, Southtown, Sudland.',' ','4 ','Fern College, Westtown.')],
+  {sections:prose('When mosses dry they fold and Institute of Moss, Northtown, Norland. School of Ferns, Southtown, Sudland. Fern College, Westtown. their leaves until the rain comes back to the stone wall.')});
+ assert.deepEqual(p.labels(1),['3'],'whether the space is in the text before the number or in a piece of its own');
+ p.end();
+});
+
+test('빈칸 뒤의 번호는 앞이 문장의 낱말이고 뒤에 낱말이 붙지 않을 때만 인용이다',async()=>{
+ const p=await firstPage([...line(300,'Moss was counted by its DNA (ref. ','7','). It grew in our earlier work',' ','8','.'),BR,
+  ...line(320,'We fed it with heavy ','11','B and then'),BR,...line(340,'we asked Ines Calloway ','9','.')],
+  {sections:prose('Moss was counted by its DNA (ref. 7).','It grew in our earlier work.','We fed it with heavy B and then we asked Ines Calloway.')});
+ assert.deepEqual(p.labels(1),['7','8']);
+ p.end();
+});
+
+test('글꼴 탓에 깨진 글자 뒤의 번호에도 링크가 달린다: 추출기가 고친 글자를 화면 글에서도 고친다',async()=>{
+ const p=await firstPage(line(300,'We studied the ac','\u019F','ons of the sun','4','.'),{sections:prose('We studied the actions of the sun.')});
+ assert.deepEqual(p.labels(1),['4']);
+ p.end();
+});
+
+test('첫 쪽 번호 앞의 글자는 열여섯 자를 견준다: 끝 몇 글자가 본문과 같거나 쪽 맨 위 짧은 이름이면 링크가 없다',async()=>{
+ const p=await firstPage([...line(60,'Wu','1'),BR,...line(100,'Otto Steinwallmoss','2'),BR,...line(300,'Wuthering winds bend the old wall moss','3','.')],
+  {sections:prose('Wuthering winds bend the old wall moss.')});
+ assert.deepEqual(p.labels(1),['3']);
+ p.end();
+});
+
+test('저자 쪽으로 나뉜 초록에서도 줄이 바뀌거나 약어로 끝난 문장의 번호에는 링크가 달리고, 소문자가 많은 주소에는 달리지 않는다',async()=>{
+ const p=await firstPage([...line(300,'Every leaf kept a trace of old DNA'),BR,...line(320,'mosses','3',' and of a long life (QoL).','4',' It was counted by hand','5','.'),BR,
+  ...line(740,'Institut de la Mousse, Universit\u00e9 de la For\u00eat verte','6')],
+  {filed:['Institut de la Mousse, Universit\u00e9 de la For\u00eat verte. Every leaf kept a trace of old DNA mosses and of a long life (QoL). It was counted by hand.']});
+ assert.deepEqual(p.labels(1),['3','4','5']);
+ p.end();
+});
+
+test('독일어 문장과 기관 이름이 든 문장의 번호에도 링크가 달린다: 대문자로 시작하는 낱말이 많아도 문장이다',async()=>{
+ const p=await firstPage([...line(300,'Die Moose halten das Wasser viele Wochen in ihren Bl\u00e4ttern','2',' und wachsen auf altem Stein','3','.'),BR,
+  ...line(320,'Moss is a plant by the World Council of Ferns, Northern Office for Research on Moss (NORM)','4','.')],
+  {sections:prose('Die Moose halten das Wasser viele Wochen in ihren Bl\u00e4ttern und wachsen auf altem Stein.','Moss is a plant by the World Council of Ferns, Northern Office for Research on Moss (NORM).')});
+ assert.deepEqual(p.labels(1),['2','3','4']);
+ p.end();
+});
+
+test('점과 번호만 수천 개 든 쪽도 첫 쪽 번호를 찾느라 처음까지 되짚지 않는다',async()=>{
+ const p=await firstPage([]);
+ let reads=0;const layer=p.page.querySelector('.textLayer'),pairs=600;
+ for(let i=0;i<pairs*2;i++){
+  const span=p.f.viewDoc.createElement('span'),small=i%2;span.textContent=small?'1':'.';
+  const text=span.textContent,left=60+(i%40)*6,top=20+(i%700);
+  Object.defineProperty(span,'textContent',{get(){reads++;return text;}});
+  span.getBoundingClientRect=()=>({left,top:small?top-2:top,right:left+5,bottom:top+(small?6:12),width:5,height:small?8:12});
+  layer.appendChild(span);
+ }
+ await p.diag.redrawLinks();
+ assert.ok(reads>pairs,'the page was read');
+ assert.ok(reads<pairs*150,`${reads} reads of ${pairs*2} pieces of text`);
+ p.end();
+});
+
 test('한글 논문의 첫 쪽 본문 번호에도 링크가 달린다: 대문자가 없는 글도 문장이다',async()=>{
  const p=await firstPage([['홍이끼',60,100,40,14],['1',101,98,5,9],
-  ['이끼는 물을 오래 머금는다고 알려져 있다',60,300,220,12],['2,3',281,298,14,8],['.',296,300,3,12]],
-  {sections:prose('이끼는 물을 오래 머금는다고 알려져 있다.')});
- assert.deepEqual(p.labels(1),['2,3']);
+  ['이끼는 물을 오래 머금는다고 알려져 있다',60,300,220,12],['2,3',281,298,14,8],['.',296,300,3,12],
+  ...line(320,'고사리는 그늘진 돌담에서 천천히 자란다.','4',' 비가 오면 다시 푸르러진다.')],
+  {sections:prose('이끼는 물을 오래 머금는다고 알려져 있다.'),filed:['홍이끼 고사리는 그늘진 돌담에서 천천히 자란다. 비가 오면 다시 푸르러진다.']});
+ assert.deepEqual(p.labels(1),['2,3','4'],'also when the extractor put the sentence with the names');
  p.end();
 });

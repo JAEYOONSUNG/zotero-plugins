@@ -16,6 +16,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 APP = Path(os.environ.get("ZOTERO_SMOKE_APP", "/Applications/Zotero.app/Contents/MacOS/zotero"))
 PLUGIN_ID = "style-custom@sungjaeyoon.dev"
+# A new profile opens zotero.org in the default browser even when headless, so nothing started here may open anything outside.
+WALL = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny lsopen)"]
+# A process inside that wall cannot put up its own as well, and dies trying.
+INNER = {f"MOZ_DISABLE_{name}_SANDBOX": "1" for name in ("CONTENT", "GMP", "RDD", "SOCKET_PROCESS", "UTILITY")}
 
 
 def log_summary(text):
@@ -62,7 +66,7 @@ def companion(profile, directory):
         "manifest_version": 2, "name": "Disposable Focus smoke companion", "version": "1.0",
         "applications": {"zotero": {"id": "custom-smoke-companion@local.invalid",
             "update_url": "https://example.invalid/smoke-updates.json",
-            "strict_min_version": "9.0", "strict_max_version": "9.*"}}
+            "strict_min_version": "9.0", "strict_max_version": "10.*"}}
     })
     bootstrap = r"""
 var running = true;
@@ -141,6 +145,7 @@ def launch(temp):
         "extensions.zotero.streaming.enabled": False,
         "extensions.zotero.httpServer.enabled": False,
         "extensions.zotero.firstRun": False,
+        "extensions.zotero.firstRun2": False,
         "extensions.zotero.reportTranslationFailure": False,
         "extensions.zoteroMacWordIntegration.skipInstallation": True,
         "extensions.zoteroOpenOfficeIntegration.skipInstallation": True,
@@ -165,10 +170,10 @@ def launch(temp):
     proc = None
     try:
         proc = subprocess.Popen([
-            str(APP), "--new-instance", "--profile", str(profile), "-datadir", str(data),
+            *WALL, str(APP), "--new-instance", "--profile", str(profile), "-datadir", str(data),
             "--headless", "--marionette", "--remote-allow-system-access",
             "-ZoteroDebugText",
-        ], stdout=log, stderr=subprocess.STDOUT)
+        ], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, **INNER})
         deadline = time.monotonic() + 55
         while time.monotonic() < deadline:
             if proc.poll() is not None:
