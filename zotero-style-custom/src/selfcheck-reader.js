@@ -1019,8 +1019,12 @@
         const problems = [], data = {};
         const group = handle.doc.querySelector('.sc-toolbar-group');
         const buttons = group ? [...group.querySelectorAll('button')] : [];
-        data.buttons = buttons.map(b => ({label: b.getAttribute('aria-label'), hidden: !!b.hidden, pressed: b.getAttribute('aria-pressed')}));
+        data.buttons = buttons.map(b => ({id: b.getAttribute('data-sc-btn') || null, label: b.getAttribute('aria-label'), hidden: !!b.hidden, pressed: b.getAttribute('aria-pressed')}));
         if (buttons.length < 6) problems.push(`the toolbar holds ${buttons.length} of our buttons, not 6`);
+        const btnBy = id => buttons.find(b => b.getAttribute('data-sc-btn') === id);
+        const navIdx = buttons.findIndex(b => b.getAttribute('data-sc-btn') === 'nav');
+        const panelIdx = buttons.findIndex(b => b.getAttribute('data-sc-btn') === 'panel');
+        if (navIdx !== 0 || panelIdx < 0 || navIdx >= panelIdx) problems.push(`toolbar spatial order wrong (nav@${navIdx}, panel@${panelIdx})`);
         // What this Zotero offers for split view, by name, so a missing method is named rather than guessed at.
         const splitNames = o => { const out = new Set(); try { for (let p = o; p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) if (/split/i.test(k)) out.add(k); } catch (ignored) {} return [...out]; };
         const core = reader && reader._internalReader;
@@ -1028,7 +1032,7 @@
         data.coreSplitAPI = splitNames(core);
         const splitType = () => { try { return (core && (core.splitType || (core._state && core._state.splitType))) || null; } catch (ignored) { return null; } };
         data.splitBefore = splitType();
-        const [, , , splitV, splitH, lineNums] = buttons;
+        const splitV = btnBy('splitV') || buttons[1], splitH = btnBy('splitH') || buttons[2], lineNums = btnBy('lineNums') || buttons[3];
         if (splitV && splitV.hidden) problems.push(`the split buttons are hidden: no split method found (reader: ${data.readerSplitAPI.join(',') || 'none'}; core: ${data.coreSplitAPI.join(',') || 'none'})`);
         // Pressed on the user's own reader too, and put back exactly as it was afterwards (the window is hidden while the check runs).
         if (splitV && !splitV.hidden && splitH) {

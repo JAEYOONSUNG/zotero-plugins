@@ -366,7 +366,8 @@
 .sc-ra-sentence[aria-current="true"]{background:var(--sc-soft2);font-weight:650}
 
 /* toolbar buttons beside Zotero's own */
-.sc-ra-toolbar[aria-pressed="true"]{background:var(--fill-quarternary,rgba(0,0,0,0.1))}
+.sc-ra-toolbar{border-radius:6px;transition:background-color .12s ease,color .12s ease}
+.sc-ra-toolbar[aria-pressed="true"]{background:var(--fill-quarternary,rgba(0,0,0,0.1));color:color-mix(in srgb,var(--accent-blue,#4072e5) 74%,var(--fill-primary,currentColor))}
 
 /* long answers: an older answer is folded to a few lines, with a button to unfold it; the fade is the text's own, no bar */
 .sc-ra-messages{position:relative}

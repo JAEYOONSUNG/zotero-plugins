@@ -238,29 +238,63 @@
 
  /* ---- small DOM helpers ------------------------------------------------- */
  const ICONS={
-  play:['M8 5.5v13l10-6.5z'],pause:['M9 6v12','M15 6v12'],prev:['M15 6l-6 6 6 6'],next:['M9 6l6 6-6 6'],
+  play:[{t:'path',d:'M7.75 6.4c0-1.15 1.25-1.85 2.25-1.25l8.85 5.6c.9.57.9 1.93 0 2.5L10 18.85c-1 .6-2.25-.1-2.25-1.25V6.4Z',fill:'currentColor','fill-opacity':'0.14'}],
+  pause:[{t:'rect',x:'6.5',y:'5',width:'3.75',height:'14',rx:'1.6',fill:'currentColor','fill-opacity':'0.16'},{t:'rect',x:'13.75',y:'5',width:'3.75',height:'14',rx:'1.6',fill:'currentColor','fill-opacity':'0.16'}],
+  prev:['M15 6l-6 6 6 6'],next:['M9 6l6 6-6 6'],
   sectionPrev:['M12 6l-6 6 6 6','M19 6l-6 6 6 6'],sectionNext:['M5 6l6 6-6 6','M12 6l6 6-6 6'],
   close:['M6 6l12 12','M18 6L6 18'],copy:['M9 9h11v11H9z','M5 15V5h10'],note:['M6 4h9l3 3v13H6z','M9 12h6','M9 16h6'],
   refresh:['M20 12a8 8 0 1 1-2.3-5.6','M20 4v5h-5'],send:['M4 12l16-8-6 16-3-7z'],stop:['M7 7h10v10H7z'],trash:['M5 7h14','M10 7V5h4v2','M7 7l1 12h8l1-12'],
   headphones:['M4 14v-2a8 8 0 0 1 16 0v2','M4 14h3v5H5a1 1 0 0 1-1-1z','M20 14h-3v5h2a1 1 0 0 0 1-1z'],
   translate:['M4 6h9','M8.5 4v2','M6 6c0 4 3 7 6 8','M12 6c-1 4-4 7-7 8','M13 20l4-9 4 9','M14.5 17h5'],
-  message:['M5 5h14v10H10l-4 4v-4H5z'],list:['M5 7h14','M5 12h14','M5 17h9'],caret:['M7 10l5 5 5-5'],panel:['M4 5h16v14H4z','M15 5v14'],
+  message:['M5 5h14v10H10l-4 4v-4H5z'],list:['M5 7h14','M5 12h14','M5 17h9'],caret:['M7 10l5 5 5-5'],
+  panel:[
+   {t:'path',d:'M13.75 4.75H18.25A2.25 2.25 0 0 1 20.5 7V17A2.25 2.25 0 0 1 18.25 19.25H13.75V4.75Z',fill:'currentColor','fill-opacity':'0.15',stroke:'none'},
+   {t:'rect',x:'2.75',y:'4',width:'18.5',height:'16',rx:'3'},
+   'M13.75 4v16',
+   {t:'path',d:'M17.5 8.8c.22 1.85.85 2.8 2.5 3.2-1.65.4-2.28 1.35-2.5 3.2-.22-1.85-.85-2.8-2.5-3.2 1.65-.4 2.28-1.35 2.5-3.2Z',fill:'currentColor',stroke:'none'}
+  ],
   collapse:['M13 6l6 6-6 6','M6 6l6 6-6 6'],expand:['M11 6l-6 6 6 6','M18 6l-6 6 6 6'],
   noteAdd:['M6 3h8l4 4v14H6z','M14 3v4h4','M12 11v6','M9 14h6'],
   figure:['M4 5h16v14H4z','M8.6 11.1a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2','M4 17l5-4.2 3.2 2.4L15.6 12 20 15.6'],
-  nav:['M4 5h16v14H4z','M9 5v14','M4 10h5','M4 14h5'],
+  nav:[
+   {t:'path',d:'M5.75 4.75H10.25V19.25H5.75A2.25 2.25 0 0 1 3.5 17V7A2.25 2.25 0 0 1 5.75 4.75Z',fill:'currentColor','fill-opacity':'0.15',stroke:'none'},
+   {t:'rect',x:'2.75',y:'4',width:'18.5',height:'16',rx:'3'},
+   'M10.25 4v16','M5.4 8.5h2.2','M5.4 12h2.2','M5.4 15.5h2.2'
+  ],
   expand2:['M15 3h6v6','M9 21H3v-6','M21 3l-7 7','M3 21l7-7'],
   pin:['M12 17v5','M9 4h6l-1 6 3 3v2H7v-2l3-3z'],
-  splitH:['M4 5h16v14H4z','M4 13h16'],
-  splitV:['M4 5h16v14H4z','M12 5v14'],
-  lineNums:['M10 6h10','M10 12h10','M10 18h10','M4 5.5h2','M4 12h2','M4 18.5h2'],
+  splitH:[
+   {t:'rect',x:'2.75',y:'4',width:'18.5',height:'6.7',rx:'2.1',fill:'currentColor','fill-opacity':'0.09'},
+   {t:'rect',x:'2.75',y:'13.3',width:'18.5',height:'6.7',rx:'2.1',fill:'currentColor','fill-opacity':'0.09'}
+  ],
+  splitV:[
+   {t:'rect',x:'2.75',y:'4',width:'7.9',height:'16',rx:'2.2',fill:'currentColor','fill-opacity':'0.09'},
+   {t:'rect',x:'13.35',y:'4',width:'7.9',height:'16',rx:'2.2',fill:'currentColor','fill-opacity':'0.09'}
+  ],
+  lineNums:[
+   {t:'path',d:'M4.75 8.5L3.85 15.5','stroke-width':'1.45'},
+   {t:'path',d:'M7.65 8.5L6.75 15.5','stroke-width':'1.45'},
+   {t:'path',d:'M3.1 10.6h5.4','stroke-width':'1.45'},
+   {t:'path',d:'M2.7 13.4h5.4','stroke-width':'1.45'},
+   'M11 7.5h10','M11 12h10','M11 16.5h7.5'
+  ],
+  lineNumsOff:[
+   {t:'path',d:'M4.75 8.5L3.85 15.5','stroke-width':'1.4','stroke-opacity':'0.28'},
+   {t:'path',d:'M7.65 8.5L6.75 15.5','stroke-width':'1.4','stroke-opacity':'0.28'},
+   {t:'path',d:'M3.1 10.6h5.4','stroke-width':'1.4','stroke-opacity':'0.28'},
+   {t:'path',d:'M2.7 13.4h5.4','stroke-width':'1.4','stroke-opacity':'0.28'},
+   'M2.75 18L8.5 6','M11 7.5h10','M11 12h10','M11 16.5h7.5'
+  ],
   zoomIn:['M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12z','M20 20l-4.2-4.2','M11 8v6','M8 11h6'],
   zoomOut:['M11 5a6 6 0 1 0 0 12 6 6 0 0 0 0-12z','M20 20l-4.2-4.2','M8 11h6']
  };
  function icon(doc,name,size=16){
   const svg=doc.createElementNS(SVG,'svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('width',String(size));svg.setAttribute('height',String(size));
-  svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width','1.8');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');svg.setAttribute('aria-hidden','true');
-  for(const d of ICONS[name]||[]){const p=doc.createElementNS(SVG,'path');p.setAttribute('d',d);svg.appendChild(p);}
+  svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width',size>=18?'1.65':'1.75');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');svg.setAttribute('aria-hidden','true');
+  for(const item of ICONS[name]||[]){
+   if(typeof item==='string'){const p=doc.createElementNS(SVG,'path');p.setAttribute('d',item);svg.appendChild(p);}
+   else{const n=doc.createElementNS(SVG,item.t);for(const[k,v]of Object.entries(item))if(k!=='t')n.setAttribute(k,String(v));svg.appendChild(n);}
+  }
   return svg;
  }
  function el(doc,tag,props={},parent=null){
@@ -1983,7 +2017,7 @@
     `${new Date().toISOString()} ${type} sentence ${state.index+1}/${state.total} · revived=${state.revived} skipped=${state.skipped} · voice=${state.voiceURI||'auto'} engine=${state.engine} rate=${state.rate}`);
   }
   function renderPlayer(session){
-   const ui=session.ui,p=session.player,state=p?p.state():null,playing=state&&state.status==='playing';
+   const ui=session.ui,p=session.player,state=p?p.state():null,playing=!!(state&&state.status==='playing');
    const playBtn=ui.play,f0=session.filters||{captions:false,references:false};
    const label=playing?t('일시정지'):state&&state.status==='paused'?t('이어 읽기'):f0.captions?t('읽기 시작'):t('본문만 읽기');
    playBtn.replaceChildren(icon(session.doc,playing?'pause':'play'));el(session.doc,'span',{'class':'sc-ra-btn-text',text:label},playBtn);
@@ -1991,7 +2025,7 @@
    ui.railPlay.replaceChildren(icon(session.doc,playing?'pause':'play'));ui.railPlay.setAttribute('aria-label',label);ui.railPlay.title=label;
    // The toolbar ▷ doubles as play/pause, so listening does not need the panel open.
    const tb=session.toolbarState&&session.toolbarState.listen;
-   if(tb)try{tb.replaceChildren(icon(tb.ownerDocument,playing?'pause':'play'));tb.setAttribute('aria-label',playing?t('일시정지'):t('본문만 읽기'));tb.title=playing?t('일시정지')+' ('+keyHints().toggle+')':t('본문만 읽기')+' — '+playTip();}catch(_){}
+   if(tb)try{tb.replaceChildren(icon(tb.ownerDocument||session.doc,playing?'pause':'play',18));tb.setAttribute('aria-pressed',String(playing));tb.setAttribute('aria-label',playing?t('일시정지'):t('본문만 읽기'));tb.title=playing?t('일시정지')+' ('+keyHints().toggle+')':t('본문만 읽기')+' — '+playTip();}catch(_){}
    const has=!!state&&state.total>0;
    for(const b of [ui.prev,ui.next,ui.sectionPrev,ui.sectionNext])b.disabled=!has;
    if(state&&state.unit){
@@ -2686,7 +2720,7 @@
   function paintLineNumbersButton(session){
    const b=session.toolbarState&&session.toolbarState.lineNums;if(!b)return;
    const hidden=lineNumsHidden();
-   try{b.setAttribute('aria-pressed',String(hidden));const label=t(hidden?'줄번호 다시 보기':'프리프린트 줄번호 숨기기');b.title=label;b.setAttribute('aria-label',label);}catch(_){}
+   try{b.setAttribute('aria-pressed',String(hidden));b.replaceChildren(icon(b.ownerDocument||session.doc,hidden?'lineNumsOff':'lineNums',18));const label=t(hidden?'줄번호 다시 보기':'프리프린트 줄번호 숨기기');b.title=label;b.setAttribute('aria-label',label);}catch(_){}
   }
   /* ---- Zotero's own split view, one press away: side by side, or one above the other ---- */
   const splitTypeOf=reader=>{try{const c=coreOf(reader);return (c&&(c.splitType||(c._state&&c._state.splitType)))||null;}catch(_){return null;}};
@@ -4810,24 +4844,27 @@
    }
    pruneSoon();
   }
-  /* Toolbar buttons: [0] Paper Assistant panel, [1] play/pause read-aloud, [2] Left Navigator Rail (Figures/Refs/Outline),
-     [3] side-by-side split, [4] top-and-bottom split (Zotero's own split view), [5] hide preprint line numbers. */
+  /* Toolbar buttons in spatial left-to-right order:
+     [0] Left Navigator Rail (Figures/Refs/Outline — opens on the LEFT),
+     [1] side-by-side split, [2] top-and-bottom split (Zotero's own split view), [3] hide preprint line numbers,
+     [4] play/pause read-aloud,
+     [5] Paper Assistant panel (opens on the RIGHT). */
   function mountToolbar({reader,doc,container}){
    if(stopped)return null;
    const state={};
-   const panel=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('논문 도우미 (요약·대화·번역)'),'aria-label':t('논문 도우미 (요약·대화·번역)'),'aria-pressed':'false'},container);
-   panel.appendChild(icon(doc,'panel'));
-   const listen=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-opens':'audio',title:t('본문만 읽기')+' — '+playTip(),'aria-label':t('본문만 읽기')},container);
-   listen.appendChild(icon(doc,'play'));
-   const nav=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('그림·참고문헌 레일'),'aria-label':t('그림·참고문헌 레일'),'aria-pressed':'false'},container);
-   nav.appendChild(icon(doc,'nav'));
+   const nav=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view','data-sc-btn':'nav',title:t('그림·참고문헌 레일'),'aria-label':t('그림·참고문헌 레일'),'aria-pressed':'false'},container);
+   nav.appendChild(icon(doc,'nav',18));
    const splitable=canSplit(reader);
-   const splitV=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('좌우로 나눠 보기'),'aria-label':t('좌우로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
-   splitV.appendChild(icon(doc,'splitV'));
-   const splitH=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('위아래로 나눠 보기'),'aria-label':t('위아래로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
-   splitH.appendChild(icon(doc,'splitH'));
-   const lineNums=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view',title:t('프리프린트 줄번호 숨기기'),'aria-label':t('프리프린트 줄번호 숨기기'),'aria-pressed':String(lineNumsHidden())},container);
-   lineNums.appendChild(icon(doc,'lineNums'));
+   const splitV=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view','data-sc-btn':'splitV',title:t('좌우로 나눠 보기'),'aria-label':t('좌우로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
+   splitV.appendChild(icon(doc,'splitV',18));
+   const splitH=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view','data-sc-btn':'splitH',title:t('위아래로 나눠 보기'),'aria-label':t('위아래로 나눠 보기'),'aria-pressed':'false',hidden:!splitable},container);
+   splitH.appendChild(icon(doc,'splitH',18));
+   const lineNums=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view','data-sc-btn':'lineNums',title:t('프리프린트 줄번호 숨기기'),'aria-label':t('프리프린트 줄번호 숨기기'),'aria-pressed':String(lineNumsHidden())},container);
+   lineNums.appendChild(icon(doc,lineNumsHidden()?'lineNumsOff':'lineNums',18));
+   const listen=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-opens':'audio','data-sc-btn':'listen',title:t('본문만 읽기')+' — '+playTip(),'aria-label':t('본문만 읽기'),'aria-pressed':'false'},container);
+   listen.appendChild(icon(doc,'play',18));
+   const panel=el(doc,'button',{type:'button','class':'toolbar-button sc-ra-toolbar','data-safe':'view','data-sc-btn':'panel',title:t('논문 도우미 (요약·대화·번역)'),'aria-label':t('논문 도우미 (요약·대화·번역)'),'aria-pressed':'false'},container);
+   panel.appendChild(icon(doc,'panel',18));
    state.panel=panel;state.listen=listen;state.nav=nav;state.splitV=splitV;state.splitH=splitH;state.lineNums=lineNums;
    const sessionOf=()=>sessions.get(reader)||createSession(reader);
    panel.addEventListener('click',()=>{const s=sessionOf();if(!s)return;s.toolbarState=state;setOpen(s,!s.open);});
@@ -4847,7 +4884,7 @@
    lineNums.addEventListener('click',()=>{const s=sessionOf();if(s)s.toolbarState=state;setLineNumbersHidden(s,!lineNumsHidden());paintLineNumbersButton(s||{toolbarState:state});});
    paintSplitButtons(state,reader);paintLineNumbersButton({toolbarState:state});
    const s=sessions.get(reader);if(s){s.toolbarState=state;panel.setAttribute('aria-pressed',String(!!s.open));nav.setAttribute('aria-pressed',String(!!s.figOpen));}
-   return {remove(){for(const b of [panel,listen,nav,splitV,splitH,lineNums])b.remove();const cur=sessions.get(reader);if(cur&&cur.toolbarState===state)cur.toolbarState=null;}};
+   return {remove(){for(const b of [nav,splitV,splitH,lineNums,listen,panel])b.remove();const cur=sessions.get(reader);if(cur&&cur.toolbarState===state)cur.toolbarState=null;}};
   }
   function releaseWindow(win){for(const[reader,session]of [...sessions])if(reader._window===win)destroySession(session);}
 

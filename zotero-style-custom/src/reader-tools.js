@@ -414,8 +414,13 @@
     function styleIcon(doc){
       if(typeof doc.createElementNS!=='function')return null;
       const NS='http://www.w3.org/2000/svg',svg=doc.createElementNS(NS,'svg');if(!svg||typeof svg.setAttribute!=='function')return null;
-      for(const[k,v]of [['viewBox','0 0 24 24'],['width','16'],['height','16'],['fill','none'],['stroke','currentColor'],['stroke-width','1.8'],['stroke-linecap','round'],['stroke-linejoin','round'],['aria-hidden','true']])svg.setAttribute(k,v);
-      for(const d of ['M12 4a8 8 0 1 0 0 16c1.2 0 1.6-.8 1.2-1.6-.5-1 .1-2.4 1.6-2.4H17a3 3 0 0 0 3-3c0-5-3.6-9-8-9z','M7.5 11.5h.01','M10 7.5h.01','M14.5 7.5h.01']){const path=doc.createElementNS(NS,'path');path.setAttribute('d',d);svg.appendChild(path);}
+      for(const[k,v]of [['viewBox','0 0 24 24'],['width','18'],['height','18'],['fill','none'],['stroke','currentColor'],['stroke-width','1.65'],['stroke-linecap','round'],['stroke-linejoin','round'],['aria-hidden','true']])svg.setAttribute(k,v);
+      const body=doc.createElementNS(NS,'path');
+      body.setAttribute('d','M12 3.5a8.5 8.5 0 1 0 0 17c1.15 0 1.75-.75 1.35-1.65-.4-.95.15-2.1 1.45-2.1H17a3.5 3.5 0 0 0 3.5-3.5c0-5.4-3.85-9.75-8.5-9.75Z');
+      body.setAttribute('fill','currentColor');body.setAttribute('fill-opacity','0.09');svg.appendChild(body);
+      for(const[cx,cy]of [['7.5','11.5'],['9.8','7.8'],['14.2','7.8'],['16.5','11.2']]){
+        const dot=doc.createElementNS(NS,'circle');dot.setAttribute('cx',cx);dot.setAttribute('cy',cy);dot.setAttribute('r','1.2');dot.setAttribute('fill','currentColor');dot.setAttribute('stroke','none');svg.appendChild(dot);
+      }
       return svg;
     }
     /* "여기서부터 듣기" in the reader's own text-selection popup: the reader panel starts at the selected sentence. */

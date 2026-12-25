@@ -105,39 +105,45 @@ function fixture({prefs={},settings={},structured=paper(),withSpeech=true,voices
  const sessionOf=()=>service.sessions()[0];
  const fire=async()=>{const fns=[...held.values()];held.clear();for(const fn of fns)await fn();await settle();};
  return {copied,core,win,doc,viewDoc,reader,synth,navs,fileIO,Z,runtime,service,toolbar,container,press,byText,panel,sync,requests,aiReplies,http,remarks,memoCalls,notes,readings,allSettings,allPrefs,sessionOf,folder,fire,held,
-  open:async()=>{await sync();press(container.querySelector('button[data-safe="view"]'));await settle();},
+  open:async()=>{await sync();press(container.querySelector('button[data-sc-btn="panel"]'));await settle();},
   stop(){service.stop();}};
 }
 
-test('the toolbar gets panel, listen and navigator buttons; opening moves the reader over and closing puts it back',async()=>{
+test('the toolbar gets nav, split, line-number, listen and panel buttons in left-to-right spatial order; opening moves the reader over and closing puts it back',async()=>{
  const f=fixture();await f.sync();
  const buttons=[...f.container.querySelectorAll('button')];
  assert.equal(buttons.length,6);
- assert.equal(buttons[0].getAttribute('data-safe'),'view');
- assert.equal(buttons[1].getAttribute('data-opens'),'audio','the ▶ button says it plays audio');
- assert.equal(buttons[2].getAttribute('data-safe'),'view','the navigator rail button is view-only');
- for(const b of buttons.slice(3))assert.equal(b.getAttribute('data-safe'),'view','split and line-number buttons only change the view');
+ assert.deepEqual(buttons.map(b=>b.getAttribute('data-sc-btn')),['nav','splitV','splitH','lineNums','listen','panel'],'left-opening nav is leftmost and right-opening panel is rightmost');
+ for(const b of buttons){const svg=b.querySelector('svg');assert.ok(svg,'toolbar button has an SVG icon');assert.equal(svg.getAttribute('width'),'18');}
+ assert.equal(buttons[0].getAttribute('data-safe'),'view','the navigator rail button is view-only');
+ for(const b of buttons.slice(1,4))assert.equal(b.getAttribute('data-safe'),'view','split and line-number buttons only change the view');
+ assert.equal(buttons[4].getAttribute('data-opens'),'audio','the ▶ button says it plays audio');
+ assert.equal(buttons[4].getAttribute('aria-pressed'),'false','listen starts unpressed as a boolean string');
+ assert.equal(buttons[5].getAttribute('data-safe'),'view','the right panel button is view-only');
  assert.equal(f.panel().hidden,true);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'');
- f.press(buttons[0]);await settle();
+ f.press(buttons[5]);await settle();
  assert.equal(f.panel().hidden,false);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'372px');
- assert.equal(buttons[0].getAttribute('aria-pressed'),'true');
+ assert.equal(buttons[5].getAttribute('aria-pressed'),'true');
  f.press(f.byText('Close panel'));await settle();
  assert.equal(f.panel().hidden,true);assert.equal(f.doc.querySelector('#split-view').style.getPropertyValue('inset-inline-end'),'');
- f.press(buttons[2]);await settle(20);
+ f.press(buttons[0]);await settle(20);
  assert.equal(f.doc.querySelector('.sc-fig').hidden,false,'toolbar navigator button opens left rail directly');
- assert.equal(buttons[2].getAttribute('aria-pressed'),'true');
- f.press(buttons[2]);await settle(20);
+ assert.equal(buttons[0].getAttribute('aria-pressed'),'true');
+ f.press(buttons[0]);await settle(20);
  assert.equal(f.doc.querySelector('.sc-fig').hidden,true);
- // Hide preprint line numbers: a remembered view toggle.
- const ln=buttons[5];
+ // Hide preprint line numbers: a remembered view toggle that swaps to the slashed icon when active.
+ const ln=buttons[3];
  assert.equal(ln.getAttribute('aria-pressed'),'false');
+ const pathsBefore=ln.querySelectorAll('svg path').length;
  f.press(ln);await settle(10);
  assert.equal(ln.getAttribute('aria-pressed'),'true');
  assert.equal(f.runtime.cache.readerAssist.lineNums,'hide');
  assert.equal(ln.getAttribute('aria-label'),'Show line numbers again');
+ assert.equal(ln.querySelectorAll('svg path').length,pathsBefore+1,'active state draws the diagonal slash across the margin hash');
  f.press(ln);await settle(10);
  assert.equal(ln.getAttribute('aria-pressed'),'false');
  assert.equal(f.runtime.cache.readerAssist.lineNums,'show');
+ assert.equal(ln.querySelectorAll('svg path').length,pathsBefore);
  f.toolbar.remove();assert.equal(f.container.querySelectorAll('button').length,0);
  f.stop();assert.equal(f.panel(),null);
 });
@@ -452,7 +458,7 @@ test('pressing a row goes to its page; "다시 번역" asks again for that parag
 
 test('listening: the toolbar ▶ speaks from the page on screen without opening the panel, follows along on the page and in the list, and credits the listening',async()=>{
  const f=fixture();await f.sync();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);
  assert.equal(f.panel().hidden,true,'listening does not need the panel: the toolbar ▶ is play/pause');
  assert.deepEqual(f.synth.log.filter(l=>l[0]==='speak').map(l=>l[1]),['Libraries were screened by compartmentalised self-replication.'],'from the page on screen (page 3), body only');
  f.synth.begin();await settle();
@@ -480,7 +486,7 @@ test('a sentence off screen is scrolled into view directly, not through reader.n
  const scrolled=[];f.viewDoc.defaultView.Element.prototype.scrollIntoView=function(o){scrolled.push([this.parentNode.getAttribute('data-page-number'),o&&o.block]);};
  const rect=f.viewDoc.defaultView.Element.prototype.getBoundingClientRect;
  f.viewDoc.defaultView.Element.prototype.getBoundingClientRect=function(){return this.parentNode&&this.parentNode.getAttribute&&this.parentNode.getAttribute('data-page-number')==='4'?{top:2000,bottom:2012,left:0,right:10,width:10,height:12}:rect.call(this);};
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);
  f.synth.begin();f.synth.finish();f.synth.begin();f.synth.finish();f.synth.begin();await settle();     // Methods x2, then Results (page 4)
  assert.deepEqual(scrolled,[['4','nearest']]);
  assert.equal(f.navs.length,0,'navigate is kept for explicit jumps');
@@ -736,11 +742,11 @@ test('only one of our players speaks at a time across readers',async()=>{
  const f=fixture();await f.sync();
  const other=secondReader(f);f.service.sync(f.win,[f.reader,other],'t1');await settle(10);
  const [a,b]=f.service.sessions();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);f.synth.begin();await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);f.synth.begin();await settle();
  assert.equal(a.player.state().status,'playing');
  const otherToolbar=parseHTML('<html><body><span></span></body></html>').document;const span=otherToolbar.querySelector('span');
  f.service.mountToolbar({reader:other,doc:otherToolbar,container:span});
- span.querySelectorAll('button')[1].dispatchEvent(new otherToolbar.defaultView.Event('click'));await settle(20);
+ span.querySelector('button[data-sc-btn="listen"]').dispatchEvent(new otherToolbar.defaultView.Event('click'));await settle(20);
  b.player&&b.player.state().status==='playing'||f.synth.begin();await settle();
  assert.equal(a.player.state().status,'paused','starting the other reader paused this one');
  f.stop();
@@ -749,7 +755,7 @@ test('only one of our players speaks at a time across readers',async()=>{
 test('a reader closed while the text is still loading starts nothing when the text arrives',async()=>{
  const f=fixture();await f.sync();
  let release;const read=f.fileIO.readUTF8;f.fileIO.readUTF8=p=>/struct/.test(p)?new Promise(r=>{release=()=>r(read(p));}):read(p);
- f.press(f.container.querySelectorAll('button')[1]);await settle(10);
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(10);
  f.service.sync(f.win,[],'t1');await settle(5);          // the reader tab closes
  release();await settle(30);
  assert.deepEqual(f.synth.log.filter(l=>l[0]==='speak'),[]);
@@ -913,7 +919,7 @@ test('the panel takes its own column: the PDF view ends where it begins, folds t
 test('the remembered tab is drawn as soon as the panel opens, even if the toolbar button died', async()=>{
  const f=fixture({runtimeState:{readerAssist:{tab:'listen'}}});await f.sync();
  f.sessionOf().toolbarState={panel:{setAttribute(){throw new Error("can't access dead object");}}};
- f.press(f.container.querySelector('button[data-safe="view"]'));await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="panel"]'));await settle();
  assert.equal(f.panel().querySelector('[data-tab="listen"]').getAttribute('aria-selected'),'true');
  assert.equal(f.panel().querySelector('[data-pane="listen"]').hidden,false);
  f.stop();
@@ -925,7 +931,7 @@ test('a re-render (zoom, rotation) that empties the page gets the highlight back
  let viewport={width:1224,height:1584,transform:[2,0,0,-2,0,1584]};
  f.reader._internalReader._primaryView._iframeWindow.PDFViewerApplication={eventBus:bus,pdfViewer:{getPageView:()=>({viewport})}};
  await f.sync();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);f.synth.begin();await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);f.synth.begin();await settle();
  const page=f.viewDoc.querySelector('.page[data-page-number="3"]');
  assert.equal(page.querySelectorAll('[data-sc-ra-hl]').length,1);
  for(const m of [...page.querySelectorAll('[data-sc-ra-hl]')])m.remove();          // PDFPageView.reset
@@ -948,7 +954,7 @@ test('a sentence on a page the viewer has not built takes the reader there, and 
  await f.sync();
  // The page the voice is about to read is not in the viewer document at all.
  const page=f.viewDoc.querySelector('.page[data-page-number="3"]');page.remove();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);f.synth.begin();await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);f.synth.begin();await settle();
  assert.equal(f.viewDoc.querySelectorAll('[data-sc-ra-hl]').length,0,'nothing to draw on');
  assert.equal(f.navs.at(-1)&&f.navs.at(-1).pageIndex,2,'so the reader is sent to that page to build it');
  const before=f.navs.length;
@@ -964,7 +970,7 @@ test('a sentence on a page the viewer has not built takes the reader there, and 
 
 test('a render that empties the page without telling anyone still gets the mark back',async()=>{
  const f=fixture();await f.sync();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);f.synth.begin();await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);f.synth.begin();await settle();
  const page=f.viewDoc.querySelector('.page[data-page-number="3"]');
  assert.equal(page.querySelectorAll('[data-sc-ra-hl]').length,1);
  // PDFPageView.reset(), with no event bus to tell chrome about it.
@@ -1047,7 +1053,7 @@ test('Tab moves through the panel with Zotero\'s FocusManager: visible groups ca
 test('Stop during the chat\'s text extraction: no AI request is sent afterwards',async()=>{
  const f=fixture();await f.sync();
  let release;const read=f.fileIO.readUTF8;f.fileIO.readUTF8=p=>/struct/.test(p)?new Promise(r=>{release=()=>r(read(p));}):read(p);
- f.press(f.container.querySelector('button[data-safe="view"]'));await settle(10);
+ f.press(f.container.querySelector('button[data-sc-btn="panel"]'));await settle(10);
  typeText(f,'Anything?');f.press(f.byText('Send'));await settle(5);
  assert.equal(f.byText('Stop').hidden,false,'Stop shows at once');
  f.press(f.byText('Stop'));await settle(5);
@@ -1614,7 +1620,7 @@ test('the probe and the live check never touch a cache file\'s time, and audio t
  const handle=g.service.diagnose(g.reader,{fresh:false});await handle.ready();await settle(10);
  assert.deepEqual(t2,[],'the live check on the user\'s reader');handle.release();g.stop();
  // already playing before the probe
- const h=fixture();await h.sync();h.press(h.container.querySelectorAll('button')[1]);await settle(20);h.synth.begin();await settle();
+ const h=fixture();await h.sync();h.press(h.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);h.synth.begin();await settle();
  assert.equal(h.sessionOf().player.state().status,'playing');
  const again=await h.service.probe(h.reader);
  assert.doesNotMatch(again.problems.join(' '),/probe started audio/);
@@ -1868,7 +1874,7 @@ test('the first ▶ says what it is doing: reading the text page by page, then g
  s.extracting={i:3,n:12};s.onProgress();
  assert.equal(progress.textContent,'Reading the text… page 3/12');
  s.extracting=null;
- const listen=f.container.querySelectorAll('button')[1];
+ const listen=f.container.querySelector('button[data-sc-btn="listen"]');
  f.press(listen);f.press(listen);await settle(20);
  assert.deepEqual(spoken(f),['Libraries were screened by compartmentalised self-replication.'],'one start');
  f.synth.begin();await settle();
@@ -1926,7 +1932,7 @@ test('translating through the local bridge counts against the Mac\'s Claude/Chat
 /* ---- what the listener hears (round 3) ---- */
 test('with headings on (the default), each section begins with its heading, said once as its own utterance',async()=>{
  const f=fixture({settings:{readAloudHeadings:true}});await f.sync();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);
  assert.deepEqual(f.synth.log.filter(l=>l[0]==='speak').map(l=>l[1]),['Methods.','Libraries were screened by compartmentalised self-replication.'],'the heading, then the sentence');
  f.synth.begin();await settle();
  assert.equal(f.sessionOf().player.state().index,f.sessionOf().player.units().findIndex(u=>/^Libraries/.test(u.text)),'the heading highlights its first sentence');
@@ -2167,7 +2173,7 @@ test('the reader\'s language menu offers Automatic, naming what it resolves to, 
    part of a sentence past the clock's reach is listening credit. */
 test('listening credit stops where the reading clock\'s idle window ends, so the same seconds are never counted twice',async()=>{
  const f=fixture({settings:{idleSeconds:60,recordReading:true}});await f.sync();
- f.press(f.container.querySelectorAll('button')[1]);await settle(20);f.synth.begin();await settle();
+ f.press(f.container.querySelector('button[data-sc-btn="listen"]'));await settle(20);f.synth.begin();await settle();
  await new Promise(r=>setTimeout(r,20));f.sessionOf().lastActivity=Date.now()-10000;f.synth.finish();f.synth.begin();await settle();
  assert.equal(f.readings.length,0,'touched 10 s ago: the clock still counts these seconds');
  f.allSettings.recordReading=false;
@@ -2485,8 +2491,8 @@ test('왼쪽 내비게이터 레일(그림·표/참고문헌/목차), 분할 고
  f.doc.body.appendChild(sidebar);
  await f.sync();
 
- // Open Left Navigator Rail directly from toolbar button [2]
- const navBtn=f.container.querySelectorAll('button')[2];
+ // Open Left Navigator Rail directly from leftmost toolbar button
+ const navBtn=f.container.querySelector('button[data-sc-btn="nav"]');
  f.press(navBtn);await settle(30);
  const rail=f.doc.querySelector('.sc-fig');
  assert.equal(rail.hidden,false);
@@ -2788,7 +2794,7 @@ test('20회 개선 검증: PDF iframe 안에서도 ESC 계층 닫기, Shift+클�
  assert.equal(f.doc.querySelector('.sc-pin').hidden,false);
 
  // Layered Escape stack: open Rail + search + Citation Popover + Pin + Lightbox -> each Escape peels one layer
- f.press(f.container.querySelectorAll('button')[2]);await settle(15);
+ f.press(f.container.querySelector('button[data-sc-btn="nav"]'));await settle(15);
  s.fig.search.value='MANTIS';
  s.citePop.hidden=false;
  sendKey(f.viewDoc,'Escape');assert.equal(lb.hidden,true,'1st Esc closes Lightbox');
@@ -2799,7 +2805,7 @@ test('20회 개선 검증: PDF iframe 안에서도 ESC 계층 닫기, Shift+클�
  sendKey(f.viewDoc,'Escape');assert.equal(s.figOpen,false,'5th Esc closes Left Rail');
 
  // Pin Drawer prev/next + per-pin zoom + Return-to-page bar + DOI link in Citation Popover
- f.press(f.container.querySelectorAll('button')[2]);await settle(15);
+ f.press(f.container.querySelector('button[data-sc-btn="nav"]'));await settle(15);
  const goPageBtn=[...f.doc.querySelectorAll('.sc-fig-active-actions button')].at(-1);
  f.press(goPageBtn);await settle(10);
  assert.equal(s.fig.returnBar.hidden,false,'jumping to a figure page shows return-to-reading-page bar');
@@ -2844,7 +2850,7 @@ test('레전드 제목과 패널 라벨((A)/(B)/a,/b,)만 안전하게 <strong>�
  const s=f.sessionOf();
  await s.figuresPromise;
  // Open Navigator Rail
- f.press(f.container.querySelectorAll('button')[2]);
+ f.press(f.container.querySelector('button[data-sc-btn="nav"]'));
  await settle(30);
  const assertCapDom=(node,where)=>{
   assert.ok(node,`${where} exists`);
