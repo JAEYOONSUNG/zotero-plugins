@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* English for the Korean this app is written in. The Korean sentence is the key — see i18n.js for
    why — so a line with no entry here still reads correctly in Korean rather than as a blank.
 
@@ -172,6 +172,8 @@ export default {
   '본문을 가져오는 중…': 'Fetching the text…',
   '본문 색인이 없어 초록을 읽습니다': 'There is no indexed text, so the abstract is read',
   '신호가 없어 초록만 읽습니다': 'No signal, so only the abstract is read',
+  '본문을 가져오지 못했습니다': 'The text could not be fetched',
+  '신호가 느려 아직 받지 못했습니다. 계속 기다리는 중입니다.': 'The signal is slow and it has not come yet. Still waiting for it.',
   '신호가 없어 본문을 가져오지 못했습니다': 'No signal, so the text could not be fetched',
   '신호가 없습니다.': 'There is no signal.',
   '신호가 없습니다. 이 PDF는 아직 이 폰에 저장되지 않았습니다.':
@@ -183,6 +185,30 @@ export default {
   'PDF 보기': 'Open the PDF',
   'PDF를 찾는 중…': 'Looking for the PDF…',
   'PDF를 열지 못했습니다': 'The PDF would not open',
+  '내려받는 중…': 'Downloading…',
+  '찾는 중': 'Looking for it',
+  '이 문헌에는 PDF 첨부가 없습니다.': 'This item has no PDF attached.',
+  '이 첨부는 파일이 아니라 링크입니다.': 'This attachment is a link, not a file.',
+  '이 첨부의 파일 위치를 알 수 없습니다.': 'Can’t find where this attachment’s file is.',
+  'Zotero에서 파일을 가져올 수 없습니다.': 'The file cannot be fetched from Zotero.',
+  '받은 파일이 비어 있습니다.': 'The file that came is empty.',
+  '이 PDF는 클라우드 폴더에 있습니다. Dropbox 또는 Google Drive를 연결해 주세요.':
+    'This PDF is in a cloud folder. Connect Dropbox or Google Drive.',
+  '이 PDF는 Google Drive 폴더에 있습니다. Google Drive를 연결해 주세요.':
+    'This PDF is in a Google Drive folder. Connect Google Drive.',
+  'Dropbox에 이 파일이 없습니다. 맥에서 Dropbox 동기화가 끝났는지 확인하세요.':
+    'Dropbox does not have this file. See whether Dropbox has finished syncing on the Mac.',
+  'Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.':
+    'Google Drive does not have this file. See whether the folder path is right and syncing has finished.',
+  'Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.': 'The Dropbox connection has expired. Connect it again.',
+  'Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.': 'Sign in to Google Drive again.',
+  'Dropbox가 연결되어 있지 않습니다.': 'Dropbox is not connected.',
+  'Dropbox 앱 키가 없습니다.': 'There is no Dropbox app key.',
+  'Google Drive Client ID가 없습니다.': 'There is no Google Drive client ID.',
+  'Google Drive 응답을 읽지 못했습니다.': 'Couldn’t read the reply from Google Drive.',
+  '이 폰에서 시작한 연결이 아닙니다. 다시 눌러 주세요.': 'That connection wasn’t started on this phone. Press it again.',
+  '이 폰에서 시작한 Google Drive 연결이 아닙니다. 다시 눌러 주세요.':
+    'That Google Drive connection wasn’t started on this phone. Press it again.',
   '아직 PDF가 열리지 않았습니다': 'No PDF is open yet',
   '본문에서 찾기': 'Find in the text',
   '이 논문에서 찾기': 'Find in this paper',
@@ -349,8 +375,8 @@ export default {
     'Zotero already had a saved translation, so it is shown here and not written over',
   '본 논문의 본문을 받지 못해 이 폰에 있는 다른 파일의 본문을 읽습니다 · {0}':
     'The paper’s own text could not be fetched, so another file on this phone is read · {0}',
-  'Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 지금 번역으로 바꿉니다':
-    'Zotero has another translation note. Press again to replace it with this one',
+  'Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 그 노트에 지금 번역을 더합니다':
+    'Zotero has another translation note. Press again to add this translation to it',
   'Zotero에 다른 번역 노트가 있어 저장하지 않았습니다': 'Not saved: Zotero has another translation note',
   '언어': 'Language',
   '한국어': '한국어',
@@ -412,6 +438,9 @@ export default {
 
   /* ---- what is said when something is missing, waiting, or has gone wrong ---- */
   '오프라인': 'Offline',
+  '서버가 바빠 {0}초 기다립니다…': 'The server is busy; waiting {0} s…',
+  '신호를 기다리는 중…': 'Waiting for a signal…',
+  'Zotero 서버가 계속 바쁩니다. 조금 뒤에 다시 시도하세요.': 'Zotero is still busy. Try again in a little while.',
   '여는 중…': 'Opening…',
   '확인 중…': 'Checking…',
   '처음 받는 중…': 'Fetching it for the first time…',
@@ -435,18 +464,27 @@ export default {
   '신호가 없어 저장해 두었습니다. 연결되면 보냅니다':
     'No signal, so it is held on this phone and sent when there is',
   '찾는 논문이 없습니다.': 'No paper matches.',
+  '아직 받은 논문이 없습니다.': 'No papers yet.',
   '본문 색인이 없습니다': 'There is no indexed text',
   '이 논문은 읽어 줄 수 없습니다.': 'This paper cannot be read aloud.',
+  '본문 색인이 없어 읽어 줄 수 없습니다. 맥에서 PDF를 한 번 열고 동기화하세요.':
+    'There is no indexed text to read aloud. Open the PDF once on the Mac and sync.',
+  'Zotero가 이 PDF의 본문을 아직 색인하지 않았습니다. 맥에서 PDF를 한 번 열고 동기화한 뒤 다시 시도하세요.':
+    'Zotero has not indexed this PDF yet. Open it once on the Mac, sync, and try again.',
+  '색인된 본문이 비어 있습니다.': 'The indexed text is empty.',
+  '이 논문을 찾을 수 없습니다.': 'Couldn’t find this paper.',
   '아직 안 봄': 'Not opened yet',
   '최신': 'Up to date',
   '해제': 'Clear',
   '접기': 'Fold',
   '처음부터': 'From the start',
+  '구간 없음': 'No sections',
   '일시정지': 'Pause',
   '본문 이어 듣기': 'Carry on with the body',
   'DOI 열기': 'Open the DOI',
   '운전 모드 · 화면 아무 데나 눌러 멈춤, 끝나면 다음 논문':
     'Driving · press anywhere to stop, the next paper follows',
+  '운전 모드를 껐습니다': 'Driving mode is off',
 
   /* ---- the first screen, whose sentences are split around a link ---- */
   '홈 화면 앱은 Safari와 저장 공간이 따로입니다. Safari에서 이미 연결하셨어도 여기서 키를 한 번 더 넣어야 합니다.':
@@ -686,9 +724,12 @@ export default {
   '명조': 'Serif',
   'PDF를 받지 못했습니다': 'Could not download PDF',
   '아래로': 'Bottom',
+  '위로': 'Top',
   '책갈피': 'Bookmark',
   '명조체': 'Serif font',
   '줄간격 · 보통': 'Line spacing · Normal',
+  '좁게': 'Tight', '보통': 'Normal', '넓게': 'Wide',
+  '작게': 'Small', '크게': 'Large', '더 크게': 'Larger',
   '여백 줄이기': 'Trim margins',
   '폭 맞춤': 'Fit width',
   '읽기 완료': 'Mark done',
@@ -703,6 +744,7 @@ export default {
   '쪽 번호': 'Page number',
   '{0} 해제': 'Remove {0}',
   '이미 모두 반영되어 있습니다': 'Already applied to all selected papers',
+  '이미 보낸 변경입니다': 'This change has already been sent',
   '일부 항목을 저장하지 못했습니다': 'Some items could not be saved',
   '{0}편을 저장해 두었습니다. 연결되면 보냅니다': 'Saved {0} papers offline; will sync when back online',
   '최근 본 논문': 'Recently viewed papers',
@@ -714,6 +756,7 @@ export default {
   '해당 주석이 없습니다.': 'No matching annotations.',
   '{0}곳': '{0} hits',
   '{0}점': '{0} stars',
+  '별점을 지웠습니다': 'Rating cleared',
   '완료 표시를 지웠습니다': 'Cleared done status',
   '켜기': 'On',
   '도구 막대 위로': 'Move toolbar up',

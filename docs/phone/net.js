@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* Talking to Zotero over a phone's signal.
 
    Three things go wrong on a train that never go wrong on a desk: the server asks to be left
@@ -42,7 +42,7 @@ export async function withRetry(run, {
 } = {}) {
   let last = null;
   for (let attempt = 0; attempt < tries; attempt++) {
-    if (attempt) { const ms = waitFor(last, attempt - 1, rest); onWait(ms, attempt); await sleep(ms); }
+    if (attempt) { const ms = waitFor(last, attempt - 1, rest); onWait(ms, attempt, last); await sleep(ms); }
     try {
       const response = await run(attempt);
       if (!RETRYABLE.has(response.status) || attempt === tries - 1) return response;
@@ -93,20 +93,18 @@ export function queueKey(write) { return `${write.kind}:${write.key}`; }
    drawn on a page: two highlights on one paper are two highlights, not one that won. */
 export const EACH_ITS_OWN = new Set(['note', 'mark', 'tagAdd', 'tagRemove', 'colAdd', 'colRemove', 'noteDelete']);
 const OPPOSITE_KIND = {tagAdd: 'tagRemove', tagRemove: 'tagAdd', colAdd: 'colRemove', colRemove: 'colAdd'};
+const alike = (write, held, kind) => held.kind === kind && held.key === write.key && held.value === write.value;
+/* Whether a change is the very opposite of one that waits. */
+export const undoes = (write, held) => alike(write, held, OPPOSITE_KIND[write.kind]);
 export function mergeQueue(queue, write) {
   let out = queue.filter(held => EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
   if (write.kind === 'noteDelete') {
     out = out.filter(held => !((held.kind === 'noteEdit' || held.kind === 'noteDelete') && held.key === write.key));
   }
-  const opp = OPPOSITE_KIND[write.kind];
-  if (opp) {
-    // Drop identical duplicate and cancel an earlier opposite write on the same item+value.
-    out = out.filter(held => !(held.kind === write.kind && held.key === write.key && held.value === write.value));
-    const oppIdx = out.findIndex(held => held.kind === opp && held.key === write.key && held.value === write.value);
-    if (oppIdx >= 0) {
-      out.splice(oppIdx, 1);
-      return out;
-    }
+  if (OPPOSITE_KIND[write.kind]) {
+    /* In place of the same thing asked for before, and of its opposite. The two do not cancel out: the one that
+       waits may have gone in, with only its answer lost, and then nothing would take it back. */
+    out = out.filter(held => !(undoes(write, held) || alike(write, held, write.kind)));
   }
   out.push(write);
   return out;

@@ -21,7 +21,7 @@ import {createPlayer, speechEngine, bakedVoice, pickVoice, paperLanguage, sectio
 import {fileSource, createDropbox, createGoogleDrive, returningCode, returningGoogle, paperFile,
         DEFAULT_BASE, DEFAULT_GDRIVE_BASE,
         bakedAudio, bakedMarks, bakedIndex, bakedPaths, keepBaked, libraryFacts, flagOf, bandOf,
-        inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY} from './files.js';
+        inkFor, markOf, MARKS, AUDIO_BASE, AUDIO_KEY, wholeOf} from './files.js';
 import {createViewer, markPlace, fingerGap, isDoubleTap} from './pdfview.js';
 import {COLOURS, DEFAULT_COLOUR, KINDS, INK_WIDTHS, DEFAULT_INK_WIDTH, isColour,
         annotationBody, inkAnnotationBody, asItem, markText} from './marks.js';
@@ -29,15 +29,15 @@ import {extractPaperGuide, buildArticle, tokenizeParagraph, stepTo, shortFigLabe
         extractAffiliationsFromText, parseOpenAlexAffiliations, parseCrossrefAffiliations, majorSectionsOf, repairLigatures,
         cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata} from './figures.js';
 import {filterRows, sortRows, usefulTags, familyOf, SORTS, defaultSortDir, groupOf, railLabel, fold, words, highlightWords} from './list.js';
-import {withRetry, isOffline, mergeQueue, queueKey, EACH_ITS_OWN,
+import {withRetry, isOffline, mergeQueue, queueKey, EACH_ITS_OWN, undoes,
         isRefused, needsKey, shouldHold, noSignal, wasNotMade} from './net.js';
-import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText,
-        providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
+import {detectTargetLang, hashBlockText, parseNotePairs, matchSavedTranslation, translateText, languageOf, ofLanguage,
+        addToNote, buildTranslationNoteHtml, providerOfKey, nextSplitLayout, normalizeSplitLayout} from './translate.js';
 
 const API = 'https://api.zotero.org';
 /* Which build of the app this is. It is the name the service worker keeps its copy of the shell
    under, so the two cannot drift: a test holds them to each other. */
-export const BUILD = 'nonmun-v57';
+export const BUILD = 'nonmun-v58';
 const KEYS = {user: 'np.user', key: 'np.key', ver: 'np.version', scope: 'np.scope',
               rate: 'np.rate', voice: 'np.voice.', at: 'np.at.', bakedAt: 'np.baked.at.', sort: 'np.sort', sortDir: 'np.sort.dir',
               bakedOnly: 'np.baked.only', bakedKeys: 'np.baked.keys', page: 'np.page.',
@@ -88,9 +88,10 @@ export const toastFor = text => Math.min(12_000, Math.max(TOAST, String(text).le
 function haptic(ms = 10) {
   try { if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') navigator.vibrate(ms); } catch (_) {}
 }
-function toast(text, {undo = null} = {}) {
+function toast(text, {undo = null, brief = false} = {}) {
   const node = $('toast');
   node.textContent = '';
+  node.classList.toggle('brief', brief);          // the name of a paper, which is on the screen as well: two lines of it are enough
   el('span', {text}, node);
   if (undo) {
     haptic(10);
@@ -391,6 +392,39 @@ async function comingIn(file) {
   filesIn++;
   try { return await file; } finally { filesIn--; }
 }
+/* Calls `late` when nothing has been heard for so long (GONE): `heard` is for each time something is, `stop` for the
+   end of it. */
+function patience(late) {
+  let clock = 0;
+  const wait = () => { clock = setTimeout(() => { clock = 0; late(); }, GONE); };
+  wait();
+  return {heard: () => { if (clock) { clearTimeout(clock); wait(); } }, stop: () => { clearTimeout(clock); clock = 0; }};
+}
+/* What is on its way to this phone, by its name. Asked for again, at a press or by another screen, it is not begun again
+   from nothing: who asks is given the one that is coming. Only when no more of it has come for so long, or the signal
+   it was coming on is gone (`afresh`), is it asked for once more beside that one, and whichever is here first will do. */
+const comingHere = new Map();
+function whatComes(name, ask, {onStep = () => {}, onPart = () => {}, afresh = false} = {}) {
+  let one = comingHere.get(name);
+  if (!one) {
+    one = {asked: 0, quiet: true, here: false, step: '', told: new Set()};
+    one.whole = new Promise((done, failed) => Object.assign(one, {done, failed}));
+    comingHere.set(name, one);
+  }
+  one.told.add({onStep, onPart});
+  if (one.step) onStep(one.step);
+  if (!one.quiet && !afresh) return one.whole;
+  const moves = () => { one.quiet = false; clearTimeout(one.clock); one.clock = setTimeout(() => { one.quiet = true; }, GONE); };
+  const over = () => { one.here = true; clearTimeout(one.clock); comingHere.delete(name); };
+  one.asked++;
+  moves();
+  ask({
+    onStep: step => { one.step = step; for (const who of one.told) who.onStep(step); },
+    onPart: () => { if (one.here) return false; moves(); for (const who of one.told) who.onPart(); return true; }
+  }).then(what => { if (!one.here) { over(); one.done(what); } },
+          error => { one.asked--; if (!one.here && !one.asked) { over(); one.failed(error); } });
+  return one.whole;
+}
 async function api(path, options = {}) {
   if ((options.method || 'GET') === 'GET') return askZotero(path, options);
   writesOut++;
@@ -413,13 +447,18 @@ async function askZotero(path, {method = 'GET', body = null, headers = {}, tries
     },
     body: body ? JSON.stringify(body) : undefined
   };
+  let waited = false;
   const response = await withRetry(() => fetch(url, send), {
     tries: tries === null ? (method === 'GET' ? 4 : method === 'POST' ? 1 : 2) : tries,
-    onWait: ms => { if (ms > 1200) $('sync-state').textContent = `서버가 바빠 ${Math.round(ms / 1000)}초 기다립니다…`; }
+    onWait: (ms, _, answer) => {      // with no answer to go by it is the signal, and not the server
+      if (ms <= 1200) return;
+      waited = true;
+      $('sync-state').textContent = answer ? T('서버가 바빠 {0}초 기다립니다…', Math.round(ms / 1000)) : t('신호를 기다리는 중…');
+    }
   }).catch(error => {
     if (isOffline(error)) throw Object.assign(new Error(t('신호가 없습니다.')), {offline: true});
     throw error;
-  });
+  }).finally(() => { if (waited) restState(); });
   if (response.status === 403) {
     const write = method !== 'GET';
     const msg = write
@@ -588,6 +627,7 @@ async function heldChildren(itemKey, {marks = true} = {}) {
 async function loadCache() {
   loadCachedPapers();
   const [items, collections] = await Promise.all([DB.all('items'), DB.all('collections')]);
+  unkept.clear();
   items.forEach(row => rememberChild(row));
   state.items = items.filter(isPaper);
   state.collections = collections.filter(c => !c.data?.deleted);
@@ -610,9 +650,14 @@ async function loadCache() {
 /* The phone's copy with what is still waiting to be sent put back on top of it: a row that has just
    come from Zotero knows nothing of a change made here that has not gone yet, and the screen must
    not take back what was pressed. */
-async function loadSynced() {
+async function loadSynced({opening = false} = {}) {
   await loadCache();
-  for (const write of await heldWrites()) applyLocally(write.key, write.kind, write.value);
+  for (const write of await heldWrites()) {
+    /* What the version before left waiting may be in that copy already. It is looked for as soon as the app is opened,
+       while each change is still the one that was put there: later another may have taken its place in the queue. */
+    if (opening && INTENT[write.kind]) await isWithout(write);
+    applyLocally(write);
+  }
 }
 
 /* The button says, by turning, that the library is being fetched — the one place the app has to
@@ -678,7 +723,7 @@ async function sync({full = false} = {}) {
   const auth = {user: account.user, key: account.key};
   const stale = () => gen !== syncGen || account.user !== auth.user || account.key !== auth.key;
   const since = full ? 0 : account.version;
-  $('sync-state').textContent = since ? '확인 중…' : '처음 받는 중…';
+  $('sync-state').textContent = since ? t('확인 중…') : t('처음 받는 중…');
   if (!state.items.length) render();
   try {
     if (full) {
@@ -748,7 +793,7 @@ async function sync({full = false} = {}) {
   } catch (error) {
     if (stale()) return;
     if (error.status === 403) { $('sync-state').textContent = ''; showKeyTrouble(); }
-    else if (error.offline) $('sync-state').textContent = '오프라인';   // the usual state on a phone, not news
+    else if (error.offline) $('sync-state').textContent = t('오프라인');   // the usual state on a phone, not news
     else { $('sync-state').textContent = ''; toast(error.message || '가져오지 못했습니다'); }
   } finally {
     state.busy = false;
@@ -802,18 +847,21 @@ const INTENT = {
     if (!cleanTag || prev.some(x => x.tag.toLowerCase() === cleanTag.toLowerCase())) return {tags: prev};
     return {tags: [...prev, {tag: cleanTag}]};
   },
-  tagRemove: (item, tag) => ({
-    tags: (item.data.tags || []).filter(x => x.tag !== tag)
-  }),
+  tagRemove: (item, tag, had) => ({tags: without(item.data.tags, x => x.tag, tag, had)}),
   colAdd: (item, colKey) => {
     const prev = (item.data.collections || []).slice();
     if (!colKey || prev.includes(colKey)) return {collections: prev};
     return {collections: [...prev, colKey]};
   },
-  colRemove: (item, colKey) => ({
-    collections: (item.data.collections || []).filter(c => c !== colKey)
-  })
+  colRemove: (item, colKey, had) => ({collections: without(item.data.collections, c => c, colKey, had)})
 };
+/* Put on here and taken off again before Zotero was heard of, it may be there and has to go (`had`: what else there was
+   by then). But with something beside it that is new as well it is the Mac that has put it on, and there it stays. */
+function without(list, nameOf, one, had) {
+  const rest = (list || []).filter(x => nameOf(x) !== one);
+  return had && rest.some(x => !had.includes(nameOf(x))) ? list : rest;
+}
+const namesOn = ({data}, kind) => (kind === 'tagRemove' ? (data.tags || []).map(x => x.tag) : data.collections || []);
 
 async function patchItem(item, data) {
   const response = await api(`/items/${item.key}`, {
@@ -823,7 +871,7 @@ async function patchItem(item, data) {
   const version = Number(response.headers.get('Last-Modified-Version') || item.version + 1);
   const next = {...item, version, data: {...item.data, ...data, version}};
   // Zotero has it now. This phone failing to write down its own copy does not make the change unsent.
-  await DB.put('items', [next]).catch(() => {});
+  await keepCopy(next);
   const at = state.items.findIndex(x => x.key === item.key);
   if (at >= 0) state.items[at] = next;
   /* The version the library was last synced to is left alone. This write may have come back as 104
@@ -837,7 +885,7 @@ const liveItem = key => state.items.find(x => x.key === key) || null;
 async function freshItem(key) {
   const response = await api(`/items/${key}`);
   const row = await response.json();
-  await DB.put('items', [row]).catch(() => {});
+  await keepCopy(row);
   const at = state.items.findIndex(x => x.key === key);
   // Put in the trash on the Mac meanwhile: the change still goes to it, but the list does not show it.
   if (!isPaper(row)) state.items = state.items.filter(x => x.key !== key);
@@ -845,15 +893,45 @@ async function freshItem(key) {
   return row;
 }
 
+/* The same for a note or a mark: this phone's own copy has it as well then. */
+async function freshChild(key) {
+  const row = await (await api(`/items/${key}`)).json();
+  await DB.merge('items', [row]).catch(() => {});
+  return row;
+}
+
 /* A change that waits is on the screen from the moment it is kept, and not before: one that could be
-   neither sent nor kept must not look as if it had been made. */
-function applyLocally(key, kind, value) {
-  const item = liveItem(key);
-  if (!item || !INTENT[kind]) return;
-  const next = {...item, data: {...item.data, ...INTENT[kind](item, value)}};
+   neither sent nor kept must not look as if it had been made. The phone's own copy stays the paper as Zotero
+   has it. Up to v56 it was changed as well, and then nobody knew what to go back to when a change was taken
+   back: it stayed on the paper, and went out after all with the next one that was made to it. */
+function applyLocally(write) {
+  const at = state.items.findIndex(x => x.key === write.key);
+  if (at >= 0 && INTENT[write.kind]) state.items[at] = changed(state.items[at], write);
+}
+const changed = (item, {kind, value, had}) => ({...item, data: {...item.data, ...INTENT[kind](item, value, had)}});
+/* The paper as Zotero has it: this phone's own copy, or what a phone with no room left could not write into that. */
+const unkept = new Map();
+const keepCopy = row => DB.put('items', [row]).then(() => { unkept.delete(row.key); }, () => { unkept.set(row.key, row); });
+const ownCopy = async key => unkept.get(key) || (await DB.some('items', [key]).catch(() => []))[0] || null;
+/* The paper on the screen, made again of what Zotero has and what still waits for it. */
+async function asItStands(key) {
+  const row = await ownCopy(key) || liveItem(key);
+  const waits = (await heldWrites()).filter(write => write.key === key && INTENT[write.kind]);
   const at = state.items.findIndex(x => x.key === key);
-  if (at >= 0) state.items[at] = next;
-  DB.put('items', [next]).catch(() => {});
+  if (at >= 0) state.items[at] = waits.reduce(changed, row);
+}
+/* Whether that copy is one to go back to. It is not when it has the change in it already, which v57 may have put there.
+   Then it is version 0 from now on: Zotero refuses what is made to that, which has the paper asked for first, and so
+   does the next sync. */
+const flat = list => [...(list || [])].map(one => JSON.stringify(one)).sort().join();
+async function isWithout({key, kind, value, had}) {
+  const item = await ownCopy(key);
+  if (!item || !item.version) return false;
+  if (Object.entries(INTENT[kind](item, value, had)).some(([name, next]) => flat(next) !== flat(item.data[name]))) return true;
+  await keepCopy({...item, version: 0});
+  state.items = state.items.map(row => (row.key === key ? {...row, version: 0} : row));
+  localStorage.removeItem(KEYS.checked);
+  return false;
 }
 
 const itemWriteLock = new Map();
@@ -870,10 +948,17 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
   return serializeItemWrite(key, async () => {
     const item = liveItem(key);
     if (!item) throw new Error('이 논문을 찾을 수 없습니다.');
+    const keep = async () => {
+      const write = {kind, key, value};
+      if (/Remove$/.test(kind) && (await heldWrites()).some(row => undoes(write, row))) {
+        write.had = [...new Set([item, await ownCopy(key) || item].flatMap(one => namesOn(one, kind)))];
+      }
+      await holdWrite(write);
+      applyLocally(write);
+    };
     const holdIt = async (offline = false) => {
       if (offline) lastWriteOfflineAt = Date.now();
-      await holdWrite({kind, key, value});
-      applyLocally(key, kind, value);
+      await keep();
       if (!quiet) toast(heldSaid(offline));
       return {item: liveItem(key), held: true, offline};
     };
@@ -882,8 +967,7 @@ async function writeIntent(key, kind, value, {quiet = false, queueDirect = false
     // If other queued writes already exist for this item, append in order so older intents cannot overwrite newer ones.
     const pendingOther = (await heldWrites()).some(row => row.key === key && (EACH_ITS_OWN.has(kind) || queueKey(row) !== targetKey));
     if (pendingOther) {
-      await holdWrite({kind, key, value});
-      applyLocally(key, kind, value);
+      await keep();
       if (!flushWrites.busy && navigator.onLine !== false && (Date.now() - lastWriteOfflineAt > 5000)) {
         void flushWrites({quiet: true});
       }
@@ -980,6 +1064,7 @@ const heldSaid = offline => (offline
   ? t('신호가 없어 저장해 두었습니다. 연결되면 보냅니다') : t('서버가 바빠 저장해 두었습니다'));
 /* A change is merged into the queue as it stands, so the merges are taken in turn: two changes made at
    once would otherwise each be merged into a queue that knows nothing of the other. */
+let onItsWay = {id: '', back: null};       // the one of them that is being sent just now, and when that will have been heard of
 let writeSeq = 0;
 const newWriteId = (kind, key) => {
   const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
@@ -1033,18 +1118,19 @@ function holdWrite(write) {
     throw Object.assign(new Error(t('보내지도, 이 폰에 저장하지도 못했습니다. 저장 공간을 확인하고 다시 시도하세요.')), {cause: error});
   });
 }
-function dropQueued(predicate) {
+function takeOut(predicate) {
   const next = holding.then(async () => {
     const before = await allWrites();
     const drop = before.filter(predicate);
-    if (!drop.length) return 0;
+    if (!drop.length) return drop;
     await Waiting.remove(drop.map(row => row.id));
     paintHeld(before.filter(row => !drop.includes(row)));
-    return drop.length;
+    return drop;
   });
   holding = next.catch(() => {});
-  return next.catch(() => 0);
+  return next;
 }
+const dropQueued = predicate => takeOut(predicate).catch(() => []);
 /* How much of what was changed here Zotero does not have yet, and how much of it it will not have. */
 function paintHeld(rows, {sending = false, retry = false} = {}) {
   const mark = $('held');
@@ -1061,6 +1147,52 @@ function paintHeld(rows, {sending = false, retry = false} = {}) {
   else mark.textContent = '';
 }
 
+/* What has been written from here in one place: the words of a note, the memo on a mark, its colour. The place
+   goes by the name its change has in the queue, and what is last in it was written last. While an answer is
+   still to come, or when it was lost, Zotero may have any of them, and then nobody else has changed anything.
+   Of one that is heard of (`there`: what Zotero had then, and at which version) that can no longer be said: found
+   there again later, it is the Mac that has gone back to it. */
+const written = new Map();
+const writtenIn = place => written.get(place) || written.set(place, []).get(place);
+function wrote(place, what) {
+  const mine = {what, row: '', there: null};                    // and the row it waits in, once it has to
+  writtenIn(place).push(mine);
+  return mine;
+}
+const heard = (mine, version, is) => { mine.there = {version, is}; };
+const versionIn = (response, before = 0) => Number(response.headers.get('Last-Modified-Version')) || Number(before) + 1;
+/* What the next one there sets out from: what the reader had before them, or what has gone in from here since that was read. */
+const setsOutFrom = (place, version, is) => writtenIn(place)
+  .reduce((from, {there}) => (there && there.version && there.version >= from.version ? there : from), {version: version || 0, is});
+/* One that waits is the one it was when it was kept, or older than all that was written since the app was opened. */
+function wroteBefore(place, what, row) {
+  const mine = writtenIn(place).find(one => one.row === row) || {what, row, there: null};
+  if (!writtenIn(place).includes(mine)) writtenIn(place).unshift(mine);
+  return mine;
+}
+const writtenAfter = (place, mine) => writtenIn(place).slice(writtenIn(place).indexOf(mine) + 1).filter(one => !one.back);
+/* What waited and was taken back is not what was written last there, unless it is put back. */
+const takenBack = (rows, back) => rows.forEach(row => writtenIn(queueKey(row)).forEach(one => { if (one.row === row.id) one.back = back; }));
+const unwrite = (place, mine) => written.set(place, writtenIn(place).filter(one => one !== mine));
+/* All of it that nobody has heard of, with what the app was closed on. */
+const WROTE = {
+  noteEdit: ({text, sent = []}) => [...sent, wordsOf(noteTextToHtml(text))],
+  comment: ({comment}) => [clean(comment)],
+  recolour: ({colour}) => [clean(colour)]
+};
+const unheard = async place => [...(await allWrites()).filter(row => queueKey(row) === place).flatMap(row => WROTE[row.kind](row.value)),
+  ...writtenIn(place).filter(one => !one.there).map(one => one.what)];
+/* Zotero has something else there than this phone thought. 'done' when it is what was to be written, or was written
+   from here after that; 'ours' when it was written from here before, and nobody has heard of it; and '' when it is
+   somebody else's. */
+async function whose(place, there, mine) {
+  if (there === mine.what || writtenAfter(place, mine).some(one => one.what === there)) return 'done';
+  return (await unheard(place)).includes(there) ? 'ours' : '';
+}
+const holdWritten = (write, mine) => holdWrite({...write, id: mine.row = newWriteId(write.kind, write.key)});
+/* It is in Zotero: what waited in the same place is out of date, but not what was written there since. */
+const wentIn = (place, mine) => dropQueued(row => queueKey(row) === place && !writtenAfter(place, mine).some(one => one.row === row.id));
+
 /* What goes out as a post, and so under a token: a note, a mark, and an edit to a note, which is posted
    beside the old one when the Mac has written in that meanwhile. */
 const POSTS = new Set(['note', 'mark', 'noteEdit']);
@@ -1070,34 +1202,58 @@ const NOES = 3;
    and only the answer to it was lost. (Said of one thing by name, a 412 is a no like any other.) */
 const takenBefore = error => { if (error.status !== 412 || error.notMade) throw error; return null; };
 
+/* But it remembers a token for twelve hours only. What has waited longer than that is looked for before it is
+   sent: it may have gone in at the time, and would be made a second time now. */
+const TOKEN_LASTS = 11 * 3600_000;
+const forgotten = at => Date.now() - (at || 0) > TOKEN_LASTS;
+const newestUnder = async (key, type) =>
+  (await api(`/items/${key}/children?itemType=${type}&sort=dateAdded&direction=desc&limit=100`)).json();
+const sameMark = mark => ({data}) => ['annotationType', 'annotationSortIndex', 'annotationPosition'].every(name => data[name] === mark[name]);
+/* The words alone may have been written on that paper before, so the note is from then as well, give or take a clock. */
+async function postNoteOnce(key, text, {token, at = Date.now()}) {
+  const html = noteTextToHtml(text), then = at - 3600_000;
+  if (forgotten(at) && (await newestUnder(key, 'note'))
+    .some(({data}) => wordsOf(data.note) === wordsOf(html) && Date.parse(data.dateAdded) > then)) return null;
+  return postNote(key, text, {token}).catch(takenBefore);
+}
+
 /* One change sent, each kind in its own way. What a failure means is not decided here. */
-async function deliver({id, kind, key, value}, token) {
-  if (kind === 'note') return postNote(key, value, {token}).catch(takenBefore);
+async function deliver({id, kind, key, value, at, had}, token) {
+  if (kind === 'note') return postNoteOnce(key, value, {token, at});
   /* The marks a reader drew with no signal. A mark is posted as it was drawn; one taken off
      is taken off by its key — and one the server no longer has (404, or a version that has
      moved on) is already gone, which is what was wanted. */
   if (kind === 'mark') {
-    const saved = await postMark(value, {token}).catch(error => takenBefore(error) || nameOfMark(value));
-    if (saved && paper.attachment && value.parentItem === paper.attachment.key) {
-      paper.localMarks = paper.localMarks.filter(row => row._queueId !== id);
-      const undoEntry = (paper.inkUndo || []).find(e => e.tempItem && e.tempItem._queueId === id);
-      if (undoEntry) { undoEntry.key = saved.key || ''; undoEntry.version = saved.version || 0; }
-      keepMark(saved);
-    }
+    const saved = (forgotten(at) && (await newestUnder(value.parentItem, 'annotation')).find(sameMark(value)))
+      || await postMark(value, {token}).catch(error => takenBefore(error) || nameOfMark(value));
+    if (!saved) return saved;
+    // Rubbed out while it was on its way.
+    if (rubbedOut.has(id)) { await clearMark(saved).catch(() => {}); return saved; }
+    paper.localMarks = paper.localMarks.filter(row => row._queueId !== id);
+    const undoEntry = (paper.inkUndo || []).find(e => e.tempItem && e.tempItem._queueId === id);
+    if (undoEntry) { undoEntry.key = saved.key || ''; undoEntry.version = saved.version || 0; }
+    // It goes with the marks at hand only when they are those of its own paper: that may be closed by now, and the page of another be open.
+    const about = paper.attachment && paper.attachment.key === value.parentItem ? paper.item : await paperOf({kind, value});
+    if (about && about.key === paper.marksOf) keepMark(saved);
     return saved;
   }
   if (kind === 'unmark') return forgetMark(value);
-  if (kind === 'recolour') return repaintMark(value);
-  if (kind === 'comment') return patchMarkComment(value);
-  if (kind === 'noteEdit') return patchNoteItem({...value, token});
+  if (kind === 'recolour' || kind === 'comment') {
+    const to = kind === 'recolour' ? value.colour : value.comment, mine = wroteBefore(queueKey({kind, key}), clean(to), id);
+    const answer = await (kind === 'recolour' ? repaintMark : patchMarkComment)(value);
+    if (answer) heard(mine, versionIn(answer), to);
+    return answer;
+  }
+  if (kind === 'noteEdit') return patchNoteItem({...value, token, at}, wroteBefore(queueKey({kind, key}), wordsOf(noteTextToHtml(value.text)), id));
   if (kind === 'noteDelete') return deleteNoteItem(value);
   if (!INTENT[kind]) throw Object.assign(new Error(String(kind || 'unknown')), {status: 400});
-  const item = liveItem(key) || await freshItem(key);
-  try { return await patchItem(item, INTENT[kind](item, value)); }
+  // Made to the paper as Zotero has it, and not as it is on the screen: what else waits for it goes by itself.
+  const item = await ownCopy(key) || liveItem(key) || await freshItem(key);
+  try { return await patchItem(item, INTENT[kind](item, value, had)); }
   catch (error) {
     if (error.status !== 412) throw error;
     const fresh = await freshItem(key);
-    return patchItem(fresh, INTENT[kind](fresh, value));
+    return patchItem(fresh, INTENT[kind](fresh, value, had));
   }
 }
 
@@ -1105,11 +1261,7 @@ async function deliver({id, kind, key, value}, token) {
    While its paper is open the name is asked for: a mark without one could not be taken off again. */
 async function nameOfMark(mark) {
   if (!paper.attachment || paper.attachment.key !== mark.parentItem) return null;
-  try {
-    const rows = await (await api(`/items/${mark.parentItem}/children?itemType=annotation&sort=dateAdded&direction=desc&limit=100`)).json();
-    return rows.find(({data}) => ['annotationType', 'annotationSortIndex', 'annotationPosition']
-      .every(name => data[name] === mark[name])) || null;
-  } catch (_) { return null; }
+  try { return (await newestUnder(mark.parentItem, 'annotation')).find(sameMark(mark)) || null; } catch (_) { return null; }
 }
 
 /* The paper a change is about: the one it names, or the one that what it names hangs off. */
@@ -1175,7 +1327,14 @@ async function flushWrites({quiet = true} = {}) {
       for (const {id, kind, key} of queue.sort((a, b) => (a.tried || 0) - (b.tried || 0))) {
         seen.add(id);
         // In turn with what is being pressed on the same paper now, so that the newer of the two lands last.
-        const went = await (INTENT[kind] ? serializeItemWrite(key, () => sendHeld(id)) : sendHeld(id));
+        const send = () => {
+          const back = sendHeld(id).finally(() => { onItsWay = {id: '', back: null}; });
+          onItsWay = {id, back};
+          return back;
+        };
+        const went = await (INTENT[kind] ? serializeItemWrite(key, send) : send());
+        // The paper may have been fetched afresh on the way: what has not gone yet is put back on top of it.
+        if (INTENT[kind]) await asItStands(key);
         if (went === 'stop') break rounds;
         if (went === 'gone') continue;
         if (went === 'later') { later++; if (++inRow === NOES) break rounds; continue; }
@@ -1188,11 +1347,7 @@ async function flushWrites({quiet = true} = {}) {
     flushWrites.busy = false;
     const left = await allWrites();
     paintHeld(left, {retry: !quiet});
-    if (sent || refused || later) {
-      // A paper may have been fetched afresh on the way: what has not gone yet is put back on top of it.
-      for (const row of left) if (!row.refused) applyLocally(row.key, row.kind, row.value);
-      render({keep: true});
-    }
+    if (sent || refused || later) render({keep: true});
     if (refused) toast(T('Zotero가 받지 않은 변경 {0}건을 따로 두었습니다', refused));
     else if (sent && !quiet) toast(T('{0}건을 보냈습니다', sent));
   }
@@ -1319,24 +1474,36 @@ async function postNote(key, text, {token = ''} = {}) {
   return result;
 }
 
+/* A note by its words and where its lines end, however its HTML has been put since. */
+const wordsOf = html => hashBlockText(htmlToNoteText(html).replace(/\n/g, ' \u00b6 '));
+/* Whether there is nothing in it but words and lines, as this phone writes a note, with or without the wrapper that Zotero
+   puts round one. A picture, a citation, a bold word or an indent is somebody's work, though the words are the same. */
+const wordsAlone = html => !/<[a-z!/]/i.test(String(html || '').replace(/<\/?(?:p|div)>|<br\s*\/?>|<div class="zotero-note[^"]*">/gi, ''));
+const sameNote = (a, b) => a === b || (wordsAlone(a) && wordsAlone(b) && wordsOf(a) === wordsOf(b));
+
 /* The guard always goes, even when this phone does not know the version: Zotero answers a write that has
    none with 428 however often it is sent, and one that says 0 with 412, which is looked into below.
 
    A note that is gone (404) is not an edit made: the words are the reader's, and whoever asked is told. */
-async function patchNoteItem({key, version = 0, text = '', baseHtml = '', parentKey = '', token = ''} = {}) {
+async function patchNoteItem({key, version = 0, text = '', baseHtml = '', parentKey = '', token = '', at} = {}, mine) {
   const html = noteTextToHtml(text);
   if (!key || !html) return;
-  const put = held => api(`/items/${key}`, {
+  const put = async held => heard(mine, versionIn(await api(`/items/${key}`, {
     method: 'PATCH', body: {note: html}, headers: {'If-Unmodified-Since-Version': String(held || 0)}
-  });
+  }), held), html);
   try { await put(version); }
   catch (error) {
     if (error.status !== 412) throw error;
-    const fresh = await (await api(`/items/${key}`)).json();
+    const fresh = await freshChild(key);
     const remoteHtml = String(fresh.data?.note || '');
-    // If desktop edited the note since this edit began, preserve remote text as a separate note instead of clobbering it.
-    if (baseHtml && remoteHtml && remoteHtml !== baseHtml && parentKey) {
-      await postNote(parentKey, text, {token}).catch(takenBefore);
+    // It may be this very change that is in the way: it went in, and only the answer to it was lost.
+    const from = await whose(queueKey({kind: 'noteEdit', key}), wordsOf(remoteHtml), mine);
+    if (from === 'done') { heard(mine, fresh.version, remoteHtml); return; }
+    /* What the Mac has made of the note since this edit began is kept, and these words are put beside it as a note of
+       their own. It is the Mac's as soon as there is more to it than words, whoever wrote those. */
+    if (remoteHtml && parentKey && !(from && wordsAlone(remoteHtml)) && !sameNote(remoteHtml, baseHtml)) {
+      await postNoteOnce(parentKey, text, {token, at});
+      heard(mine, 0, '');
       return;
     }
     await put(fresh.version);
@@ -1367,17 +1534,23 @@ async function deleteNoteItem({key, version = 0} = {}) {
   }
 }
 
+/* Null when it could not go and other words have been written since: those are the ones that count. */
 async function saveEditedNote(note, text, {parentKey = ''} = {}) {
-  const payload = {key: note.key, version: note.version || 0, text, baseHtml: String(note.data?.note || ''), parentKey};
-  const token = writeTokenFor();
+  const token = writeTokenFor(), place = queueKey({kind: 'noteEdit', key: note.key});
+  const from = setsOutFrom(place, note.version, String(note.data?.note || '')), mine = wrote(place, wordsOf(noteTextToHtml(text)));
+  const payload = {key: note.key, version: from.version, text, baseHtml: from.is, parentKey};
   try {
-    await patchNoteItem({...payload, token});
-    await dropQueued(row => queueKey(row) === queueKey({kind: 'noteEdit', key: note.key}));
+    await patchNoteItem({...payload, token}, mine);
+    await wentIn(place, mine);
     return {held: false};
   } catch (error) {
-    if (!shouldHold(error)) throw error;
-    await holdWrite({kind: 'noteEdit', key: note.key, value: payload, token: tokenAfter(error, token)});
-    return {held: true, offline: noSignal(error)};
+    try {
+      if (!shouldHold(error)) throw error;
+      const sent = [...new Set(await unheard(place))];
+      if (writtenAfter(place, mine).length) return null;
+      await holdWritten({kind: 'noteEdit', key: note.key, value: {...payload, sent}, token: tokenAfter(error, token)}, mine);
+      return {held: true, offline: noSignal(error)};
+    } catch (unkept) { unwrite(place, mine); throw unkept; }
   }
 }
 
@@ -1392,7 +1565,15 @@ async function removeNote(note) {
   }
 }
 
-async function addNote(item, text) {
+/* The same words for the same paper, asked for again while they are on their way, are the one note. */
+const notesOut = new Map();
+const noteOut = (key, text) => notesOut.get(`${key} ${text}`);
+function addNote(item, text) {
+  const name = `${item.key} ${text}`;
+  if (!notesOut.has(name)) notesOut.set(name, sendNote(item, text).finally(() => notesOut.delete(name)));
+  return notesOut.get(name);
+}
+async function sendNote(item, text) {
   const token = writeTokenFor();
   try {
     return await postNote(item.key, text, {token});
@@ -3467,7 +3648,7 @@ async function openDetail(key) {
   localStorage.setItem(KEYS.seen + key, String(Date.now()));
   recordRecentViewed(key);
   const initTitle = displayTitleOf(item);
-  $('detail-title').textContent = initTitle || '논문';
+  $('detail-title').textContent = initTitle || t('논문');
   paintDetailNav(key);
   const body = $('detail-body');
   body.textContent = '';
@@ -3724,14 +3905,17 @@ async function openDetail(key) {
   const track = el('nav', {class: 'seg', role: 'group', 'aria-label': '상태'}, statusCard);
   el('span', {class: 'ind', 'aria-hidden': 'true'}, track);
   const current = () => statusOf(state.items.find(x => x.key === key) || item);
+  const paintStatus = () => {
+    for (const button of track.querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.dataset.id === current()));
+    slide(track);
+  };
   for (const [id, label] of [['', '없음'], ['unread', '안 읽음'], ['reading', '읽는 중'], ['done', '완료']]) {
-    const button = el('button', {type: 'button', 'aria-pressed': String(current() === id), text: label}, track);
+    const button = el('button', {type: 'button', 'aria-pressed': String(current() === id), 'data-id': id, text: label}, track);
     button.addEventListener('click', async () => {
       const live = state.items.find(x => x.key === key) || item;
       try {
         await setStatus(live, id);
-        for (const other of track.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
-        slide(track); render({keep: true}); toast('상태를 바꿨습니다');
+        paintStatus(); render({keep: true}); toast('상태를 바꿨습니다');
       } catch (error) { toast(error.message); }
     });
   }
@@ -3742,11 +3926,11 @@ async function openDetail(key) {
   const rate = el('div', {class: 'rate'}, rateRow);
   const paint = value => [...rate.children].forEach((b, i) => b.classList.toggle('on', i < value));
   for (let n = 1; n <= 5; n++) {
-    const button = el('button', {type: 'button', 'aria-label': `${n}점`, text: '★'}, rate);
+    const button = el('button', {type: 'button', 'aria-label': T('{0}점', n), text: '★'}, rate);
     button.addEventListener('click', async () => {
       const live = state.items.find(x => x.key === key) || item;
       const next = ratingOf(live) === n ? 0 : n;
-      try { await setRating(live, next); paint(next); render({keep: true}); toast(next ? `${next}점` : '별점을 지웠습니다'); }
+      try { await setRating(live, next); paint(next); render({keep: true}); toast(next ? T('{0}점', next) : t('별점을 지웠습니다')); }
       catch (error) { toast(error.message); }
     });
   }
@@ -3902,6 +4086,7 @@ async function openDetail(key) {
     const lines = val.split('\n').reduce((acc, line) => acc + Math.max(1, Math.ceil(line.length / 34)), 0);
     noteBox.rows = Math.min(10, Math.max(3, lines));
     saveRow.classList.toggle('idle', !clean(val));
+    save.disabled = !!noteOut(key, val);
   };
   const saveRow = el('div', {class: 'actions'}, childCard);
   const save = el('button', {class: 'secondary', type: 'button', text: '메모 저장'}, saveRow);
@@ -3920,20 +4105,24 @@ async function openDetail(key) {
       save.click();
     }
   });
-  save.addEventListener('click', async () => {
+  const saveNote = async () => {
     const text = noteBox.value;
     if (!clean(text)) return;
-    save.disabled = true;
+    const going = addNote(item, text);
+    syncNoteBox();
     try {
-      const saved = await addNote(item, text);
-      noteBox.value = '';
-      localStorage.removeItem(draftKey);
-      syncNoteBox();
+      const saved = await going;
+      // Something else may have been written in the meantime, and that is not saved yet.
+      if (noteBox.value === text) noteBox.value = '';
+      if (localStorage.getItem(draftKey) === text) localStorage.removeItem(draftKey);
       if (saved) { toast('메모를 저장했습니다'); loadChildren(); }
     }
     catch (error) { toast(error.message); }
-    finally { save.disabled = false; }
-  });
+    syncNoteBox();
+  };
+  save.addEventListener('click', saveNote);
+  // Left while it was being saved, and opened again before that was heard of: it is still being saved.
+  if (noteOut(key, savedDraft)) saveNote();
 
   // Created once so saving a note refreshes annotations in place rather than stacking duplicate cards.
   const markCard = el('section', {class: 'card', hidden: true}, body);
@@ -4013,6 +4202,7 @@ async function openDetail(key) {
     if (hit) wireOfflineBtn(hit.key, true);
   }).catch(() => {});
 
+  let overdue = false;
   async function loadChildren() {
     try {
       const rows = (await childrenOf(key)).filter(r => !r.data?.deleted);
@@ -4035,10 +4225,13 @@ async function openDetail(key) {
       const queuedEdits = new Map();
       const queuedDeletes = new Set();
       for (const q of queued) {
-        if (q.kind === 'noteEdit' && q.value && q.value.key) queuedEdits.set(q.value.key, q.value.text);
+        if (q.kind === 'noteEdit' && q.value && q.value.key) queuedEdits.set(q.value.key, q.value);
         if (q.kind === 'noteDelete' && q.value && q.value.key) queuedDeletes.add(q.value.key);
       }
 
+      // Somebody is writing in there: it is drawn once they have done with that.
+      if (childBody.querySelector('.note-edit-box')) { overdue = true; return; }
+      overdue = false;
       childBody.textContent = '';
       const notes = rows.filter(r => r.data.itemType === 'note' && !queuedDeletes.has(r.key));
       const marks = rows.filter(r => r.data.itemType === 'annotation');
@@ -4054,7 +4247,11 @@ async function openDetail(key) {
         const rawHtml = String(note.data.note || '');
         const hasImg = /<img\b/i.test(rawHtml);
         const canEdit = Boolean(note.key && !hasImg && isSimpleNoteHtml(rawHtml));
-        let text = queuedEdits.has(note.key) ? String(queuedEdits.get(note.key)) : htmlToNoteText(rawHtml);
+        const waits = queuedEdits.get(note.key);
+        let text = waits ? String(waits.text) : htmlToNoteText(rawHtml);
+        /* What is on the screen then is not the note as Zotero has it, but one that was made out of an older one. Changed
+           again it is still that, or what the Mac has written since would be written over by somebody who never saw it. */
+        const shown = waits ? {...note, version: waits.version, data: {...note.data, note: waits.baseHtml}} : note;
         let noteExpanded = text.length <= 420;
         const wrap = el('div', {class: 'note-item'}, childBody);
         const noteP = el('p', {class: 'note'}, wrap);
@@ -4088,6 +4285,7 @@ async function openDetail(key) {
             const closeEdit = () => {
               ed.remove(); edRow.remove(); noteP.hidden = false; acts.hidden = false;
               try { editBtn.focus(); } catch (_) {}
+              if (overdue) loadChildren();
             };
             no.addEventListener('click', closeEdit);
             ok.addEventListener('click', async () => {
@@ -4095,11 +4293,12 @@ async function openDetail(key) {
               if (!clean(nextText)) return;
               ok.disabled = true;
               try {
-                const {held, offline} = await saveEditedNote(note, nextText, {parentKey: key});
+                const went = await saveEditedNote(shown, nextText, {parentKey: key});
+                if (!went) return;
                 text = nextText;
                 closeEdit();
                 paintNoteView();
-                if (held) toast(heldSaid(offline));
+                if (went.held) toast(heldSaid(went.offline));
                 else { toast('메모를 수정했습니다'); loadChildren(); }
               } catch (err) { ok.disabled = false; toast(err.message); }
             });
@@ -4139,8 +4338,9 @@ async function openDetail(key) {
           openListen(liveItem(key) || item);
         });
       }
-      // The reader's own marks: in the order they appear in the paper, each one a way into it.
-      paper.marks = marks;
+      // The reader's own marks: in the order they appear in the paper, each one a way into it. One that is
+      // open has asked for its own.
+      if ($('paper').hidden) { paper.marks = marks; paper.marksOf = key; }
       markCard.textContent = '';
       markCard.hidden = !marks.length;
       if (marks.length) {
@@ -4230,6 +4430,11 @@ async function openDetail(key) {
     }
   }
   loadChildren();
+  // Beside the list this page stays open while a change to it is taken back there.
+  openDetail.again = () => {
+    if ($('detail').hidden || body.dataset.key !== key) return;
+    paintStatus(); paint(ratingOf(liveItem(key) || item)); paintTagsCard(); paintCollectionsRow(); loadChildren();
+  };
 }
 
 /* ---------- listening ---------- */
@@ -4287,14 +4492,16 @@ const otherFile = name => (name ? T('본 논문 파일을 받지 못해 이 폰�
 const otherWords = name => (name ? T('본 논문의 본문을 받지 못해 이 폰에 있는 다른 파일의 본문을 읽습니다 · {0}', name) : '');
 const TEXT_KEEP = 300;   // papers whose indexed text is kept; each is tens of kilobytes
 
-async function fulltextOf(attachmentKey) {
+async function fulltextOf(attachmentKey, told) {
   const saved = await DB.get('text', attachmentKey).catch(() => null);
   if (saved && saved.content) {
     DB.put('text', [{...saved, at: Date.now()}]).catch(() => {});
     return saved.content;
   }
-  const response = await api(`/items/${attachmentKey}/fulltext`, patiently());
-  const body = await response.json();
+  const body = await whatComes(`text ${attachmentKey}`, async ({onPart}) => {
+    const response = await api(`/items/${attachmentKey}/fulltext`, patiently());
+    return response.body ? JSON.parse(new TextDecoder().decode(await wholeOf(response, onPart))) : response.json();
+  }, told);
   const content = String(body.content || '');
   if (!content) return content;
   await DB.put('text', [{key: attachmentKey, content, at: Date.now()}]).catch(() => {});
@@ -4312,13 +4519,13 @@ async function fulltextOf(attachmentKey) {
    the paper's own summary and better than silence. Shared by the transcript and the PDF screen so
    they never disagree about what a paper offers. `offline` says which kind of failing it was: a body
    that could not be fetched is not one that was never indexed. */
-async function bodyToRead(item) {
+async function bodyToRead(item, told) {
   let text = '', why = null, instead = '';
   try {
     const attachment = await attachmentOf(item.key, 'text');
     if (!attachment) throw new Error('이 문헌에는 PDF 첨부가 없습니다.');
     instead = attachment.instead || '';
-    text = await fulltextOf(attachment.key);
+    text = await fulltextOf(attachment.key, told);
     if (!clean(text)) throw Object.assign(new Error('색인된 본문이 비어 있습니다.'), {status: 404});
   } catch (error) { why = error; }
   if (!why) return {text, onlyAbstract: false, instead};
@@ -4331,9 +4538,11 @@ async function bodyToRead(item) {
 }
 
 const listen = {player: null, list: [], item: null, nodes: [], paper: null, wake: null, voices: [],
-                sleep: null, sleepAt: 0, sleepSection: '', scrolledAt: 0, chasing: false,
+                sleep: null, sleepAt: 0, sleepSection: '', scrolledAt: 0, chasing: false, chased: null, away: false,
+                goal: 0, near: Infinity, placed: false,
                 index: 0, saidTo: 0, hum: null, chaining: false, ahead: '', toldCar: '', undoLead: null, leadAt: -1,
-                bakedMarks: [], standin: false, standinAt: -1, savedAt: 0, savedPct: 0};
+                bakedMarks: [], standin: false, standinAt: -1, savedAt: 0, savedPct: 0,
+                missing: ''};     // why there are no words on the screen: 'signal', 'slow', 'other'
 
 /* The reader's exact place inside a baked audiobook, kept separately from the phone voice's own
    sentence count so reopening a paper never clamps or scales a baked index through Zotero's
@@ -4399,11 +4608,27 @@ function standinStart(key, rawTotal) {
   const savedPct = Math.min(100, Math.max(0, Number(localStorage.getItem(KEYS.pct + key)) || 0));
   let at = 0;
   if (rawTotal > 0) {
+    // How far in it was is written down beside the sentence, for that may have been counted among others: the Mac's, or
+    // with the captions. Where the two agree it was among these, and it is that one: a hundredth of a long paper is ten.
+    const among = savedAt < rawTotal && Math.round(savedAt / Math.max(1, rawTotal - 1) * 100) === savedPct;
     if (savedBaked && savedBaked.n > 1) at = placeAcross(savedBaked.i, savedBaked.n, rawTotal);
-    else if (wantsMac() && savedPct > 0) at = Math.min(rawTotal - 1, Math.round((savedPct / 100) * (rawTotal - 1)));
+    else if (wantsMac() && savedPct > 0 && !among) at = Math.min(rawTotal - 1, Math.round((savedPct / 100) * (rawTotal - 1)));
     else at = Math.min(rawTotal - 1, savedAt);
   }
   return {at, savedBaked, savedAt, savedPct};
+}
+/* The voice, its file and its sentences are one paper's. Before another is taken up they are let go of, while
+   they still go by their own paper's name: kept, they read on under the next title, and had their place
+   written down as its place and their references listed as its own. */
+function listenTo(item) {
+  if (listen.item?.key !== item.key) {
+    if (listen.player) { listen.player.stop(); listen.player = null; }
+    if (listen.baked) { listen.baked.release(); listen.baked = null; }
+    Object.assign(listen, {saying: 'raw', bakedMarks: [], list: [], nodes: [], paper: null, original: null,
+      translation: null, looking: false});
+    carNowPlaying(listen.chaining ? item : null);   // one gone on to is named while it is on its way
+  }
+  listen.item = item;
 }
 function saveListenPlace() {
   const item = listen.item;
@@ -4481,7 +4706,11 @@ export function cameBack() {
   return true;
 }
 
+/* Whether the paper that is read out is still in front of anybody, on either of its screens. What comes for its
+   voice after that starts nothing: the next opening looks for it anew. */
+const beingRead = () => !!(listen.visit || paper.visit);
 function leftListen() {
+  listen.visit = null; listen.chaining = false;
   saveListenPlace();
   if (listen.player && $('paper').hidden) listen.player.stop();
   if ($('paper').hidden) { setSleep('0'); carControls(false); }   // a timer belongs to the paper it was set on
@@ -4490,7 +4719,7 @@ function leftListen() {
 
 function playMark(button, playing) {
   if (!button) return;
-  button.setAttribute('aria-label', playing ? '일시정지' : '재생');
+  button.setAttribute('aria-label', playing ? t('일시정지') : t('재생'));
   button.innerHTML = playing
     ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h3v14H8zM13 5h3v14h-3z"/></svg>'
     : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>';
@@ -4561,6 +4790,7 @@ function paintReading(state, eventType = '') {
   if (!$('listen').hidden) {
     if (!listen.scrubbing) {
       $('listen-where').textContent = line;
+      $('listen-where').parentElement.classList.toggle('tells', state.status === 'error');
       $('listen-left').textContent = rest;
       const seek = $('listen-seek');
       seek.max = String(Math.max(0, state.total - 1));
@@ -4592,6 +4822,7 @@ function paintReading(state, eventType = '') {
   }
   if (!$('paper').hidden) {
     $('paper-where').textContent = line;
+    $('paper-where').parentElement.classList.toggle('tells', state.status === 'error');
     $('paper-left').textContent = rest;
     playMark($('paper-play'), playing);
     // The page is turned only while it is being read, so a reader who scrolled away is left alone.
@@ -4623,31 +4854,70 @@ function paintWarning() {
    down the page for a highlight. A little above the middle, because what is coming is worth more
    room than what is past. */
 const MIDDLE = 0.38, LEFT_ALONE = 6000;
-function centerOn(node, {soft = true} = {}) {
+/* Where a sentence stands in the transcript, and how much of the transcript there is to see: the bar at the foot stands
+   over the end of it, and the one at the top (`over`) does not. To a part of a pixel, for a line may fit by no more. */
+function spotOf(node) {
+  const body = $('listen-body'), page = body.getBoundingClientRect(), at = node.getBoundingClientRect(), height = body.clientHeight || 0;
+  return {top: at.top - page.top + (body.scrollTop || 0), tall: at.height, over: page.top, height,
+          seen: Math.max(0, height - $('listen-bar').getBoundingClientRect().height)};
+}
+/* How far down the transcript is for that sentence to be read. One that there is room for is moved as little from the
+   middle as it takes to be all of it between the two bars: it is the letters that have to be, and what is blank over and
+   under them may be cut (by half a pixel nothing is lost of a letter either). One that there is no room for begins at the
+   top, with nothing over its first line where that is all there is room for; and with no room for a line either, what is
+   seen is the space between two sentences. */
+function placeOf(node) {
+  const {top, tall, over, height, seen} = spotOf(node), look = typeof getComputedStyle === 'function' ? getComputedStyle(node) : {};
+  const px = name => parseFloat(look[name]) || 0, letters = px('fontSize') * 1.15;
+  const blank = px('paddingTop') + Math.max(0, px('lineHeight') - letters) / 2;
+  if (tall - 2 * blank > seen + .5) return seen < letters ? top - 8 : Math.max(top - 8, top + blank - (seen - letters) / 2);
+  const middle = top + over - height * MIDDLE + tall / 2, edge = Math.min(8, (seen - tall) / 2);
+  return Math.min(Math.max(middle, top + tall + edge - seen), top - edge);
+}
+function centerOn(node, {soft = true, slip = 0} = {}) {
   const body = $('listen-body');
-  if (!body || !node) return;
-  const height = body.clientHeight || 0;
-  if (!height) return;
-  const want = Math.max(0, Math.round((node.offsetTop || 0) - height * MIDDLE + (node.offsetHeight || 0) / 2));
-  if (Math.abs((body.scrollTop || 0) - want) < 2) return;
-  listen.chasing = true;
+  if (!body || !node || !body.clientHeight) return;
+  const want = listen.goal = Math.max(0, Math.round(placeOf(node)));
+  if (!slip && Math.abs((body.scrollTop || 0) - want) < 2) return;
+  chase();
+  if (slip) body.scrollTop += slip;
   if (typeof body.scrollTo === 'function') {
     try { body.scrollTo({top: want, behavior: soft ? 'smooth' : 'auto'}); } catch (_) { body.scrollTop = want; }
   } else body.scrollTop = want;
-  setTimeout(() => { listen.chasing = false; offerHere(); }, 700);
+}
+/* For as long as the app moves the page itself, that is not the reader looking for something else in it. On its way a page
+   comes nearer to where it was sent, and a long way takes a while: it has all of the time that it goes on for, and so has
+   a move that comes on top of another. One that is taken away from there, by more than a line or two, is in a hand. */
+function chase() {
+  listen.chasing = true; listen.near = Infinity;
+  nearly();
+}
+function nearly() {
+  clearTimeout(listen.chased);
+  listen.chased = setTimeout(() => { listen.chasing = false; offerHere(); }, 700);
+}
+function pageMoved() {
+  const far = Math.abs(($('listen-body').scrollTop || 0) - listen.goal);
+  if (listen.chasing && far < listen.near + 60) { listen.near = Math.min(listen.near, far); nearly(); }
+  else { listen.chasing = false; listen.scrolledAt = Date.now(); }
+  offerHere();
 }
 
 function paintListen(state) {
-  const node = listen.nodes[state.index];
+  const node = listen.nodes[state.index], was = node ? spotOf(node).top : 0;
   listen.index = state.index;
   paintHeard(state.index);
   for (const other of listen.nodes) if (other && other.getAttribute('aria-current')) other.removeAttribute('aria-current');
   if (!node) return;
   node.setAttribute('aria-current', 'true');
-  offerHere();
   // A reader who scrolled off to look at something is left there for a while; a driver never is.
-  if (!driving() && Date.now() - listen.scrolledAt < LEFT_ALONE) return;
-  centerOn(node);
+  // Words that were not there a moment ago are shown at their place, and not on the way to it. In others the sentence that
+  // was read until now is set smaller again, and this one, which is under it, sets out from where it was seen to be.
+  if (driving() || Date.now() - listen.scrolledAt >= LEFT_ALONE) {
+    centerOn(node, listen.placed ? {slip: Math.round(spotOf(node).top - was)} : {soft: false});
+  }
+  listen.placed = true;
+  offerHere();
 }
 
 /* A long paper is a couple of thousand sentences. They are built in one fragment and share a
@@ -4657,6 +4927,8 @@ function paintListen(state) {
 function clearTranscript() {
   const body = $('listen-body'), here = $('listen-here');
   for (const node of [...body.children]) if (node !== here) node.remove();
+  listen.away = false; listen.placed = false;
+  listen.goal = 0; chase();                // a page with nothing on it goes to its top by itself: no hand did that
   if (here) here.hidden = true;
   return body;
 }
@@ -4686,8 +4958,8 @@ function renderTranscript(list) {
    touched: a paper is thousands of lines and this runs on every one of them. */
 function paintHeard(index) {
   const nodes = listen.nodes, was = listen.saidTo || 0;
-  if (index > was) for (let i = was; i < index && i < nodes.length; i++) nodes[i]?.classList.add('said');
-  else if (index < was) for (let i = index; i < was && i < nodes.length; i++) nodes[i]?.classList.remove('said');
+  if (index > was) for (let i = was; i < index && i < nodes.length; i++) nodes[i]?.classList.add('past');
+  else if (index < was) for (let i = index; i < was && i < nodes.length; i++) nodes[i]?.classList.remove('past');
   listen.saidTo = index;
 }
 
@@ -4697,10 +4969,52 @@ function offerHere() {
   const button = $('listen-here'), body = $('listen-body');
   if (!button) return;
   const node = listen.nodes[listen.index];
-  const height = body.clientHeight || 0;
-  if (!node || $('listen').hidden || !height) { button.hidden = true; return; }
-  const top = node.offsetTop || 0, at = body.scrollTop || 0;
-  button.hidden = !(top < at - 20 || top > at + height - 40);
+  if (!node || $('listen').hidden || !body.clientHeight) { listen.away = false; button.hidden = true; return; }
+  const {top, tall, seen} = spotOf(node), at = body.scrollTop || 0;
+  // Nobody is looking away while the page is on its way there, nor when the settings leave no room for a line of it.
+  if (seen >= 40) listen.away = !listen.chasing && Math.min(top + tall, at + seen) - Math.max(top, at) < Math.min(tall, 20);
+  button.hidden = !listen.away || seen < 40;
+}
+
+/* ---- the bar under the transcript, when it is another height ----
+   It grows with its settings, in driving mode and with what it has to say. What stands over it is told how high it is, and
+   the sentence being read is brought back to where it can be read, unless the reader was looking at something else. */
+function barMoved(bring = !listen.away && (driving() || Date.now() - listen.scrolledAt >= LEFT_ALONE)) {
+  $('listen').style.setProperty('--bar', `${$('listen-bar').offsetHeight || 0}px`);
+  markRows();
+  const node = listen.nodes[listen.index];
+  if (bring && node) centerOn(node, {soft: false}); else offerHere();
+}
+/* The settings are longer than what a small phone has left for them, and it draws no bar beside what can be scrolled. */
+function markRows() {
+  const rows = $('listen-rows'), bar = $('listen-bar'), at = rows.scrollTop || 0;
+  bar.classList.toggle('rows-gone-by', at > 4);
+  bar.classList.toggle('rows-go-on', at + (rows.clientHeight || 0) < (rows.scrollHeight || 0) - 4);
+}
+/* What is chosen stands where it is, and is not seen on its way there: the rows have only now come up, or are another size. */
+function rowsAsTheyAre() {
+  for (const track of $('listen-rows').querySelectorAll('.seg')) {
+    track.classList.add('still');
+    slide(track);
+    void track.offsetWidth;
+    track.classList.remove('still');
+  }
+}
+/* From their beginning, whatever was done with them the last time. What is not on the screen can be neither scrolled nor
+   measured, so this is after they are. */
+function openRows() {
+  $('listen-rows').scrollTop = 0;
+  rowsAsTheyAre();
+}
+function showBar() {
+  $('listen-bar').hidden = false;
+  openRows();
+  barMoved();
+}
+/* Until there is something to read. Nothing stands over the transcript then, however high it was for the last paper. */
+function hideBar() {
+  $('listen-bar').hidden = true;
+  barMoved(false);
 }
 
 /* ---- the voices this phone has ----
@@ -4713,8 +5027,13 @@ const TIER_NAME = Object.fromEntries(TIERS);
 const shortVoice = name => String(name || '').replace(/\s*\((?:enhanced|premium|고품질|프리미엄)\)/i, '').trim() || '목소리';
 const voiceLabel = voice => {
   const tier = voiceTier(voice);
-  return tier === 'plain' || tier === 'novelty' ? shortVoice(voice.name) : `${shortVoice(voice.name)} · ${TIER_NAME[tier]}`;
+  return tier === 'plain' || tier === 'novelty' ? shortVoice(voice.name) : `${shortVoice(voice.name)} · ${t(TIER_NAME[tier])}`;
 };
+/* A language by its name on this screen: play.js has the Korean ones, and a phone knows them in English by itself. */
+function langOnScreen({lang, name}) {
+  if (using() !== 'en') return name;
+  try { return new Intl.DisplayNames('en', {type: 'language'}).of(lang) || name; } catch (_) { return name; }
+}
 
 function paintVoice(lang) {
   const now = $('listen-voice-now');
@@ -4722,14 +5041,13 @@ function paintVoice(lang) {
   const saved = localStorage.getItem(KEYS.voice + lang) || '';
   const chosen = listen.voices.find(v => v.voiceURI === saved);
   const auto = chosen ? null : pickVoice(listen.voices, lang, '');
-  now.textContent = chosen ? shortVoice(chosen.name) : auto ? `자동 · ${shortVoice(auto.name)}` : '자동';
+  now.textContent = chosen ? shortVoice(chosen.name) : auto ? `${t('자동')} · ${shortVoice(auto.name)}` : t('자동');
   paintVoicePicker();
 }
 
 function paintVoicePicker() {
   const mac = listen.saying === 'mac';
-  const btn = $('listen-voice');
-  if (btn) btn.hidden = mac;
+  $('listen-voice').hidden = $('listen-voice-row').hidden = mac;
   const badge = $('listen-source');
   if (!badge) return;
   if (!listen.player) { badge.hidden = true; return; }
@@ -4744,7 +5062,7 @@ function openVoiceMenu() {
   const saved = localStorage.getItem(KEYS.voice + lang) || '';
   const items = [{id: '', label: '자동 (가장 좋은 목소리)', icon: ICON.voice, run: () => chooseVoice('', lang)}];
   for (const group of groups) {
-    items.push({sep: true}, {head: `${group.name} · ${group.voices.length}`});
+    items.push({sep: true}, {head: `${langOnScreen(group)} · ${group.voices.length}`});
     for (const voice of group.voices) {
       items.push({id: voice.voiceURI, label: voiceLabel(voice), run: () => chooseVoice(voice.voiceURI, lang)});
     }
@@ -4795,7 +5113,7 @@ function paintVolume() {
   const slider = $('listen-vol'), said = $('listen-vol-now');
   const volume = readVolume();
   if (slider) slider.value = String(Math.round(volume * 100));
-  if (said) said.textContent = volume >= 1 ? '최대' : `${Math.round(volume * 100)}%`;
+  if (said) said.textContent = volume >= 1 ? t('최대') : `${Math.round(volume * 100)}%`;
 }
 
 /* ---- driving ----
@@ -4957,9 +5275,8 @@ async function skipToNextPaper() {
   listen.chaining = true;
   try {
     const title = displayTitleOf(next) || '제목 없음';
-    toast(T('다음 논문 · {0}', title));
-    await openListen(next);
-    if (listen.player && listen.item === next) { announce(title); listen.player.play(); }
+    toast(T('다음 논문 · {0}', title), {brief: true});
+    if (await openListen(next)) { announce(title); listen.player.play(); }
   } finally { listen.chaining = false; }
   return true;
 }
@@ -4974,9 +5291,9 @@ function setDriving(on) {
   paintDrivingControls();
   // Turning driving off does not take the lock screen away from a paper that is still being read.
   carControls(on || nowPlaying());
-  toast(on ? '운전 모드 · 화면 아무 데나 눌러 멈춤, 끝나면 다음 논문' : '운전 모드를 껐습니다');
-  const node = listen.nodes[listen.index];
-  if (node) centerOn(node, {soft: false});
+  toast(on ? '운전 모드 · 화면 아무 데나 눌러 멈춤, 끝나면 다음 논문' : t('운전 모드를 껐습니다'));
+  rowsAsTheyAre();
+  barMoved(true);
 }
 
 /* The next paper in the library as it is on screen, so "what comes next" is what the reader can
@@ -5007,10 +5324,9 @@ async function playOn() {
   listen.chaining = true;
   try {
     const title = displayTitleOf(next) || '제목 없음';
-    toast(T('다음 논문 · {0}', title));
-    await openListen(next);
-    // Only the paper that was actually opened is read: one with no body leaves no player behind.
-    if (listen.player && listen.item === next) { announce(title); listen.player.play(); }
+    toast(T('다음 논문 · {0}', title), {brief: true});
+    // Only the paper that was actually opened is read: one with no body leaves nothing to read.
+    if (await openListen(next)) { announce(title); listen.player.play(); }
   } finally { listen.chaining = false; }
   return true;
 }
@@ -5054,7 +5370,11 @@ function carControls(on) {
   // file holds its own session on iOS and a competing <audio> element can interrupt it.
   const needHum = on && listen.saying !== 'mac';
   const hum = needHum ? silentLoop() : listen.hum;
-  if (hum) { try { if (needHum) hum.play(); else hum.pause(); } catch (_) {} }
+  // Left before it had begun to sound, it says that it was interrupted: that is what was asked for.
+  if (hum && (needHum || !hum.paused)) {
+    try { const begun = needHum ? hum.play() : hum.pause(); if (begun && begun.catch) begun.catch(() => {}); } catch (_) {}
+  }
+  if (!on) carNowPlaying(null);
   if (!session || typeof session.setActionHandler !== 'function') return;
   const act = fn => () => { if (listen.player) fn(listen.player); };
   const handlers = on ? {play: act(p => p.play()), pause: act(p => p.pause()),
@@ -5066,19 +5386,21 @@ function carControls(on) {
     try { session.setActionHandler(name, handler); } catch (_) {}
   }
 }
-function carNowPlaying(item, playing) {
+/* The paper being read, or none: one that has been left is not still paused there under its name. */
+function carNowPlaying(item, playing = false) {
   const session = navigator.mediaSession;
   if (!session) return;
-  // Said once per paper and per stop or start, not once per sentence.
-  const said = `${item ? item.key : ''}:${playing}`;
-  if (listen.toldCar === said) return;
-  listen.toldCar = said;
   try {
-    if (item && typeof MediaMetadata === 'function') {
-      session.metadata = new MediaMetadata({title: displayTitleOf(item) || '논문',
-        artist: authorsOf(item) || '논문', album: venueOf(item) || ''});
+    // Named once per paper and per stop or start, not once per sentence.
+    const said = `${item ? item.key : ''}:${playing}`;
+    if (listen.toldCar !== said) {
+      session.metadata = item && typeof MediaMetadata === 'function'
+        ? new MediaMetadata({title: displayTitleOf(item) || '논문', artist: authorsOf(item) || '논문', album: venueOf(item) || ''}) : null;
+      listen.toldCar = said;
     }
-    session.playbackState = playing ? 'playing' : 'paused';
+    /* Whether it is being read is said every time. Safari writes that there by itself whenever a sound is started or told
+       to stop, even one that had stopped already, and goes by the last of them. */
+    session.playbackState = !item ? 'none' : playing ? 'playing' : 'paused';
   } catch (_) {}
 }
 
@@ -5086,23 +5408,47 @@ function carNowPlaying(item, playing) {
    one, it can be heard in place of the original: the same player, the same sections, the same
    everything — the words are just in the reader's own language. Asked for once per paper and then
    kept, because it is one more request over a phone's signal. */
-const TRANSLATIONS = new Map();
-function translationIn(rows) {
-  const notes = rows.filter(row => row.data && row.data.itemType === 'note' && isTranslation(row.data.note));
-  // The most recent one wins: a paper translated twice is a paper translated better.
-  const note = notes.sort((a, b) => String(b.data.dateModified || '').localeCompare(String(a.data.dateModified || '')))[0];
-  return note ? {key: note.key, html: note.data.note, target: noteTarget(note.data.note)} : null;
+const TRANSLATIONS = new Map();      // a paper → {notes: the newest first, all: Zotero itself was asked}
+/* A translation note: `target` is the language its title says it is in — "(KO)", or the Mac's "(EN-US)" — and `lang` the one
+   it is in, which for Korean and English its letters tell: a phone before this could save Korean as "(EN)". */
+function translationNote(key, html) {
+  const said = noteTarget(html).split('-')[0], target = /^(ko|en|ja|zh|de|fr|es)$/.test(said) ? said : '';
+  const words = languageOf(parseNotePairs(html).pairs.map(pair => pair.translation).join(' '));
+  return {key, html, target, lang: /^(ko|en)?$/.test(target) ? words || target : target};
+}
+// The most recent one comes first: a paper translated twice is a paper translated better.
+const translationsIn = rows => rows
+  .filter(row => row.data && row.data.itemType === 'note' && isTranslation(row.data.note))
+  .sort((a, b) => String(b.data.dateModified || '').localeCompare(String(a.data.dateModified || '')))
+  .map(row => translationNote(row.key, row.data.note));
+/* The one in this language: to be shown it is enough that it is, and to be added to (`own`) it has to say so as well. To be
+   heard no language is asked for, and it is the newest that is not in the paper's own. */
+function translationFrom(item, lang, own) {
+  const {notes} = TRANSLATIONS.get(item.key);
+  if (!lang) return notes.find(note => note.lang !== languageOf(displayTitleOf(item))) || notes[0] || null;
+  const its = notes.filter(note => (own ? note.target === lang && !(lang === 'en' && note.lang === 'ko') : (note.lang || lang) === lang));
+  return its.find(note => note.target === lang) || its[0] || null;
 }
 /* Out of this phone's own copy, or from Zotero if it was made since the last sync; null when there is
    none. With nobody to ask it fails rather than say so: "no signal" kept as "none" hid the translation
    until the app was next started, and had a second note saved beside the first. */
-async function askTranslation(item) {
-  if (TRANSLATIONS.has(item.key)) return TRANSLATIONS.get(item.key);
-  const found = translationIn(await heldChildren(item.key, {marks: false}).catch(() => []))
-    || translationIn(await askChildren(item.key));
-  // One saved from this phone while the question was out is the newer of the two.
-  if (!TRANSLATIONS.has(item.key)) TRANSLATIONS.set(item.key, found);
-  return TRANSLATIONS.get(item.key);
+async function askTranslation(item, lang = '', own = false) {
+  if (!TRANSLATIONS.has(item.key)) {
+    const held = translationsIn(await heldChildren(item.key, {marks: false}).catch(() => []));
+    if (!TRANSLATIONS.has(item.key)) TRANSLATIONS.set(item.key, {notes: held, all: false});
+  }
+  const found = translationFrom(item, lang, own);
+  if (found || TRANSLATIONS.get(item.key).all) return found;
+  const told = translationsIn(await askChildren(item.key));
+  // One saved from this phone while the question was out is the newer.
+  const ours = (TRANSLATIONS.get(item.key)?.notes || []).filter(note => note.ours);
+  TRANSLATIONS.set(item.key, {notes: [...ours, ...told.filter(note => !ours.some(one => one.key === note.key))], all: true});
+  return translationFrom(item, lang, own);
+}
+/* What was saved from here, or has just been read from Zotero, is the newest there is of it. */
+function nowTranslated(itemKey, key, html) {
+  const {notes = [], all = false} = TRANSLATIONS.get(itemKey) || {};
+  TRANSLATIONS.set(itemKey, {notes: [{...translationNote(key, html), ours: true}, ...notes.filter(note => note.key !== key)], all});
 }
 /* The same for something that has to know before it goes on, and so does not wait long. */
 const translationFor = item => inTime(askTranslation(item)).catch(() => null);
@@ -5122,32 +5468,56 @@ function wordsAfterAll(item, {text, instead = ''}) {
   }).catch(() => {});
 }
 
-async function openListen(item) {
-  listen.item = item;
-  listen.instead = '';
+/* In place of the words: why they are not here, and what there is to do about it. */
+function nothingToRead(error, pressed) {
+  listen.missing = wantOf(error);
+  const card = el('section', {class: 'card'}, clearTranscript());
+  el('h3', {text: error.slow ? t('본문을 가져오는 중…')
+    : listen.missing === 'signal' ? t('본문을 가져오지 못했습니다') : t('읽을 본문이 없습니다')}, card);
+  el('p', {class: 'muted small', text: error.message}, card);
+  onceMore(card, how => openListen(listen.item, how), error, pressed);
+  if (error.slow) return;
+  if (listen.player) { listen.player.stop(); listen.player = null; }
+  if (listen.baked) { listen.baked.release(); listen.baked = null; }
+  listen.list = []; listen.nodes = [];
+  hideBar();
+  carControls(false);      // nor is anything read on the lock screen, where one gone on to is named already
+}
+/* True once the paper is there to be read. What it waits for may come when the screen has been closed or has
+   gone on to another paper: then it is nobody's, and nothing is done with it. */
+async function openListen(item, {pressed = null, afresh = false} = {}) {
+  listenTo(item);
+  const visit = listen.visit = {}, left = () => listen.visit !== visit;
+  listen.instead = ''; listen.missing = '';
   listen.lookAt = null; listen.ownVoiceAsked = false;
   state.resumeDismissed = false;
   localStorage.setItem(KEYS.last, item.key);   // so the library can offer to carry on
   localStorage.setItem(KEYS.kind, 'listen');
   localStorage.setItem(KEYS.lastListen, item.key);
   localStorage.setItem(KEYS.lastListenAt, String(Date.now()));
-  $('listen-title').textContent = displayTitleOf(item) || '논문';
+  $('listen-title').textContent = displayTitleOf(item) || t('논문');
   const body = clearTranscript();
-  $('listen-bar').hidden = true;
+  listen.scrolledAt = 0;                   // whoever looked for something did so in what was there before
+  hideBar();
   openSheet('listen', leftListen);
   el('p', {class: 'muted small', text: '본문을 가져오는 중…'}, body);
 
-  let said, kept = false, words = null;
-  try {
-    // A voice kept on this phone does not wait on words that would have to be fetched: it has its own.
-    kept = wantsMac() && await voiceKept(item);
-    words = bodyToRead(item);
-    said = await (kept ? inTime(words) : words);
-  } catch (error) {
+  // A voice kept on this phone does not wait on words that would have to be fetched: it has its own.
+  const kept = wantsMac() && await voiceKept(item);
+  const slow = patience(() => { if (!left()) nothingToRead(stillWaiting(), pressed); });
+  const words = bodyToRead(item, {onPart: slow.heard, afresh});
+  words.then(slow.stop, slow.stop);
+  let said = await (kept ? inTime(words) : words).catch(() => null);
+  if (left()) return false;
+  const late = !said;
+  if (late && wantsMac()) {
     // Even if Zotero Cloud hasn't indexed fulltext yet (and there's no abstract), a paper the Mac
     // already baked on Dropbox can still be played directly at its exact saved position.
-    const bakedOnly = wantsMac() ? await findBaked(item).catch(() => null) : null;
-    if (bakedOnly && listen.item === item) {
+    // One kept without its times has to send for them, and the words may well be here before they are.
+    const voice = findBaked(item).catch(() => null);
+    const bakedOnly = await Promise.race([voice, words.then(() => null, () => voice)]);
+    if (left()) return false;
+    if (bakedOnly) {
       const made = bakedEngine(bakedOnly, bakedOnly.marks);
       if (made.marks.length) {
         if (listen.baked) listen.baked.release();
@@ -5160,7 +5530,8 @@ async function openListen(item) {
         listen.standin = true; listen.standinAt = 0;
         const rate = readRate();
         if (useBaked({resumeSaved: true})) {
-          if (words) words.then(late => wordsAfterAll(item, late)).catch(() => {});
+          slow.stop(); listen.missing = '';
+          words.then(came => wordsAfterAll(item, came)).catch(() => {});
           buildRates(rate); buildSizes(); buildScope(); buildChain(); paintVolume(); buildSections();
           $('listen').classList.toggle('driving', driving());
           $('listen-drive').setAttribute('aria-pressed', String(driving()));
@@ -5168,45 +5539,44 @@ async function openListen(item) {
           carControls(driving());
           setSleep('0');
           for (const option of $('listen-sleep').querySelectorAll('option')) option.selected = option.value === '0';
-          $('listen-bar').hidden = false;
-          return;
+          showBar();
+          return true;
         }
       }
       made.release();
     }
-    clearTranscript();
-    const card = el('section', {class: 'card'}, body);
-    el('h3', {text: '읽을 본문이 없습니다'}, card);
-    el('p', {class: 'muted small', text: error.message}, card);
-    /* The paper before this one is let go of here. Carrying on to the next paper has already
-       changed which paper this screen is about, and a player left reading the last one would
-       read it again under the new one's name — and write its place under the new one's key. */
-    if (listen.player) { listen.player.stop(); listen.player = null; }
-    if (listen.baked) { listen.baked.release(); listen.baked = null; }
-    listen.list = []; listen.nodes = [];
-    $('listen-bar').hidden = true;
-    return;
   }
+  // No voice that can be followed: the words were only late, and they are waited for after all.
+  if (late) try { said = await words; } catch (error) {
+    if (!left()) nothingToRead(error, pressed);
+    return false;
+  }
+  if (left()) return false;
   const {text, onlyAbstract} = said;
-  listen.instead = said.instead || '';
+  listen.instead = said.instead || ''; listen.missing = '';
 
   const paper = readable(text, {title: displayTitleOf(item)});
   listen.paper = paper;
-  if (onlyAbstract && !kept) {
+  // Said when it is the phone's own voice that reads: the Mac's has the whole of the paper.
+  const onlySo = () => {
+    if (!onlyAbstract) return;
     if (said.offline) toast('신호가 없어 초록만 읽습니다');
     else toast('본문 색인이 없어 초록을 읽습니다');
-  }
+  };
+  if (late || !kept) onlySo();
   const engine = speechEngine(window);
   if (!engine.available()) {
     body.textContent = '';
     el('p', {class: 'muted small', text: '이 폰에서 음성을 쓸 수 없습니다.'}, body);
-    return;
+    return false;
   }
 
   listen.original = paper;
   /* A translation is one more choice on this screen, so the paper does not wait to hear whether there
      is one, unless that is what was being listened to. Heard of later, it is offered then. */
-  listen.translation = wantsMac() ? null : await translationFor(item);
+  const translation = wantsMac() ? null : await translationFor(item);
+  if (left()) return false;
+  listen.translation = translation;
   askTranslation(item).then(found => {
     if (!found || listen.item !== item || listen.translation) return;
     listen.translation = found;
@@ -5217,17 +5587,21 @@ async function openListen(item) {
   if (listen.baked) { listen.baked.release(); listen.baked = null; }
   listen.bakedMarks = [];
   findBaked(item).then(found => {
-    if (listen.item !== item) return;
+    if (left()) return;
     if (!found) { listen.standin = false; return; }
     listen.baked = bakedEngine(found, found.marks);
-    if (!listen.baked.marks.length) { listen.baked.release(); listen.baked = null; listen.standin = false; return; }
+    if (!listen.baked.marks.length) {
+      listen.baked.release(); listen.baked = null; listen.standin = false;
+      if (kept && !late) onlySo();
+      return;
+    }
     buildSaying();
     /* The Mac's voice is the whole reason the paper was baked, so it is what reads — the phone's
        own voice stands in until the file is found, and stays only if that is what was asked for.
        A choice made by hand is kept: 원문 means the phone's voice, 번역 means the translation. */
     if (wantsMac()) useBaked({resumeSaved: true});
     else listen.standin = false;
-  }).catch(() => { if (listen.item === item) listen.standin = false; });
+  }).catch(() => { if (!left()) listen.standin = false; });
   listen.saying = listen.translation && localStorage.getItem(KEYS.said) === 'tr' ? 'tr' : 'raw';
   if (listen.saying === 'tr') listen.paper = fromNote(listen.translation.html, {title: displayTitleOf(item)});
   buildSaying();
@@ -5257,6 +5631,7 @@ async function openListen(item) {
   // The voices arrive late on iOS; refill the menu when they do.
   try {
     speechSynthesis.addEventListener('voiceschanged', () => {
+      if (left()) return;
       listen.voices = engine.voices();
       paintVoice(lang);
       if (!localStorage.getItem(KEYS.voice + lang)) {
@@ -5280,8 +5655,9 @@ async function openListen(item) {
   carControls(driving());
   setSleep('0');
   for (const option of $('listen-sleep').querySelectorAll('option')) option.selected = option.value === '0';
-  $('listen-bar').hidden = false;
+  showBar();
   paintReading(listen.player.state());
+  return true;
 }
 
 /* The parts of a paper, so a reader who wants the Results can have them. */
@@ -5289,7 +5665,7 @@ function buildSections() {
   const select = $('listen-section');
   select.textContent = '';
   const found = sectionsOf(listen.list);
-  const first = el('option', {value: '', text: found.length ? '처음부터' : '구간 없음'}, select);
+  const first = el('option', {value: '', text: found.length ? '처음부터' : t('구간 없음')}, select);
   first.selected = true;
   const ticks = $('listen-ticks');
   if (ticks) ticks.textContent = '';
@@ -5333,9 +5709,11 @@ function buildSizes() {
   for (const [value, label] of SIZES) {
     const button = el('button', {type: 'button', 'aria-pressed': String(value === now), text: label}, track);
     button.addEventListener('click', () => {
+      const bring = !listen.away;
       setReadSize(value);
       for (const other of track.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
       slide(track);
+      barMoved(bring);          // every sentence over the one being read is another height as well
     });
   }
   requestAnimationFrame(() => slide(track));
@@ -5347,7 +5725,7 @@ function buildRates(current, track = $('listen-rate')) {
   for (const rate of RATES) {
     const button = el('button', {type: 'button', 'aria-pressed': String(Math.abs(rate - current) < 0.01), text: `${rate}×`}, track);
     button.addEventListener('click', () => {
-      listen.player.setRate(rate);
+      if (listen.player) listen.player.setRate(rate);
       localStorage.setItem(KEYS.rate, String(rate));
       for (const other of track.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
       slide(track);
@@ -5843,7 +6221,7 @@ async function takeBakedOver() {
   listen.looking = true;
   try {
     const found = await findBaked(item, {refresh: true});
-    if (!found || listen.item !== item || listen.baked) return false;
+    if (!found || listen.item !== item || listen.baked || !beingRead()) return false;
     const made = bakedEngine(found, found.marks);
     if (!made.marks.length) { made.release(); return false; }
     listen.baked = made;
@@ -5888,7 +6266,14 @@ function watchBaked(baked) {
   if (!baked || !baked.audio || baked.watchingError) return;
   baked.watchingError = true;
   baked.audio.addEventListener('error', async () => {
-    if (listen.saying !== 'mac') return;
+    const over = () => {
+      if (listen.saying !== 'mac' || listen.baked !== baked) return true;
+      if (beingRead()) return false;
+      baked.release(); listen.baked = null; listen.saying = 'raw';
+      carNowPlaying(null);
+      return true;
+    };
+    if (over()) return;
     // Dropbox temporary links expire after 4 hours: if this page stayed open that long, try one
     // silent link refresh at the exact saved mark before dropping to the phone's own voice.
     const aged = baked.streamed && (Date.now() - (baked.createdAt || 0) > BAKED_LINK_TTL);
@@ -5900,15 +6285,18 @@ function watchBaked(baked) {
       baked.refreshed = true;
       saveListenPlace();
       const fresh = await findBaked(item, {refresh: true}).catch(() => null);
-      if (fresh && listen.item === item && listen.saying === 'mac') {
+      if (over()) return;
+      if (fresh) {
         const next = bakedEngine(fresh, fresh.marks);
         if (next.marks.length) {
           next.refreshed = true;
-          if (listen.baked) listen.baked.release();
+          baked.release();
           listen.baked = next;
           listen.standin = true;
           listen.standinAt = listen.player ? listen.player.state().index : 0;
-          if (useBaked({play: !halted, resumeSaved: true})) return;
+          // As does one that has not been put on since it was opened.
+          const idle = !listen.player || ['idle', 'done'].includes(listen.player.state().status);
+          if (useBaked({play: !halted && !idle, resumeSaved: true})) return;
         }
         next.release();
       }
@@ -6128,31 +6516,37 @@ function notHere(error) {
   if (!error.offline && !isOffline(error)) throw error;
   throw Object.assign(new Error(t('신호가 없습니다. 이 PDF는 아직 이 폰에 저장되지 않았습니다.')), {offline: true});
 }
-const fileBytes = (attachment, onStep) => comingIn(paperFile({
-  attachment, base: dropbox.base, gdriveBase: gdrive.base, cache: fileCache, dropbox, gdrive, onStep,
-  zoteroFile: async key => (await api(`/items/${key}/file`, patiently())).arrayBuffer()
-})).catch(notHere);
+const fileBytes = (attachment, told) => whatComes(`file ${attachment.key}`, ({onStep, onPart}) => comingIn(paperFile({
+  attachment, base: dropbox.base, gdriveBase: gdrive.base, cache: fileCache, dropbox, gdrive, onStep, onPart,
+  zoteroFile: async key => wholeOf(await api(`/items/${key}/file`, patiently()), onPart)
+})), told).catch(notHere);
 
 function offerArticleFallback() {
   const msg = $('paper-msg');
-  if (!msg || msg.hidden || !paper.pdfError || !paper.article || !paper.article.hasBody) return;
+  if (!msg || !paper.pdfError || !paper.article || !paper.article.hasBody) return;
   const card = msg.querySelector('.card');
   if (!card || card.querySelector('[data-open-article]')) return;
   const row = card.querySelector('.actions') || el('div', {class: 'actions'}, card);
   const btn = el('button', {class: 'secondary', type: 'button', 'data-open-article': '1', text: '읽기 모드로 보기'}, row);
-  btn.addEventListener('click', () => {
-    showPaperMessage(false);
-    applyPaperViewMode('read', {save: false, syncPage: false});
-  });
+  btn.addEventListener('click', () => applyPaperViewMode('read', {save: false, syncPage: false}));
 }
 
-function paperTrouble(error) {
+/* Not an answer, and not the want of one: it is still waited for, and meanwhile there is something else to do. */
+const stillWaiting = () => Object.assign(new Error(t('신호가 느려 아직 받지 못했습니다. 계속 기다리는 중입니다.')), {slow: true});
+/* What a screen is without: only for want of a signal, which it is asked for again as soon as there is one; still on
+   its way; or refused, which is for the reader to ask again. */
+const wantOf = error => (error.slow ? 'slow' : noSignal(error) ? 'signal' : 'other');
+
+function paperTrouble(error, pressed) {
+  const reading = paper.pdfError && !$('paper-stage').hidden;     // its words, which this is not put in front of
   paper.pdfError = true;
+  paper.missing = wantOf(error);
+  if (paper.viewer) { paper.viewer.destroy(); paper.viewer = null; }
   const msg = $('paper-msg');
-  showPaperMessage(true);
+  if (!reading) showPaperMessage(true);
   msg.textContent = '';
   const card = el('section', {class: 'card'}, msg);
-  el('h3', {text: 'PDF를 열지 못했습니다'}, card);
+  el('h3', {text: error.slow ? t('PDF를 찾는 중…') : t('PDF를 열지 못했습니다')}, card);
   el('p', {class: 'muted small', text: error.message}, card);
   if (error.missing) {
     const checkedPath = (error.source && error.source.path)
@@ -6187,10 +6581,36 @@ function paperTrouble(error) {
     const go = el('button', {class: 'primary', type: 'button', text: label}, row);
     go.addEventListener('click', () => openSettings());
   }
+  onceMore(card, how => fetchPaper(how), error, pressed);
   offerArticleFallback();
 }
+/* After whatever else there is to do about it. `pressed`: this card is what came of having asked again. It is gone and
+   back before it can be seen to have been, so that is said, and whoever pressed with a key is left on the button. */
+function onceMore(card, run, error, pressed) {
+  const row = card.querySelector('.actions') || el('div', {class: 'actions'}, card);
+  const button = el('button', {class: row.children.length ? 'secondary' : 'primary', type: 'button', text: '다시 시도'}, row);
+  button.addEventListener('click', () => run({pressed: {held: document.activeElement === button}}));
+  if (!pressed) return;
+  if (!error.slow) toast(noSignal(error) ? '신호가 없습니다. 신호가 있을 때 다시 눌러 주세요.' : card.querySelector('h3').textContent);
+  if (pressed.held && (!document.activeElement || document.activeElement === document.body)) button.focus();
+}
 
-const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 0, marks: [], localMarks: [], markHints: new Map(), text: [],
+/* The phone says it has a signal again, or the app has been come back to, which is when it may have one: what the
+   screen on top is without for want of it is asked for again. A reader who has turned to the words meanwhile is
+   left with them, and one the phone is still waiting for is left to come — unless there was no signal in between
+   (`cut`), which it will not have lived through. */
+function signalBack({cut = false} = {}) {
+  if (navigator.onLine === false) return;
+  if (paper.visit) {
+    if (!$('paper-msg').hidden && (paper.missing === 'signal' || (cut && paper.missing === 'slow'))) fetchPaper({afresh: cut});
+    else if (paper.unheard) readAlong(paper.item, paper.attachment).catch(() => {});
+  } else if (listen.visit && (listen.missing === 'signal' || (cut && listen.missing === 'slow'))) openListen(listen.item, {afresh: cut});
+}
+
+/* `visit` is this opening of a paper, and nothing once it has been closed: whatever was waited for looks here
+   before it is put on the screen, for the paper may have been left meanwhile, or the next one opened, or the
+   same one again. `marksOf`: the paper whose `marks` those are, which may outlast the visit. */
+const paper = {viewer: null, item: null, visit: null, attachment: null, following: 0, pages: 0, marks: [], marksOf: '', localMarks: [], markHints: new Map(), text: [],
                // What the mark bar is showing, if anything: words held ('picked') or a mark tapped ('made').
                picked: null, tapped: null, mode: '',
                // Apple Pencil / freehand ink drawing mode in PDF view.
@@ -6198,6 +6618,8 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                // Auto-converted mobile article reader ('read') vs original PDF ('pdf').
                viewMode: 'read', article: null, articlePages: null, pageSizes: null, articlePage: 1, initialPage: 1,
                artObserver: null, renderedFigs: new Set(), figQueue: [], figBusy: false, pdfError: false,
+               // Why its page is not here ('signal', 'slow', 'other'), and whether its words are not for want of a signal.
+               missing: '', ask: null, unheard: false, askWords: null,
                // Figures/tables, references and outline extracted from the open PDF.
                guide: null, guideLoading: false, navTab: 'figs', navQuery: '', refSort: 'num',
                navObserver: null, navQueue: [], navBusy: false, thumbCache: new Map(),
@@ -6209,7 +6631,7 @@ const paper = {viewer: null, item: null, attachment: null, following: 0, pages: 
                trOpen: false, trLayout: 'stack', trTarget: 'ko', trBlocks: [], trMap: new Map(),
                trPending: new Set(), trFailed: new Set(), trSource: '', trActiveId: '',
                trAllBusy: false, trAllAbort: null, trObserver: null, trSyncLock: 0, trSaveTimer: null,
-               trLoadedKey: '', trSeen: ''};
+               trLoadedKey: '', trSeen: '', trSavedFrom: ''};
 
 export function paperViewMode(held) {
   return held === 'pdf' ? 'pdf' : 'read';
@@ -6409,14 +6831,13 @@ function showPageNow(on) {
 function showPaperMessage(on) {
   $('paper-msg').hidden = !on;
   $('paper-stage').hidden = on;
+  $('paper-view').hidden = paper.viewMode === 'read';      // a message is put in front of it; what was chosen stays chosen
   if (on) {
-    $('paper-view').hidden = true;
     $('paper-article').hidden = true;
     $('paper-progress').hidden = true;
     $('paper-strip').hidden = true;
   } else {
     $('paper-article').hidden = paper.viewMode !== 'read';
-    $('paper-view').hidden = paper.viewMode === 'read';
     $('paper-progress').hidden = paper.viewMode !== 'read';
     renderPaperStrip();
   }
@@ -6436,6 +6857,7 @@ function disconnectArticleObserver() {
 }
 
 function leftPaper() {
+  paper.visit = null;
   $('paper').classList.remove('bare');
   showPageNow(false);
   showMenu(false);
@@ -6484,15 +6906,21 @@ function leftPaper() {
   $('paper-strip').hidden = true;
   $('paper-strip').textContent = '';
   saveListenPlace();
-  if (listen.player && $('listen').hidden) listen.player.stop();
+  if ($('listen').hidden) { if (listen.player) listen.player.stop(); carControls(false); }
   holdScreen(false);
+}
+
+/* How far the page is enlarged. As it is, or with no page at all, there is nothing to make smaller. */
+function paintZoom(value) {
+  paper.lastZoom = value || 1;
+  for (const id of ['paper-out', 'paper-zoom-fit']) if ($(id)) $(id).disabled = paper.lastZoom <= 1.001;
 }
 
 async function openPaper(item, {at = 0} = {}) {
   setPaperInk(false);
   paper.inkUndo = [];
   paper.inkRedo = [];
-  paper.lastZoom = 1;
+  paintZoom(1);
   paper.pages = 0;
   paper.wordCount = 0;
   paper.textPartial = false;
@@ -6511,7 +6939,7 @@ async function openPaper(item, {at = 0} = {}) {
   paper.following = 0;
   paper.bytes = null;
   paper.attachment = null;
-  paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.pdfError = false;
+  paper.article = null; paper.articlePages = null; paper.pageSizes = null; paper.pdfError = false; paper.unheard = false;
   paper.guide = null; paper.guideLoading = false; paper.pins = []; paper.activePin = null; paper.lbFig = null;
   paper.lbOpenedAt = 0; paper.pinOpenedAt = 0; paper.activeCiteKey = ''; paper.activeSection = ''; paper.artLastTop = 0;
   paper.jumpOrigin = null; clearTimeout(paper.jumpTimer); paper.jumpTimer = null; paper.activeJumpId = '';
@@ -6532,11 +6960,13 @@ async function openPaper(item, {at = 0} = {}) {
   paper.articlePage = paper.initialPage;
   hideMarkBar({keep: false});
   closePaperOverlays();
-  if (!paper.item || paper.item.key !== item.key) paper.marks = [];
+  if (paper.marksOf !== item.key) paper.marks = [];
+  paper.marksOf = item.key;
   $('paper-jump').hidden = true;
   $('paper-finder').hidden = true;
   showMenu(false);
   $('paper-q').value = '';
+  if ($('paper-q-clear')) $('paper-q-clear').hidden = true;
   $('paper-found').textContent = '';
   $('paper-nav-q').value = '';
   paper.text = [];
@@ -6553,14 +6983,17 @@ async function openPaper(item, {at = 0} = {}) {
   $('paper-bar').classList.toggle('compact', foldedBar);
   $('paper-bar-fold').setAttribute('aria-expanded', String(!foldedBar));
   paper.item = item;
-  listen.item = item;
+  listenTo(item);
+  // Pressed in the paper before and not answered yet: that is no reason for a dead button in this one.
+  for (const id of ['paper-done', 'paper-finish-done']) if ($(id)) $(id).disabled = false;
+  if ($('paper-tr-save')) $('paper-tr-save').disabled = trOut.has(item.key);
   // The library offers back whichever of the two a paper was last left in the middle of.
   state.resumeDismissed = false;
   localStorage.setItem(KEYS.last, item.key);
   localStorage.setItem(KEYS.kind, 'read');
   localStorage.setItem(KEYS.lastRead, item.key);
   localStorage.setItem(KEYS.lastReadAt, String(Date.now()));
-  $('paper-title').textContent = displayTitleOf(item) || '논문';
+  $('paper-title').textContent = displayTitleOf(item) || t('논문');
   $('paper-view').textContent = '';
   $('paper-article').textContent = '';
   $('paper-strip').hidden = true;
@@ -6589,32 +7022,46 @@ async function openPaper(item, {at = 0} = {}) {
   if ($('paper-finish')) $('paper-finish').hidden = true;
   if ($('paper-eta')) $('paper-eta').hidden = true;
   openSheet('paper', leftPaper);
+  $('paper-sub').scrollLeft = 0;      // from where the paper before had it moved to, now that it can be seen: what is hidden stays put
+  paper.visit = {};
+  await fetchPaper();
+}
+
+/* The file of the paper on the screen, and its words and its marks. When the file would not come it is asked for
+   again from here, without closing the paper: what is here of it stays, and a voice that is reading reads on. */
+async function fetchPaper({pressed = null, afresh = false} = {}) {
+  const {item, visit} = paper, ask = paper.ask = {}, left = () => paper.visit !== visit || paper.ask !== ask;
+  paper.missing = '';
   const msg = $('paper-msg');
   showPaperMessage(true);
   msg.textContent = '';
   const waiting = el('p', {class: 'muted small', text: 'PDF를 찾는 중…'}, msg);
+  const slow = patience(() => { if (!left()) paperTrouble(stillWaiting(), pressed); });
 
   let attachment = null;
   try {
     attachment = await attachmentOf(item.key, 'file_meta');
+    if (left()) return;
     if (!attachment) throw new Error('이 문헌에는 PDF 첨부가 없습니다.');
     // A mark hangs off the FILE, not off the paper: one hung off the paper is refused.
     paper.attachment = attachment;
-    if (paper.item === item) paintInstead(otherFile(attachment.instead));
+    paintInstead(otherFile(attachment.instead));
     /* The voice and the marks do not wait for the page to be drawn, and they are wanted even when
        it cannot be: a paper whose file is out of reach can still be listened to and searched. */
-    readAlong(item, attachment).catch(() => {});
+    if (!paper.text.length || (paper.textPartial && !nowPlaying())) readAlong(item, attachment, {afresh}).catch(() => {});
     loadMarks(item).catch(() => {});
-    const bytes = await fileBytes(attachment, step => { waiting.textContent = step; });
+    const bytes = await fileBytes(attachment, {onStep: step => { waiting.textContent = t(step); }, onPart: slow.heard, afresh});
+    slow.stop();
     if (bytes && bytes.byteLength && item && item.key) {
       noteCachedPaper(item.key);
       DB.get('file_meta', attachment.key).then(m => {
         if (m && !m.paperKey) return DB.put('file_meta', [{...m, paperKey: item.key}]);
       }).catch(() => {});
     }
-    waiting.textContent = '여는 중…';
+    waiting.textContent = t('여는 중…');
     const pdfjs = await loadPdfjs();
-    if ($('paper').hidden) return;
+    if (left()) return;      // the file it waited for is on this phone now, for the next time
+    paper.pdfError = false; paper.missing = '';
     showPaperMessage(false);
     if (paper.viewMode === 'read') renderPaperArticle();
     paper.viewer = createViewer({
@@ -6626,11 +7073,7 @@ async function openPaper(item, {at = 0} = {}) {
         paper.lastReportedPage = n;
         if (paper.viewMode === 'pdf' || !$('paper-count').textContent) reportPaperPage(n, total);
       },
-      onZoom: value => {
-        paper.lastZoom = value || 1;
-        $('paper-out').disabled = value <= 1.001;
-        if ($('paper-zoom-fit')) $('paper-zoom-fit').disabled = value <= 1.001;
-      },
+      onZoom: paintZoom,
       /* Words held: the bar comes up under them. Nothing held: it goes away again. */
       onSelect: picked => { if (picked) drawMarkBar('picked', picked); else if (paper.mode === 'picked') hideMarkBar(); },
       /* A tap on a mark already made is about that mark. */
@@ -6650,6 +7093,7 @@ async function openPaper(item, {at = 0} = {}) {
     const deferredOpen = paper.viewMode === 'read';
     if (typeof paper.viewer.setHideLineNumbers === 'function') paper.viewer.setHideLineNumbers(lineNumsHidden());
     await paper.viewer.open(bytes.slice(0), {...PDF_ASSETS, deferDraw: deferredOpen});   // pdf.js takes the buffer over; the kept copy must survive
+    if (left()) return;
     paper.bytes = bytes;
     if ($('paper-ink')) $('paper-ink').disabled = false;
     // If the reader switched from Read -> PDF while pdf.js was opening, render the visible pages now.
@@ -6668,8 +7112,8 @@ async function openPaper(item, {at = 0} = {}) {
       toast('글자를 길게 누르면 줄을 그을 수 있습니다');
     }
   } catch (error) {
-    paperTrouble(error);
-  }
+    if (!left()) paperTrouble(error, pressed);
+  } finally { slow.stop(); }
 }
 
 function reportPaperPage(n, total) {
@@ -6716,14 +7160,27 @@ function paintInstead(said) {
 }
 /* The player on the PDF screen: the same one the transcript uses, so a paper carries on from
    where it was left whichever screen it is read on. */
-async function readAlong(item, attachment) {
-  const bar = $('paper-bar');
-  for (const id of ['paper-prev', 'paper-play', 'paper-next']) $(id).hidden = false;
+async function readAlong(item, attachment, told) {
+  const visit = paper.visit, ask = paper.askWords = {}, left = () => paper.visit !== visit || paper.askWords !== ask;
+  paper.unheard = false;
+  /* Being read already in the Mac's voice (its PDF was opened from the listening screen), it is read on as it is, and
+     that voice has the whole of the paper: it can be stopped from here at once, whether the words come or not. */
+  const macReads = () => {
+    if (listen.saying !== 'mac' || !listen.baked || !listen.player) return false;
+    startVoiceBar(readRate());
+    return true;
+  };
+  macReads();
   const engine = speechEngine(window);
   if (!engine.available() || !attachment) return;
   let text = '', onlyAbstract = false, instead = '';
-  try { ({text, onlyAbstract, instead = ''} = await bodyToRead(item)); } catch (error) { sayNoVoice(true, error); return; }
-  if ($('paper').hidden || paper.item !== item) return;
+  try { ({text, onlyAbstract, instead = ''} = await bodyToRead(item, told)); } catch (error) {
+    if (left()) return;
+    paper.unheard = !!error.offline;
+    if (!macReads()) sayNoVoice(true);
+    return;
+  }
+  if (left()) return;
   listen.instead = instead;
   if (!attachment.instead) paintInstead(otherWords(instead));
 
@@ -6746,16 +7203,7 @@ async function readAlong(item, attachment) {
   }
   if (!listen.list.length) return;
   const rate = Number(localStorage.getItem(KEYS.rate)) || 1;
-  // Already playing or loaded on this exact paper's baked audiobook (e.g. opened PDF from Listen):
-  // keep the live baked player running seamlessly without tearing down or re-seeking.
-  if (listen.saying === 'mac' && listen.baked && listen.player && listen.item && listen.item.key === item.key) {
-    buildRates(rate, $('paper-rate'));
-    bar.hidden = false;
-    $('paper-view').classList.add('with-player');
-    $('paper-article').classList.add('with-player');
-    paintReading(listen.player.state());
-    return;
-  }
+  if (macReads()) return;
   const lang = paperLanguage(listen.list);
   listen.engine = engine;
   listen.voices = engine.voices();
@@ -6771,25 +7219,21 @@ async function readAlong(item, attachment) {
   listen.player = createPlayer({engine, rate, volume: readVolume(), lang: chosen ? chosen.lang : lang,
     voiceURI: chosen ? chosen.voiceURI : '', onChange: event => paintReading(event.state, event.type)});
   listen.player.load(listen.list, {at: start.at});
-  buildRates(rate, $('paper-rate'));
-  bar.hidden = false;
-  $('paper-view').classList.add('with-player');
-  $('paper-article').classList.add('with-player');
-  paintReading(listen.player.state());
+  startVoiceBar(rate);
   /* And the Mac's own voice if this paper has been baked. The phone's voice is the stand-in that
      can start at once; the file is what the papers were baked for, and it was reachable from the
      listening screen alone — which is not where this library is read. */
   if (listen.baked) { listen.baked.release(); listen.baked = null; }
   if (!wantsMac()) return;
   findBaked(item).then(found => {
-    if (paper.item !== item || $('paper').hidden) return;
+    if (left()) return;
     if (!found) { listen.standin = false; return; }
     const baked = bakedEngine(found, found.marks);
     if (!baked.marks.length) { baked.release(); listen.standin = false; return; }
     if (listen.baked) listen.baked.release();
     listen.baked = baked;
     if (useBaked({resumeSaved: true})) toast('맥에서 구운 음성으로 읽습니다');
-  }).catch(() => { if (paper.item === item) listen.standin = false; });
+  }).catch(() => { if (!left()) listen.standin = false; });
 }
 
 function clearArticleHits() {
@@ -6910,23 +7354,45 @@ function findInPaper(query) {
   });
 }
 
+/* The bar under the page, with a voice or without: then it has nothing to start, no speed, and no time left either,
+   which would be that of the paper before. */
+function showVoiceBar(voice) {
+  for (const id of ['paper-left', 'paper-prev', 'paper-play', 'paper-next', 'paper-rate']) $(id).hidden = !voice;
+  $('paper-bar').classList.toggle('voiceless', !voice);
+  $('paper-where').parentElement.classList.toggle('tells', !voice);
+  $('paper-bar').hidden = false;
+}
+/* With the voice that `listen.player` has. */
+function startVoiceBar(rate) {
+  buildRates(rate, $('paper-rate'));
+  showVoiceBar(true);
+  $('paper-view').classList.add('with-player');
+  $('paper-article').classList.add('with-player');
+  paintReading(listen.player.state());
+}
 /* Silence with no explanation reads as a broken button, so the PDF screen says why there is no
    voice on this paper. */
-function sayNoVoice(unindexed, why = null) {
-  const bar = $('paper-bar');
-  bar.hidden = false;
-  $('paper-where').textContent = why && why.offline ? t('신호가 없어 본문을 가져오지 못했습니다')
+function sayNoVoice(unindexed) {
+  showVoiceBar(false);
+  $('paper-where').textContent = paper.unheard ? t('신호가 없어 본문을 가져오지 못했습니다')
     : unindexed
-    ? '본문 색인이 없어 읽어 줄 수 없습니다. 맥에서 PDF를 한 번 열고 동기화하세요.'
-    : '이 논문은 읽어 줄 수 없습니다.';
-  for (const id of ['paper-prev', 'paper-play', 'paper-next']) $(id).hidden = true;
+    ? t('본문 색인이 없어 읽어 줄 수 없습니다. 맥에서 PDF를 한 번 열고 동기화하세요.')
+    : t('이 논문은 읽어 줄 수 없습니다.');
 }
+
+/* Drawn, and on their way to Zotero: the paper may be left, and opened again, before that is heard of. And those that
+   waited, by the row they waited in, and were rubbed out here: one of them may just have been on its way. */
+const marksOut = new Set(), rubbedOut = new Set();
+const rubOut = id => { rubbedOut.add(id); return dropQueued(row => row.id === id); };
 
 /* Overlay unsent offline annotation writes (adds, deletes, recolours, memo edits) so reloading a
    paper while still offline preserves every pending change. */
 export async function applyPendingMarks(attachmentKey = (paper.attachment && paper.attachment.key) || '') {
-  const queue = await heldWrites().catch(() => []);
-  if (!queue.length) return;
+  const going = [...marksOut].filter(mark => mark.data.parentItem === attachmentKey
+    && !paper.localMarks.includes(mark) && !paper.marks.some(sameMark(mark.data)));
+  if (going.length) { paper.localMarks = [...paper.localMarks, ...going]; syncPaperMarks(); }
+  const visit = paper.visit, queue = await heldWrites().catch(() => []);
+  if (!queue.length || paper.visit !== visit) return;
   const unmarks = new Set();
   const recolours = new Map();
   const comments = new Map();
@@ -6989,21 +7455,22 @@ async function loadMarks(item) {
   /* What this phone knew of goes on at once, with what is still waiting to be sent on top of it, so a
      paper opened in a tunnel has its marks. Zotero's answer takes its place when it comes — unless a
      mark has been made or rubbed out here meanwhile, which that answer set out too early to know of. */
+  const visit = paper.visit, left = () => paper.visit !== visit;
   let shown = paper.marks;
   const show = rows => {
     const marks = rows.filter(row => row.data.itemType === 'annotation');
-    if (paper.item !== item || paper.marks !== shown || !marks.length) return;
+    if (left() || paper.marks !== shown || !marks.length) return;
     paper.marks = marks;
     syncPaperMarks();
   };
   show(await heldChildren(item.key).catch(() => []));
-  if (paper.item !== item) return;
+  if (left()) return;
   if (paper.marks.length) await applyPendingMarks(attKey);
   shown = paper.marks;
   try {
     show(await askChildren(item.key));
   } finally {
-    if (paper.item === item) await applyPendingMarks((paper.attachment && paper.attachment.key) || attKey);
+    if (!left()) await applyPendingMarks(attKey);
   }
 }
 
@@ -7027,14 +7494,17 @@ const MARK_NAMES = [['yellow', '노랑'], ['red', '빨강'], ['green', '녹색']
 const markKind = () => (KINDS.includes(localStorage.getItem(KEYS.markKind)) ? localStorage.getItem(KEYS.markKind) : 'highlight');
 const markColour = () => (isColour(localStorage.getItem(KEYS.markColour)) ? localStorage.getItem(KEYS.markColour) : DEFAULT_COLOUR);
 
+/* Of the marks at hand, those of the file that is open: a line is drawn on nothing else, and rubbed out of nothing else. */
+const marksHere = () => paper.marks.filter(row => paper.attachment && row.data && row.data.parentItem === paper.attachment.key);
 /* Merge server-persisted marks with optimistic / offline marks drawn in this session so both
    PDF view and Mobile Article view always reflect the exact same set of highlights and underlines. */
 function allPaperMarks() {
-  const liveKeys = new Set(paper.marks.map(m => m.key).filter(Boolean));
-  const liveSorts = new Set(paper.marks
+  const live = marksHere();
+  const liveKeys = new Set(live.map(m => m.key).filter(Boolean));
+  const liveSorts = new Set(live
     .filter(m => m.data && m.data.annotationType !== 'ink')
     .map(m => m.data.annotationSortIndex).filter(Boolean));
-  const liveInkPos = new Set(paper.marks
+  const liveInkPos = new Set(live
     .filter(m => m.data && m.data.annotationType === 'ink')
     .map(m => m.data.annotationPosition).filter(Boolean));
   const locals = (paper.localMarks || []).filter(m => {
@@ -7049,7 +7519,7 @@ function allPaperMarks() {
     return true;
   });
   return [
-    ...paper.marks.map(row => ({row, localIdx: -1})),
+    ...live.map(row => ({row, localIdx: -1})),
     ...locals.map((row, idx) => ({row, localIdx: idx}))
   ];
 }
@@ -7401,35 +7871,54 @@ function listenFromParagraph(page, text) {
   listen.player.play(idx);
 }
 
-export async function saveMarkComment(key, comment) {
+/* What is written on a mark, or its colour, made another. It is on the page at once, and true once Zotero has it. */
+async function changeMark(change) {
+  const {kind, key, value} = change;
+  const [name, to] = kind === 'comment' ? ['annotationComment', value.comment] : ['annotationColor', value.colour];
   const held = paper.marks.find(row => row.key === key);
-  if (!held) return;
-  const next = {...held, data: {...held.data, annotationComment: comment}};
-  paper.marks = paper.marks.map(row => (row.key === key ? next : row));
+  if (!held) return false;
+  const paint = (data, more = {}) => {
+    paper.marks = paper.marks.map(row => (row.key === key ? {...row, ...more, data: {...row.data, ...data}} : row));
+  };
+  const place = queueKey(change), from = setsOutFrom(place, held.version, held.data[name]), mine = wrote(place, clean(to));
+  const send = async version => Number((await api(`/items/${key}`, {
+    method: 'PATCH', body: {[name]: to}, headers: {'If-Unmodified-Since-Version': String(version || 0)}
+  })).headers.get('Last-Modified-Version') || version || 0);
+  value.version = from.version;
+  paint({[name]: to});
   syncPaperMarks();
   try {
-    const response = await api(`/items/${key}`, {
-      method: 'PATCH', body: {annotationComment: comment},
-      headers: {'If-Unmodified-Since-Version': String(held.version || 0)}
+    const version = await send(from.version).catch(async error => {
+      if (error.status !== 412) throw error;
+      const now = await freshChild(key).catch(() => { throw error; });
+      const there = clean(now.data && now.data[name]), theirs = await whose(place, there, mine);
+      if (!theirs && there !== clean(from.is)) throw error;       // somebody else's is not written over
+      return theirs === 'done' ? now.version : send(now.version);
     });
-    const version = Number(response.headers.get('Last-Modified-Version') || held.version || 0);
-    paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
-    await dropQueued(row => queueKey(row) === queueKey({kind: 'comment', key}));
-    toast('메모를 저장했습니다');
+    heard(mine, version, to);
+    paint({version}, {version});
+    await wentIn(place, mine);
+    return true;
   } catch (error) {
-    const why = await keptOrWhy(error, {kind: 'comment', key, value: {key, comment, version: held.version || 0}});
-    if (!why) return;
-    paper.marks = paper.marks.map(row => (row.key === key ? held : row));
+    if (writtenAfter(place, mine).length) return false;
+    const why = await keptOrWhy(error, change, mine);
+    if (!why) return false;
+    unwrite(place, mine);
+    paint({[name]: held.data[name]});
     syncPaperMarks();
     toast(why.message);
+    return false;
   }
+}
+export async function saveMarkComment(key, comment) {
+  if (await changeMark({kind: 'comment', key, value: {key, comment}})) toast('메모를 저장했습니다');
 }
 /* A change to a mark that did not reach Zotero: kept for later, and said to be. Or else the reason it was
    not, so that whoever asked can put the mark back as it was and say why. One changed on the Mac first
    (412) is not kept: what was written there is not written over without the reader knowing. */
-async function keptOrWhy(error, write) {
+async function keptOrWhy(error, write, mine) {
   if (error.status === 412 || !shouldHold(error)) return error;
-  try { await holdWrite(write); } catch (unkept) { return unkept; }
+  try { await holdWritten(write, mine); } catch (unkept) { return unkept; }
   toast(heldSaid(noSignal(error)));
   return null;
 }
@@ -7731,7 +8220,7 @@ function paintInkBar() {
   const posBtn = el('button', {
     class: 'pill quiet', type: 'button', 'data-ink-pos': '1',
     'aria-label': inkTopPos() ? t('도구 막대 아래로') : t('도구 막대 위로'),
-    text: inkTopPos() ? '아래로' : '위로'
+    text: inkTopPos() ? t('아래로') : t('위로')
   }, bar);
   posBtn.addEventListener('click', () => {
     localStorage.setItem(KEYS.inkPos, inkTopPos() ? 'bottom' : 'top');
@@ -7765,7 +8254,7 @@ function setPaperInk(on) {
 
 async function makeInk(stroke) {
   if (!stroke || !paper.attachment) return false;
-  const attKey = paper.attachment.key;
+  const attKey = paper.attachment.key, owner = paper.marksOf;
   const colour = stroke.colour || inkColour();
   const width = stroke.width || inkWidth();
   let body;
@@ -7783,6 +8272,7 @@ async function makeInk(stroke) {
   if (!stroke._fromRedo) paper.inkRedo = [];
   syncPaperMarks();
   paintInkBar();
+  marksOut.add(tempItem);
   try {
     const {saved, held, queueId} = await sendInk({
       attachment: attKey, colour, width,
@@ -7794,7 +8284,7 @@ async function makeInk(stroke) {
       else if (held && queueId) await dropQueued(row => row.id === queueId);
       return true;
     }
-    if (!paper.attachment || paper.attachment.key !== attKey) return true;
+    if (paper.marksOf !== owner) return true;
     if (saved) {
       paper.localMarks = paper.localMarks.filter(row => row !== tempItem);
       entry.key = saved.key || '';
@@ -7813,12 +8303,13 @@ async function makeInk(stroke) {
     if (error.status === 403) showKeyTrouble();
     toast(error.message);
     return false;
-  }
+  } finally { marksOut.delete(tempItem); }
 }
 
 async function undoLastInk() {
   const entry = paper.inkUndo.pop();
   if (!entry) return;
+  const visit = paper.visit, owner = paper.marksOf;
   entry.cancelled = true;
   if (entry.stroke) paper.inkRedo.push(entry.stroke);
   paintInkBar();
@@ -7830,29 +8321,30 @@ async function undoLastInk() {
       const {held: kept, offline} = await clearMark({key: entry.key, version: held ? held.version : entry.version});
       toast(kept ? heldSaid(offline) : '필기를 지웠습니다');
     } catch (error) {
-      if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
-      entry.cancelled = false;
-      paper.inkRedo = paper.inkRedo.filter(s => s !== entry.stroke);
-      paper.inkUndo.push(entry);
-      paintInkBar();
+      if (held && paper.marksOf === owner) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
+      if (paper.visit === visit) {
+        entry.cancelled = false;
+        paper.inkRedo = paper.inkRedo.filter(s => s !== entry.stroke);
+        paper.inkUndo.push(entry);
+        paintInkBar();
+      }
       toast(error.message);
     }
     return;
   }
   paper.localMarks = paper.localMarks.filter(row => row !== entry.tempItem);
-  if (entry.tempItem && entry.tempItem._queueId) {
-    await dropQueued(row => row.id === entry.tempItem._queueId);
-  }
+  marksOut.delete(entry.tempItem);                  // or it would be put back by whatever comes in before it is heard of
+  if (entry.tempItem && entry.tempItem._queueId) await rubOut(entry.tempItem._queueId);
   unpaintMark();
   toast('필기를 지웠습니다');
 }
 
 async function redoLastInk() {
-  const stroke = (paper.inkRedo || []).pop();
+  const stroke = (paper.inkRedo || []).pop(), visit = paper.visit;
   if (!stroke) return;
   paintInkBar();
   const ok = await makeInk({...stroke, _fromRedo: true});
-  if (!ok) {
+  if (!ok && paper.visit === visit) {
     paper.inkRedo.push(stroke);
     paintInkBar();
   }
@@ -7862,6 +8354,9 @@ async function redoLastInk() {
    after the finger lifts does not feel like a highlight — and the drawn one is replaced by the
    item the server gives back, so it carries a key and can be taken off again. */
 async function makeMark(kind, colour = markColour(), {comment = '', picked: override = null} = {}) {
+  /* The line is this paper's from the moment it was asked for. The reader may be in the next one before its
+     place has been found or Zotero has answered: it is sent all the same, and drawn on nothing but its own. */
+  const visit = paper.visit, owner = paper.marksOf, file = (paper.attachment || {}).key;
   const rawPicked = override || (paper.viewMode === 'pdf' && paper.viewer && paper.viewer.selection()) || paper.picked;
   if (!rawPicked) { toast('표시할 글을 먼저 선택하세요'); return; }
   const cleanKind = KINDS.includes(kind) ? kind : 'highlight';
@@ -7891,7 +8386,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
   let drawn = null;
   try {
     drawn = annotationBody({
-      attachment: (paper.attachment || {}).key,
+      attachment: file,
       kind: cleanKind,
       colour: cleanColour,
       text: picked.text,
@@ -7904,22 +8399,25 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
     });
   } catch (error) { toast(error.message); return; }
 
-  if (rawPicked.fromArticle && (rawPicked.blockId || rawPicked.contextBefore || rawPicked.contextAfter)) {
-    paper.markHints.set(drawn.annotationSortIndex, {
-      blockId: rawPicked.blockId || '',
-      contextBefore: rawPicked.contextBefore || '',
-      contextAfter: rawPicked.contextAfter || ''
-    });
-  }
   const tempItem = asItem(drawn);
-  paper.localMarks = [...paper.localMarks, tempItem];
-  if (paper.viewer) paper.viewer.clearSelection();
-  else { try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} }
-  syncPaperMarks();
+  if (paper.visit === visit) {
+    if (rawPicked.fromArticle && (rawPicked.blockId || rawPicked.contextBefore || rawPicked.contextAfter)) {
+      paper.markHints.set(drawn.annotationSortIndex, {
+        blockId: rawPicked.blockId || '',
+        contextBefore: rawPicked.contextBefore || '',
+        contextAfter: rawPicked.contextAfter || ''
+      });
+    }
+    paper.localMarks = [...paper.localMarks, tempItem];
+    if (paper.viewer) paper.viewer.clearSelection();
+    else { try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {} }
+    syncPaperMarks();
+  }
   if (picked.spans) toast('이 쪽에 걸친 부분만 표시했습니다');
+  marksOut.add(tempItem);
   try {
     const {saved, held, offline, queueId} = await sendMark({
-      attachment: (paper.attachment || {}).key,
+      attachment: file,
       picked,
       kind: cleanKind,
       colour: cleanColour,
@@ -7930,7 +8428,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
       if (saved.key && paper.markHints.has(drawn.annotationSortIndex)) {
         paper.markHints.set(saved.key, paper.markHints.get(drawn.annotationSortIndex));
       }
-      keepMark(saved);
+      if (paper.marksOf === owner) keepMark(saved);
       if (clean(comment)) toast('메모를 저장했습니다');
     }
     if (held) {
@@ -7942,7 +8440,7 @@ async function makeMark(kind, colour = markColour(), {comment = '', picked: over
     unpaintMark();
     if (error.status === 403) showKeyTrouble();
     toast(error.message);
-  }
+  } finally { marksOut.delete(tempItem); }
 }
 
 /* Posted, and the item the server made out of it. A post is never sent twice: the server may have
@@ -7988,7 +8486,6 @@ function buildPaperModeToggle() {
   for (const [id, label] of PAPER_MODES) {
     const btn = el('button', {type: 'button', 'aria-pressed': String(paper.viewMode === id), text: label}, track);
     btn.addEventListener('click', () => {
-      if (id === 'read' && paper.pdfError && paper.article && paper.article.hasBody) showPaperMessage(false);
       applyPaperViewMode(id, {save: true, syncPage: true});
     });
   }
@@ -8027,6 +8524,11 @@ function applyPaperViewMode(nextMode, {save = true, syncPage = true} = {}) {
     $('paper-ink').disabled = !paper.viewer;
   }
   if (target !== 'pdf') setPaperInk(false);
+  if (paper.pdfError) {
+    // There is no page to turn to: why not is what stands in its place, and it is asked for again. The words may be here.
+    showPaperMessage(target === 'pdf' || !(paper.article && paper.article.hasBody));
+    if (target === 'pdf' && paper.missing && paper.missing !== 'slow') fetchPaper();
+  }
   if ($('paper-stage').hidden) return;
   if (target === 'read') {
     hideMarkBar({keep: false});
@@ -8693,12 +9195,13 @@ function resizeViewerSoon() {
 }
 
 async function buildPaperGuide(item) {
-  if (!paper.viewer || paper.item !== item) return;
+  const {viewer} = paper;
+  if (!viewer) return;
   paper.guideLoading = true;
   renderPaperStrip();
   if (!$('paper-nav').hidden) renderPaperNav();
-  const {pages, pageSizes, bookmarks} = await paper.viewer.extractTexts();
-  if (!paper.viewer || paper.item !== item || $('paper').hidden) return;
+  const {pages, pageSizes, bookmarks} = await viewer.extractTexts();
+  if (paper.viewer !== viewer) return;       // closed, and what it gave up then is only part of the paper
   paper.articlePages = pages;
   paper.pageSizes = pageSizes || null;
   const readablePaper = listen.item && listen.item.key === item.key ? listen.paper : null;
@@ -8763,7 +9266,7 @@ function resetPaperTranslation() {
   paper.trPending = new Set();
   paper.trFailed = new Set();
   paper.trSavedPairs = null;
-  paper.trSeen = '';
+  paper.trSavedFrom = paper.trSeen = '';
   paper.trKeyWarned = false;
   paper.trSource = '';
   paper.trActiveId = '';
@@ -8858,65 +9361,49 @@ function applyTrLayout() {
   resizeViewerSoon();
 }
 
-export function buildTranslationNoteHtml(title, target, blocks, map) {
-  const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]);
-  const langTag = String(target || 'ko').toUpperCase();
-  const out = [`<h1>${esc(title || 'Paper')} (${langTag})</h1>`];
-  let curSection = '';
-  let lastEmitted = '';
-  for (const b of blocks || []) {
-    if (b.heading) curSection = b.heading;
-    const tr = map && map.get(b.hash);
-    if (!tr) continue;
-    const page = b.page || 1;
-    const secHeading = b.heading || curSection;
-    const marker = `${secHeading}::${page}`;
-    if (marker !== lastEmitted) {
-      lastEmitted = marker;
-      out.push(secHeading ? `<h2>${esc(secHeading)} (p. ${page})</h2>` : `<h2>(p. ${page})</h2>`);
-    }
-    out.push(`<p>${esc(b.text)}</p>`);
-    out.push(`<blockquote><p>${esc(tr)}</p></blockquote>`);
-  }
-  return out.length > 1 ? out.join('\n') : '';
-}
-
 /* The words of a translation note, however its HTML has been put since. */
 const savedWords = html => parseNotePairs(html || '').pairs.map(pair => clean(pair.translation)).join('\n');
 
-/* A note that is about to be written over has been on this screen first. One that has not — the answer was
+/* A note that is about to be saved to has been on this screen first. One that has not — the answer was
    slow, or it was changed on the Mac since the last sync — is put there instead of being written over;
    where nothing of it fits this text, it is said that there is one. Pressing again then goes ahead. */
-function showBeforeOver(item, note) {
-  TRANSLATIONS.set(item.key, note);
+function showBeforeOver(item, key, html) {
+  nowTranslated(item.key, key, html);
   paper.trSeen = '';
   paper.trSource = '';
-  const shown = takeSavedNote(note);
-  paper.trSeen = note.key;
+  const shown = takeSavedNote({key, html});
+  paper.trSeen = key;
   toast(shown ? t('Zotero에 저장된 번역이 있어 덮어쓰지 않고 불러왔습니다')
-              : t('Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 지금 번역으로 바꿉니다'));
+              : t('Zotero에 다른 번역 노트가 있습니다. 한 번 더 누르면 그 노트에 지금 번역을 더합니다'));
 }
 
+/* The papers whose translation is on its way there: it is not sent twice, whichever screen it is asked for on. */
+const trOut = new Set();
 async function saveTranslationToZotero() {
-  if (!paper.item) return;
   const item = paper.item;
-  const target = paper.trTarget, seen = paper.trSeen;
-  const html = buildTranslationNoteHtml(displayTitleOf(item), target, paper.trBlocks, paper.trMap);
+  if (!item || trOut.has(item.key)) return;
+  // As it is now: the reader may go on, or go to the other language, while this is on its way.
+  const target = paper.trTarget, seen = paper.trSeen, blocks = paper.trBlocks, map = new Map(paper.trMap);
+  let html = buildTranslationNoteHtml(displayTitleOf(item), target, blocks, map);
   if (!html) { toast('저장할 번역이 없습니다'); return; }
-  const savedCount = paper.trBlocks.reduce((n, b) => n + (paper.trMap.has(b.hash) ? 1 : 0), 0);
+  const savedCount = blocks.reduce((n, b) => n + (map.has(b.hash) ? 1 : 0), 0);
   const btn = $('paper-tr-save');
+  trOut.add(item.key);
   if (btn) btn.disabled = true;
   try {
-    const existing = await askTranslation(item);       // not known is not "none": that saved a second one
-    let noteKey = existing && existing.key && existing.target === target ? existing.key : '';
+    // Not known is not "none", which saved a second one; and a signal that never answers is said to be none.
+    const existing = await inTime(askTranslation(item, target, true), GONE);
+    let noteKey = existing ? existing.key : '';
     const stillHere = () => paper.item === item && paper.trTarget === target;
     if (noteKey) {
       try {
         const curRes = await api(`/items/${noteKey}`);
         const curJson = await curRes.json();
         const now = (curJson.data && curJson.data.note) || existing.html;
-        if (seen !== noteKey || savedWords(now) !== savedWords(existing.html)) {
-          if (stillHere()) showBeforeOver(item, {...existing, html: now});
+        html = addToNote(now, blocks, map, target);
+        // With nothing to add to it, it went in before, and only the answer to that was lost.
+        if ((seen !== noteKey || savedWords(now) !== savedWords(existing.html)) && savedWords(now) !== savedWords(html)) {
+          if (stillHere()) showBeforeOver(item, noteKey, now);
           else toast('Zotero에 다른 번역 노트가 있어 저장하지 않았습니다');
           return;
         }
@@ -8942,18 +9429,21 @@ async function saveTranslationToZotero() {
       const created = json.successful && Object.values(json.successful)[0];
       noteKey = (created && created.key) || '';
     }
-    TRANSLATIONS.set(item.key, {key: noteKey, html, target});
+    nowTranslated(item.key, noteKey, html);
     if (stillHere()) {
-      paper.trSeen = noteKey;
+      paper.trSeen = paper.trSavedFrom = noteKey;
+      paper.trSavedPairs = ofLanguage(parseNotePairs(html).pairs, target);
       paper.trSource = 'zotero';
       paper.trSavedCount = savedCount;
       updateTrStatus();
     }
     toast('Zotero 번역 노트로 저장했습니다');
   } catch (err) {
+    TRANSLATIONS.delete(item.key);           // it may be there all the same, so the next time Zotero is asked again
     toast((err && err.message && /[가-힣]/.test(err.message)) ? err.message : '번역 노트를 저장하지 못했습니다');
   } finally {
-    if (btn) btn.disabled = false;
+    trOut.delete(item.key);
+    if (btn && !(paper.item && trOut.has(paper.item.key))) btn.disabled = false;
   }
 }
 
@@ -9275,8 +9765,9 @@ function renderPaperTranslation({focusId = ''} = {}) {
 /* A saved translation, put on the screen in place of whatever a machine has made of the same paragraphs.
    Whether any of it was: only a note that has been seen may be written over. */
 function takeSavedNote(note) {
-  const {pairs} = parseNotePairs(note.html);
+  const pairs = ofLanguage(parseNotePairs(note.html).pairs, paper.trTarget);
   paper.trSavedPairs = pairs;
+  paper.trSavedFrom = note.key;
   const fits = applySavedPairsToBlocks(pairs);
   if (fits) paper.trSeen = note.key;
   for (const block of paper.trBlocks) updateTrBlockUI(block);
@@ -9285,9 +9776,6 @@ function takeSavedNote(note) {
 
 function applySavedPairsToBlocks(pairs) {
   if (!pairs || !pairs.length || !paper.trBlocks.length) return false;
-  const sample = pairs.slice(0, 6).map(p => (p && p.tr) || '').join(' ');
-  const looksKorean = /[\uAC00-\uD7A3]/.test(sample);
-  if ((paper.trTarget === 'en' && looksKorean) || (paper.trTarget === 'ko' && sample.length > 20 && !looksKorean)) return false;
   const matched = matchSavedTranslation(paper.trBlocks, pairs);
   if (matched.size) {
     paper.trSource = 'zotero';
@@ -9313,17 +9801,16 @@ async function loadSavedTranslationsForPaper() {
   const cacheKey = `${paper.item.key}:${paper.trTarget}`;
   if (paper.trLoadedKey === cacheKey) {
     // Re-match stored Zotero translation pairs if blocks rebuilt (e.g. raw PDF pages -> mobile article).
-    if (paper.trSavedPairs && applySavedPairsToBlocks(paper.trSavedPairs)) paper.trSeen = (TRANSLATIONS.get(paper.item.key) || {}).key || '';
+    if (paper.trSavedPairs && applySavedPairsToBlocks(paper.trSavedPairs)) paper.trSeen = paper.trSavedFrom;
     return;
   }
-  const item = paper.item;
+  const item = paper.item, lang = paper.trTarget, stillOn = () => paper.item === item && paper.trTarget === lang;
   try {
     const cached = await DB.get('translations', cacheKey);
-    if (paper.item !== item) return;
+    if (!stillOn()) return;
     if (cached && cached.map && typeof cached.map === 'object') {
-      for (const [h, txt] of Object.entries(cached.map)) {
-        if (txt && !paper.trMap.has(h)) paper.trMap.set(h, txt);
-      }
+      const kept = Object.entries(cached.map).filter(([, txt]) => txt);
+      for (const [h, txt] of ofLanguage(kept, lang, ([, words]) => words)) if (!paper.trMap.has(h)) paper.trMap.set(h, txt);
     }
   } catch (_) {}
   try {
@@ -9333,7 +9820,7 @@ async function loadSavedTranslationsForPaper() {
       paper.trLoadedKey = cacheKey;
       if (note && note.html) takeSavedNote(note); else paper.trSavedPairs = [];
     };
-    const asked = askTranslation(item), stillOn = () => paper.item === item && `${item.key}:${paper.trTarget}` === cacheKey;
+    const asked = askTranslation(item, lang);
     paper.trSavedPairs = [];
     await inTime(asked).then(note => { if (stillOn()) settled(note); }, () => {
       asked.then(note => { if (stillOn() && paper.trLoadedKey !== cacheKey) settled(note); }).catch(() => {});
@@ -9342,9 +9829,10 @@ async function loadSavedTranslationsForPaper() {
 }
 
 async function refreshPaperTranslation({focusId = ''} = {}) {
+  const visit = paper.visit;
   paper.trBlocks = collectTrBlocks();
   await loadSavedTranslationsForPaper();
-  if (!paper.trOpen) return;
+  if (!paper.trOpen || paper.visit !== visit) return;
   renderPaperTranslation({focusId});
 }
 
@@ -9862,7 +10350,7 @@ function syncCiteMore() {
   const body = $('paper-cite-body');
   if (!body) return;
   const hasMore = body.scrollHeight > body.clientHeight + 6 && (body.scrollTop + body.clientHeight) < body.scrollHeight - 6;
-  body.classList.toggle('more', hasMore);
+  body.classList.toggle('cite-goes-on', hasMore);
 }
 
 function openCitationPopover(label, refs, key = '') {
@@ -9882,9 +10370,9 @@ function openCitationPopover(label, refs, key = '') {
   }
   const body = $('paper-cite-body');
   body.textContent = '';
-  body.scrollTop = 0;
   for (const ref of refs) renderRefCard(ref, body, {inNav: false});
   pop.hidden = false;
+  body.scrollTop = 0;      // once it can be seen: what is hidden is not moved, and stands where it was left when it is shown
   requestAnimationFrame(syncCiteMore);
 }
 
@@ -10020,7 +10508,8 @@ function renderLightbox() {
 export async function clearMark({key, version = 0} = {}) {
   if (!key) return {held: false, gone: false};
   try {
-    await deleteMark(key, version);
+    // Not there (404): it was rubbed out before, by the same asking even, and only the answer to that was lost.
+    await deleteMark(key, version).catch(error => { if (error.status !== 404) throw error; });
     await dropQueued(row => (row.kind === 'unmark' || row.kind === 'recolour' || row.kind === 'comment') && row.key === key);
     return {held: false, gone: true};
   }
@@ -10034,7 +10523,7 @@ export async function clearMark({key, version = 0} = {}) {
 
 /* A mark this phone drew but never managed to send has no key; it is unpainted and, if queued, removed. */
 async function dropMark() {
-  const hit = paper.tapped;
+  const hit = paper.tapped, owner = paper.marksOf;
   if (!hit) return;
   const key = String(hit.mark.key || '');
   hideMarkBar();
@@ -10045,24 +10534,25 @@ async function dropMark() {
       paper.inkUndo = (paper.inkUndo || []).filter(e => e.tempItem !== local);
       if (paper.inkOn) paintInkBar();
       if (local._queueId) {
-        await dropQueued(row => row.id === local._queueId);
+        await rubOut(local._queueId);
         toast('표시를 지웠습니다');
       }
     }
     unpaintMark();
     return;
   }
-  const held = paper.marks.find(row => row.key === key);
+  const held = marksHere().find(row => row.key === key);
+  if (!held) return;
   paper.marks = paper.marks.filter(row => row.key !== key);
   paper.inkUndo = (paper.inkUndo || []).filter(e => e.key !== key);
   if (paper.inkOn) paintInkBar();
   syncPaperMarks();
   try {
-    const {held: kept, offline} = await clearMark({key, version: held ? held.version : 0});
+    const {held: kept, offline} = await clearMark(held);
     if (kept) toast(heldSaid(offline));
     else toast('표시를 지웠습니다');
   } catch (error) {
-    if (held) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
+    if (paper.marksOf === owner) { paper.marks = [...paper.marks, held]; syncPaperMarks(); }
     toast(error.message);
   }
 }
@@ -10079,27 +10569,7 @@ async function recolourMark(hex) {
   if (!hit || !isColour(hex)) return;
   const key = String(hit.mark.key || '');
   hideMarkBar();
-  if (!key) return;
-  const held = paper.marks.find(row => row.key === key);
-  if (!held) return;
-  const next = {...held, data: {...held.data, annotationColor: hex}};
-  paper.marks = paper.marks.map(row => (row.key === key ? next : row));
-  syncPaperMarks();
-  try {
-    const response = await api(`/items/${key}`, {
-      method: 'PATCH', body: {annotationColor: hex},
-      headers: {'If-Unmodified-Since-Version': String(held.version || 0)}
-    });
-    const version = Number(response.headers.get('Last-Modified-Version') || held.version || 0);
-    paper.marks = paper.marks.map(row => (row.key === key ? {...next, version, data: {...next.data, version}} : row));
-    await dropQueued(row => queueKey(row) === queueKey({kind: 'recolour', key}));
-  } catch (error) {
-    const why = await keptOrWhy(error, {kind: 'recolour', key, value: {key, version: held.version || 0, colour: hex}});
-    if (!why) return;
-    paper.marks = paper.marks.map(row => (row.key === key ? held : row));
-    syncPaperMarks();
-    toast(why.message);
-  }
+  if (key) await changeMark({kind: 'recolour', key, value: {key, colour: hex}});
 }
 
 /* The PDF handed to whatever else the phone can open it with — a reader, mail, Files. */
@@ -10201,6 +10671,10 @@ function floatMenu(anchor, items, {chosen = '', lift = null} = {}) {
     menu.style.left = `${place.left}px`;
     menu.style.right = 'auto';
   }
+  // The phone draws no bar beside a list that can be scrolled, so one that goes on below says so itself.
+  const goesOn = () => { menu.classList.toggle('goes-on', menu.scrollTop + menu.clientHeight < menu.scrollHeight - 6); };
+  menu.addEventListener('scroll', goesOn, {passive: true});
+  goesOn();
   /* The tap that lands on the button itself is left to the button, which closes the menu by being
      pressed again; anything else is a way of saying no. iOS does not always let a tap on a plain
      div reach the document as a click, so the touch is listened for as well. */
@@ -10245,8 +10719,9 @@ function setGroup(body, title) {
   const card = el('div', {class: 'card rows'}, group);
   return {group, card};
 }
-function setRow(card, what, value) {
-  const row = el('div', {class: 'set-row'}, card);
+function setRow(card, what, value, run = null) {
+  const row = run ? el('button', {class: 'set-row', type: 'button'}, card) : el('div', {class: 'set-row'}, card);
+  if (run) row.addEventListener('click', run);
   el('span', {class: 'what', text: what}, row);
   const said = el('span', {class: 'val', text: typeof value === 'string' ? value : ''}, row);
   return {row, said};
@@ -10385,24 +10860,55 @@ const wordsIn = ({kind, value}) => {
    or a day when Zotero was refusing everybody. It said that it made nothing of them the last time, so
    what is posted goes under a new token. */
 async function sendAgain(rows) {
-  for (const {id, key, kind, value} of rows) {
-    const again = {refused: 0, tried: 0, why: ''};
+  for (const row of rows) {
+    const {id, kind} = row, again = {refused: 0, tried: 0, why: ''};
     if (POSTS.has(kind)) again.token = writeTokenFor();
     await Waiting.amend(id, row => ({...row, ...again})).catch(() => {});
-    applyLocally(key, kind, value);
+    applyLocally(row);
   }
   await flushWrites({quiet: false});
   if (!$('settings').hidden) paintSettings();
 }
-async function throwAway(rows) {
-  const ids = new Set(rows.map(row => row.id));
-  await dropQueued(row => ids.has(row.id));
-  if (!$('settings').hidden) paintSettings();
-  toast(T('변경 {0}건을 버렸습니다', rows.length), {undo: async () => {
-    await Waiting.put(rows);
-    paintHeld(await allWrites());
+/* Taken out for good, unless the reader says otherwise while the line about it is up. Then they are put back as
+   they were, token and all: one of them may have gone in and only the answer been lost.
+   A list of them may be older than the last press on it. What is being taken out already, or has been, was not sent for
+   all that nothing of it is found the second time, and the line with the way back in it is left standing. */
+const throwing = new Set(), thrown = new Set();
+async function throwAway(rows, said = '') {
+  const again = rows.filter(row => throwing.has(row.id));
+  if (again.length === rows.length) { if ($('toast').hidden && again.some(row => row.id === onItsWay.id)) toast('보내는 중…'); return; }
+  rows = rows.filter(row => !again.includes(row));
+  const ids = new Set(rows.map(row => row.id)), papers = new Set(rows.filter(row => INTENT[row.kind]).map(row => row.key));
+  const shown = async () => {
+    for (const key of papers) await asItStands(key);
+    render({keep: true});
+    if (openDetail.again) openDetail.again();
     if (!$('settings').hidden) paintSettings();
-  }});
+  };
+  let out = [];
+  const putBack = async () => {
+    try { await Waiting.put(out); }
+    catch (error) { toast(error.message, {undo: putBack}); return; }        // what was written is nowhere but here now
+    for (const {id} of out) thrown.delete(id);
+    takenBack(out, false);
+    paintHeld(await allWrites());
+    await shown();
+  };
+  const ask = new Set();
+  for (const id of ids) throwing.add(id);
+  try {
+    // One that has set out can still be taken back when it does not get there, and that is known only then.
+    if (ids.has(onItsWay.id)) { toast('보내는 중…'); await onItsWay.back.catch(() => {}); }
+    for (const row of rows) if (INTENT[row.kind] && !row.refused && !await isWithout(row)) ask.add(row.key);
+    out = await takeOut(row => ids.has(row.id) && row.id !== onItsWay.id);
+  } catch (error) { toast(error.message); return; }
+  finally { for (const id of ids) throwing.delete(id); }
+  if (!out.length) { if (![...ids].every(id => thrown.has(id))) toast('이미 보낸 변경입니다'); return; }
+  for (const {id} of out) thrown.add(id);
+  takenBack(out, true);
+  toast(said || T('변경 {0}건을 버렸습니다', out.length), {undo: putBack});
+  await shown();
+  for (const key of ask) freshItem(key).then(shown).catch(() => {});
 }
 
 /* One change Zotero would not have: why, in its own words where it gave any, and what can be done. */
@@ -10448,16 +10954,12 @@ async function openQueueInspector(anchor) {
     const told = waiting.find(row => row.why);
     if (told) items.push({head: told.why});
     items.push({label: t('모두 지금 보내기'), run: () => { if (!flushWrites.busy) flushWrites({quiet: false}); }});
-    for (const row of waiting.slice(0, 8)) {
+    for (const row of waiting) {
       const label = writeWord(row.kind), name = await nameOf(row);
       items.push({
         label: name ? T('{0} 취소 · {1}', label, name) : T('{0} 취소', label),
         bad: true,
-        run: async () => {
-          await dropQueued(held => held.id === row.id);
-          toast('대기 중인 변경을 취소했습니다');
-          if (!$('settings').hidden) paintSettings();
-        }
+        run: () => throwAway([row], t('대기 중인 변경을 취소했습니다'))
       });
     }
   }
@@ -10759,8 +11261,8 @@ function paintSettings() {
   setRow(store.card, '논문', T('{0}편', state_items()));
   setRow(store.card, '컬렉션', T('{0}개', state.collections.length));
   const files = setRow(store.card, t('받아 둔 PDF'), t('세는 중…'));
-  const queueRow = setRow(store.card, t('보낼 변경 대기열'), t('없음'));
-  const refusedRow = setRow(store.card, t('못 보낸 변경'), t('없음'));
+  const queueRow = setRow(store.card, t('보낼 변경 대기열'), t('없음'), () => openQueueInspector(queueRow.row));
+  const refusedRow = setRow(store.card, t('못 보낸 변경'), t('없음'), () => openQueueInspector(refusedRow.row));
   queueRow.row.hidden = refusedRow.row.hidden = true;
   allWrites().then(rows => {
     if ($('settings').hidden || !queueRow.row.isConnected) return;
@@ -10769,7 +11271,6 @@ function paintSettings() {
       if (!n) continue;
       row.hidden = false;
       said.textContent = T('{0}건 · 보기', n);
-      row.addEventListener('click', () => openQueueInspector(row));
     }
   }).catch(() => {});
   if (cloudLinked()) {
@@ -11710,19 +12211,19 @@ function wire() {
     if (live) shareItem(live);
   });
   $('listen-back').addEventListener('click', () => closeSheet('listen'));
-  $('listen-body').addEventListener('scroll', () => {
-    if (!listen.chasing) listen.scrolledAt = Date.now();
-    offerHere();
-  }, {passive: true});
+  $('listen-body').addEventListener('scroll', pageMoved, {passive: true});
   $('listen-here').addEventListener('click', () => {
     const node = listen.nodes[listen.index];
     if (!node) return;
-    listen.chasing = true;
     listen.scrolledAt = 0;                 // the reader asked to follow again
-    try { node.scrollIntoView?.({block: 'center', behavior: 'smooth'}); } catch (_) {}
-    setTimeout(() => { listen.chasing = false; offerHere(); }, 700);
-    $('listen-here').hidden = true;
+    centerOn(node);
+    listen.away = false; $('listen-here').hidden = true;
   });
+  $('listen-rows').addEventListener('scroll', markRows, {passive: true});
+  if (typeof ResizeObserver === 'function') {
+    const sizes = new ResizeObserver(() => { if (!$('listen-bar').hidden) barMoved(); });
+    for (const part of ['listen-bar', 'listen-rows', 'listen-extra']) sizes.observe($(part));
+  }
   /* Held on a sentence: the two things worth doing with one that are not starting the voice
      there, which is what a tap already does. */
   const heldSentence = holdWithin($('listen-body'),
@@ -12066,6 +12567,7 @@ function wire() {
     } else {
       cameBack();
       restState();
+      signalBack();
       askForNews();
     }
   });
@@ -12074,7 +12576,7 @@ function wire() {
   }
   addEventListener('pageshow', () => { listen.scrubbing = false; restState(); });
   // Whatever was changed with no signal goes out the moment there is some.
-  addEventListener('online', () => { restState(); if (!flushWrites.busy) flushWrites({quiet: false}); });
+  addEventListener('online', () => { restState(); if (!flushWrites.busy) flushWrites({quiet: false}); signalBack({cut: true}); });
   addEventListener('offline', restState);
   const heldQueue = holdWithin($('held'), () => $('held'), () => openQueueInspector($('held')));
   $('held').addEventListener('click', async () => {
@@ -12111,6 +12613,17 @@ function wire() {
     paper.activeCiteKey = '';
   }, true);
   $('paper-cite-body').addEventListener('scroll', syncCiteMore, {passive: true});
+  /* The line over a paper and the one over its translation are longer than a narrow phone is wide, and say so where they
+     go on beyond the edge. What is on them comes and goes with the paper, the language and the way it is read. */
+  const goesOn = (line, say) => {
+    const look = () => say(line.scrollLeft + line.clientWidth < line.scrollWidth - 6);
+    line.addEventListener('scroll', look, {passive: true});
+    if (typeof ResizeObserver !== 'function') return;
+    const sizes = new ResizeObserver(look);
+    for (const part of [line, ...line.children]) sizes.observe(part);
+  };
+  goesOn($('paper-sub'), more => $('paper-sub').classList.toggle('sub-goes-on', more));
+  goesOn($('paper-tr-head'), more => $('paper-tr-head').classList.toggle('head-goes-on', more));
   $('paper-back-jump').addEventListener('click', restoreJumpOrigin);
   $('paper-title').addEventListener('click', () => {
     if (paper.viewMode === 'read' && !$('paper-article').hidden) {
@@ -12278,7 +12791,7 @@ function wire() {
     if (paper.trAllAbort) { try { paper.trAllAbort.abort(); } catch (_) {} paper.trAllAbort = null; }
     paper.trAllBusy = false;
     if (paper.trSaveTimer) { clearTimeout(paper.trSaveTimer); paper.trSaveTimer = null; }
-    if (paper.trMap.size) await flushTrCacheNow(paper.item.key, paper.trTarget, paper.trMap);
+    if (paper.trMap.size) flushTrCacheNow(paper.item.key, paper.trTarget, paper.trMap);   // not waited for: the paper may be left meanwhile
     const next = paper.trTarget === 'en' ? 'ko' : 'en';
     localStorage.setItem(KEYS.trLang + paper.item.key, next);
     paper.trTarget = next;
@@ -12288,6 +12801,7 @@ function wire() {
     paper.trPending.clear();
     paper.trSource = '';
     paper.trSavedCount = 0;
+    for (const block of paper.trBlocks) updateTrBlockUI(block);        // the other language goes at once, however slow the answer
     await loadSavedTranslationsForPaper();
     renderPaperTranslation();
   });
@@ -12462,6 +12976,8 @@ function wire() {
       }
     }
     if (!$('paper-mark').hidden) { hideMarkBar(); return; }
+    // The same tap that has just opened what a number in the text stands for: it has seen to itself, open or shut.
+    if (on && typeof on.closest === 'function' && on.closest('.art-cite, .art-sup')) return;
     if (!$('paper-cite').hidden) { $('paper-cite').hidden = true; paper.activeCiteKey = ''; return; }
     const finder = $('paper-finder');
     if ((finder && !finder.hidden && !finder.classList.contains('stepping')) || !$('paper-jump').hidden) {
@@ -12852,11 +13368,13 @@ function wire() {
   $('paper-lb-out').addEventListener('click', () => { paper.lbZoom = Math.max(1, Math.round((paper.lbZoom - 0.5) * 10) / 10); renderLightbox(); });
   // Zooming is the one thing worth pressing twice, so the menu stays up for it.
   $('listen-more').addEventListener('click', () => {
-    const extra = $('listen-extra');
+    const extra = $('listen-extra'), bring = !listen.away;
     extra.hidden = !extra.hidden;
     $('listen-more').setAttribute('aria-expanded', String(!extra.hidden));
     // Driving strips the bar down to what a thumb needs; the settings carry their own size while open.
     $('listen').classList.toggle('settings', !extra.hidden);
+    openRows();
+    barMoved(bring);
   });
   $('paper-find').addEventListener('click', () => {
     const box = $('paper-finder');
@@ -12912,6 +13430,7 @@ function wire() {
     if (!$('paper-pin').hidden) applyPinRatio();
     if (paper.trOpen) applyTrLayout();
     if (paper.viewer) paper.viewer.resize();
+    if (!$('listen-bar').hidden) barMoved();
     syncActiveJumpUI();
   });
   let setupBusy = false;
@@ -13149,7 +13668,7 @@ async function start() {
   paintBakedBtn();
   /* With what is waiting on top of it: the database may not have taken that either. And one that will not
      answer is no reason not to open, or there would be a blank page and nobody to say why. */
-  await loadSynced().catch(() => {});
+  await loadSynced({opening: true}).catch(() => {});
   render();
   cameUp();
   restState();

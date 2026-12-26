@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* Paper translation for the phone: zero-setup free translation, optional Gemini/OpenAI key,
    and instant reuse of saved Zotero translation notes.
 
@@ -143,8 +143,28 @@ export function chunkForTranslate(text, maxChars = 440) {
   return chunks;
 }
 
+/* Which of the app's two languages something is written in, by its letters: 'other' when it is neither, '' when there
+   is too little to tell by. A Korean paragraph about strains and genes is half of it in Latin letters. */
+export function languageOf(text) {
+  const s = String(text || ''), count = letters => (s.match(letters) || []).length;
+  const korean = count(/[\uac00-\ud7a3]/g), latin = count(/[A-Za-z]/g), other = count(/[\u3040-\u30ff\u3400-\u9fff]/g);
+  if (korean + latin + other < 8) return '';
+  if (other > korean && other >= latin * 0.35) return 'other';
+  return korean >= latin * 0.35 ? 'ko' : 'en';
+}
+
+/* Of these translations, the ones that may be shown as this language. Korean under English is told one by one. A list of
+   names stays in Latin letters in a Korean translation as well, so English under Korean is told by all of it together. */
+export function ofLanguage(rows, lang, words = row => row.translation) {
+  if (lang === 'en') return rows.filter(row => languageOf(words(row)) !== 'ko');
+  return languageOf(rows.map(words).join(' ')) === 'en' ? [] : rows;
+}
+
 /* Parse paired original + translated paragraphs from a Zotero translation note written by the
-   desktop plugin (<h1>Title (KO)</h1>, <h2>Heading (p. N)</h2>, <p>original</p>, <blockquote><p>tr</p></blockquote>). */
+   desktop plugin (<h1>Title (KO)</h1>, <h2>Heading (p. N)</h2>, <p>original</p>, <blockquote><p>tr</p></blockquote>).
+   A pair also knows where it is in the note, for what is put into it later (addToNote): `said` is every paragraph since
+   the pair before it, the last of them the original unless something was written in between; `opens` the first heading
+   since then, or -1; `head` the heading it is under; `inside` the words of the translation itself. */
 export function parseNotePairs(html) {
   const source = String(html || '');
   const headMatch = /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(source);
@@ -152,24 +172,33 @@ export function parseNotePairs(html) {
   const target = langMatch ? langMatch[1].toLowerCase() : 'ko';
 
   const pairs = [];
-  let heading = '', page = 1, pendingOriginal = '';
+  let heading = '', page = 1, head = '', opens = -1, said = [];
+  const inner = (whole, from) => from + whole.indexOf('>') + 1;
   // Scan top-level h2, blockquote, or p outside blockquotes.
-  const tokenRe = /<h2[^>]*>([\s\S]*?)<\/h2>|<blockquote[^>]*>([\s\S]*?)<\/blockquote>|<p[^>]*>([\s\S]*?)<\/p>/gi;
+  const tokenRe = /<h2[^>]*>([\s\S]*?)<\/h2>|<blockquote[^>]*>([\s\S]*?)<\/blockquote>|<p(?:\s[^>]*)?>([\s\S]*?)<\/p>/gi;
   for (const m of source.matchAll(tokenRe)) {
     if (m[1] !== undefined) {
-      const said = plainHtml(m[1]);
-      const pMatch = /\(\s*p\.\s*(\d+)\s*\)\s*$/i.exec(said);
+      const text = plainHtml(m[1]);
+      const pMatch = /\(\s*p\.\s*(\d+)\s*\)\s*$/i.exec(text);
       if (pMatch) page = Number(pMatch[1]) || page;
-      heading = said.replace(/\s*\(\s*p\.\s*\d+\s*\)\s*$/i, '').trim();
-      pendingOriginal = '';
+      heading = text.replace(/\s*\(\s*p\.\s*\d+\s*\)\s*$/i, '').trim();
+      head = m[0];
+      if (opens < 0) opens = m.index;
+      said = [];
     } else if (m[2] !== undefined) {
-      const inside = [...String(m[2]).matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map(x => plainHtml(x[1])).filter(Boolean);
-      const tr = inside.length ? inside[0] : plainHtml(m[2]);
-      if (tr) pairs.push({heading, page, original: pendingOriginal, translation: tr});
-      pendingOriginal = '';
+      const at = inner(m[0], m.index);
+      const first = [...m[2].matchAll(/<p(?:\s[^>]*)?>([\s\S]*?)<\/p>/gi)].find(x => plainHtml(x[1]));
+      const from = first ? inner(first[0], at + first.index) : at, words = first ? first[1] : m[2];
+      const translation = plainHtml(words);
+      if (translation) {
+        pairs.push({heading, page, original: said.length ? said[said.length - 1].text : '', translation,
+          index: pairs.length, said, head, opens, from: m.index, inside: [from, from + words.length]});
+      }
+      said = [];
+      opens = -1;
     } else if (m[3] !== undefined) {
-      const txt = plainHtml(m[3]);
-      if (txt && txt.length >= 6) pendingOriginal = txt;
+      const text = plainHtml(m[3]);
+      if (text && text.length >= 6) said.push({text, at: m.index});
     }
   }
   return {target, pairs};
@@ -180,49 +209,138 @@ const normWords = s => new Set(
     .replace(/[^a-z0-9\uac00-\ud7a3]+/g, ' ').trim().split(/\s+/).filter(w => w.length >= 3)
 );
 
-/* Align article blocks ({id, page, text}) with saved Zotero translation note pairs. */
-export function matchSavedTranslation(blocks, pairs) {
-  const matched = new Map();
-  if (!Array.isArray(blocks) || !blocks.length || !Array.isArray(pairs) || !pairs.length) return matched;
-  const pairMeta = pairs.map((p, idx) => ({
-    ...p,
-    idx,
-    norm: String(p.original || '').toLowerCase().replace(/\s+/g, ' ').trim(),
-    words: normWords(p.original)
-  }));
-  const used = new Set();
-
-  for (const block of blocks) {
-    if (!block || !block.id || !block.text) continue;
-    const bNorm = String(block.text).toLowerCase().replace(/\s+/g, ' ').trim();
-    const bWords = normWords(block.text);
-    const bPage = Number(block.page) || 1;
-    let best = null, bestScore = 0;
-
-    for (const p of pairMeta) {
-      if (used.has(p.idx) || !p.original) continue;
-      const pageDist = Math.abs((Number(p.page) || 1) - bPage);
-      if (pageDist > 2) continue;
-      let score = 0;
-      if (bNorm.length >= 24 && p.norm.length >= 24 && (bNorm.startsWith(p.norm.slice(0, 32)) || p.norm.startsWith(bNorm.slice(0, 32)))) {
-        score = 0.92;
-      } else if (bWords.size && p.words.size) {
-        let common = 0;
-        for (const w of bWords) if (p.words.has(w)) common++;
-        score = (2 * common) / (bWords.size + p.words.size);
+/* Which pair of a saved note each article block ({id, page, text}) is: Map(block id → {pair, at}), `at` being where its
+   original is in the note. The same words are the same paragraph on whatever page: the Mac heads a section with the
+   page it begins on, however long it is. Those are found first, so that a paragraph only somewhat like one of them
+   does not take the translation of the one it was made from; after that likeness has to do, near where it is.
+   What is in the note twice is found among these ones `rather` than among the others. */
+export function pairsOfBlocks(blocks, pairs, rather = pairs) {
+  const own = new Map(), used = new Set();
+  if (!Array.isArray(blocks) || !Array.isArray(pairs)) return own;
+  const flat = text => String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const wanted = blocks.filter(block => block && block.id && block.text)
+    .map(({id, page, text}) => ({id, page: Number(page) || 1, norm: flat(text), words: normWords(text)}));
+  const there = pairs.flatMap(pair => (pair.said || [{text: pair.original, at: -1}]).filter(({text}) => text)
+    .map(({text, at}) => ({pair, at, page: Number(pair.page) || 1, norm: flat(text), words: normWords(text)})));
+  const alike = (a, b) => {
+    let common = 0;
+    for (const word of a) if (b.has(word)) common++;
+    return a.size && b.size ? (2 * common) / (a.size + b.size) : 0;
+  };
+  const turns = [true, false].flatMap(same => [true, false].map(first => [same, there.filter(({pair}) => rather.includes(pair) === first)]));
+  for (const [same, among] of turns) {
+    for (const block of among.length ? wanted : []) {
+      if (own.has(block.id)) continue;
+      let best = null, bestScore = 0;
+      for (const one of among) {
+        if (used.has(one.pair)) continue;
+        const away = Math.abs(one.page - block.page);
+        if (!same && away > 2) continue;
+        const begins = !same && block.norm.length >= 24 && one.norm.length >= 24
+          && (block.norm.startsWith(one.norm.slice(0, 32)) || one.norm.startsWith(block.norm.slice(0, 32)));
+        let score = block.norm === one.norm ? 1 : begins ? 0.92 : alike(block.words, one.words);
+        if (same && score < 0.8) continue;
+        if (away === 0) score += 0.05;
+        if (score > bestScore && score >= 0.45) {
+          bestScore = score;
+          best = one;
+        }
       }
-      if (pageDist === 0) score += 0.05;
-      if (score > bestScore && score >= 0.45) {
-        bestScore = score;
-        best = p;
+      if (best) {
+        used.add(best.pair);
+        own.set(block.id, best);
       }
-    }
-    if (best) {
-      used.add(best.idx);
-      matched.set(block.id, best.translation);
     }
   }
-  return matched;
+  return own;
+}
+
+/* Align article blocks ({id, page, text}) with saved Zotero translation note pairs. */
+export function matchSavedTranslation(blocks, pairs) {
+  return new Map([...pairsOfBlocks(blocks, pairs)].map(([id, {pair}]) => [id, pair.translation]));
+}
+
+const escapeHtml = s => String(s ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]);
+const sameWords = (a, b) => String(a || '').replace(/\s+/g, ' ').trim() === String(b || '').replace(/\s+/g, ' ').trim();
+const letters = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+const sameHeading = (a, b) => letters(a) === letters(b);
+
+/* A note with the paragraphs translated here put into it (`map`: a block's hash → its translation), and nothing taken
+   out: what the Mac cut differently, what somebody wrote between two paragraphs and how it all is set stay as they are.
+   A paragraph made again here takes the place of its old translation: of the one that was on the screen, which of a
+   paragraph that is in the paper twice is the last (applySavedPairsToBlocks). One the note has not got goes in after the
+   one it is read after, under its own heading, and what comes next is put back under the heading it had. What was not
+   shown as this language (ofLanguage) is there all the same and stays as it is; only where it is in the other one does
+   this one go in, after it. */
+export function addToNote(html, blocks, map, lang) {
+  const source = String(html || ''), {pairs} = parseNotePairs(source), seen = new Set(ofLanguage(pairs, lang));
+  const other = words => (lang === 'en' ? languageOf(words) === 'ko' : !/[\uac00-\ud7a3]/.test(words));
+  const own = pairsOfBlocks(blocks, pairs, pairs.filter(pair => !other(pair.translation)));
+  const hashOf = new Map((blocks || []).map(block => [block.id, block.hash]));
+  const shown = new Map([...own].filter(([, {pair}]) => seen.has(pair)).map(([id, {pair}]) => [hashOf.get(id), pair.translation]));
+  const has = ({text}, words) => pairs.some(pair => sameWords(pair.translation, words) && sameWords(pair.original, text));
+  const at = new Map([...own.values()].map(one => [one.pair, one.at]));
+  const original = pair => at.get(pair) ?? (pair.said.length ? pair.said[pair.said.length - 1].at : pair.from);
+  const put = [], after = new Map();
+  let last = null, heading = '', first = [];
+  for (const block of blocks || []) {
+    if (block.heading) heading = block.heading;
+    const words = map && map.get(block.hash), {pair} = own.get(block.id) || {};
+    let goesIn = !!words && !pair;
+    if (pair) {
+      if (!seen.has(pair)) goesIn = !!words && other(pair.translation) && !other(words) && !has(block, words);
+      else if (words && !sameWords(words, pair.translation) && pair.translation === shown.get(block.hash)) put.push([...pair.inside, escapeHtml(words)]);
+      if (!last && first.length) after.set(pair.index - 1, first);
+      last = pair;
+    }
+    if (goesIn) {
+      const made = {heading, page: block.page || 1, text: block.text, words};
+      if (!last) first.push(made);
+      else after.set(last.index, [...(after.get(last.index) || []), made]);
+    }
+  }
+  if (!last && first.length) after.set(pairs.length - 1, first);
+
+  const lines = ({text, words}) => [`<p>${escapeHtml(text)}</p>`, `<blockquote><p>${escapeHtml(words)}</p></blockquote>`];
+  let end = source.length;             // before the blanks and the closing tags it ends with
+  for (let on = true; on;) {
+    on = false;
+    while (end && /\s/.test(source[end - 1])) { end--; on = true; }
+    if (end >= 6 && source.slice(end - 6, end).toLowerCase() === '</div>') { end -= 6; on = true; }
+  }
+  for (const [index, run] of after) {
+    const next = pairs[index + 1], amid = !!next && next.opens < 0;       // in the middle of a section
+    let rest = run.length, now = pairs[index] || {heading: '', page: 0}, moved = false;
+    // The last of them may be the beginning of the section that comes next: then its heading is theirs as well.
+    while (next && !amid && rest && sameHeading(run[rest - 1].heading, next.heading) && run[rest - 1].page === next.page) rest--;
+    const out = [];
+    for (const made of run.slice(0, rest)) {
+      const elsewhere = made.heading && !sameHeading(made.heading, now.heading);
+      if (amid ? elsewhere && next.head : elsewhere || made.page !== now.page) {
+        out.push(`<h2>${made.heading ? `${escapeHtml(made.heading)} ` : ''}(p. ${made.page})</h2>`);
+        now = made;
+        moved = true;
+      }
+      out.push(...lines(made));
+    }
+    if (moved && amid) out.push(next.head);
+    const here = !next ? end : amid ? original(next) : next.opens;
+    if (out.length) put.push([here, here, next ? `${out.join('\n')}\n` : `\n${out.join('\n')}`]);
+    if (rest < run.length) put.push([original(next), original(next), `${run.slice(rest).flatMap(lines).join('\n')}\n`]);
+  }
+  let out = '', from = 0;
+  for (const [start, stop, text] of put.sort((a, b) => a[0] - b[0])) {
+    out += source.slice(from, start) + text;
+    from = stop;
+  }
+  return out + source.slice(from);
+}
+
+/* The note for a paper that has none in this language yet; '' while nothing is translated. */
+export function buildTranslationNoteHtml(title, lang, blocks, map) {
+  const bare = `<h1>${escapeHtml(title || 'Paper')} (${String(lang || 'ko').toUpperCase()})</h1>`;
+  const html = addToNote(bare, blocks, map, lang);
+  return html === bare ? '' : html;
 }
 
 /* ---- Live CORS-enabled translation providers ---- */

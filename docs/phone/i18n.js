@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* English beside the Korean, the way the Zotero plugin does it: the Korean sentence written at the
    call site IS the key, and the table turns it into English. Nothing here invents an id, so a string
    with no English still reads correctly in Korean rather than showing a blank or a dotted path.

@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* The PDF on the screen.
 
    pdf.js does the decoding; this file decides what is drawn and when. A phone cannot hold a
@@ -509,7 +509,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
                               onSelect = () => {}, onMarkTap = () => {}, onLinkTap = () => {},
                               onInk = () => {}, maxPixels = MAX_PIXELS} = {}) {
   if (!root) throw new Error('a root is required');
-  let doc = null, frames = [], zoom = 1, page = 1, width = 0, density = 1, dead = false;
+  let doc = null, frames = [], zoom = 1, page = 1, width = 0, density = 1, dead = false, finding = 0;
   let labels = [];
   let guide = null;
   const drawn = new Map();   // page number -> {canvas, task, scale}
@@ -518,6 +518,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
   if (root.style && typeof root.style.removeProperty === 'function') root.style.removeProperty('--pdf-zoom');
   onZoom(1);
 
+  const letGo = () => { try { doc && doc.destroy(); } catch (_) {} doc = null; };
   const measure = () => {
     const firstW = frames[0] && frames[0].frame && frames[0].frame.clientWidth
       ? frames[0].frame.clientWidth / Math.max(0.001, zoom) : 0;
@@ -538,6 +539,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     // What a page is NUMBERED, which is not what it is counted as: the sidebar on the Mac shows
     // the printed number, and a paper that opens on page 41 says 41 there.
     labels = await doc.getPageLabels().catch(() => null) || [];
+    if (dead) return;
     for (let start = 1; start <= doc.numPages; start += 8) {
       const batch = [];
       for (let n = start; n < Math.min(doc.numPages + 1, start + 8); n++) {
@@ -1301,8 +1303,9 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       onStatus({type: 'loading'});
       const task = pdfjs.getDocument({data: bytes, ...docOptions});
       doc = await task.promise;
-      if (dead) return 0;
+      if (dead) { letGo(); return 0; }      // closed while it was opening
       await layout();
+      if (dead) return 0;
       page = 1;
       onPage(1, doc.numPages);
       onStatus({type: 'ready', pages: doc.numPages});
@@ -1466,7 +1469,6 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
         }
         try {
           const p = await doc.getPage(n);
-          if (dead) return null;
           const view = (frames[n - 1] && frames[n - 1].view)
             || (typeof p.getViewport === 'function' ? p.getViewport({scale: 1}) : {width: 612, height: 792});
           const content = await p.getTextContent();
@@ -1530,7 +1532,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
 
       // Scan remaining pages lazily (covers shifted page numbers from front matter or abstracts).
       for (let n = 1; n <= total; n++) {
-        if (checked.has(n) || dead) continue;
+        if (checked.has(n)) continue;
         const entry = await loadPageItems(n);
         if (!entry || !entry.items.length) continue;
         const hit = findRectsInItems(entry.items, words, {view: entry.view, contextBefore, contextAfter});
@@ -1633,9 +1635,16 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       root.removeEventListener('wheel', onWheel);
       for (const n of [...drawn.keys()]) release(n);
       pageItemsCache.clear();
-      try { doc && doc.destroy(); } catch (_) {}
-      doc = null; frames = []; root.textContent = '';
+      if (!finding) letGo();
+      frames = []; root.textContent = '';
     }
+  };
+  /* A line is asked for by its words, and on a long paper they take a while to find. The paper closed
+     meanwhile is held on to until they are: the line is still to be sent. */
+  const find = api.findTextRects;
+  api.findTextRects = async (...asked) => {
+    finding++;
+    try { return await find(...asked); } finally { if (!--finding && dead) letGo(); }
   };
   return api;
 }

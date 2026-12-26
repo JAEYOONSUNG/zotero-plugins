@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* 논문 — the phone app for a Zotero library.
 
    It is meant to feel like an app on the phone rather than a page in a browser: a grouped list on
@@ -72,6 +72,9 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+/* What the app has put away is away. A class that says how something is laid out (`display:flex`) outranks the
+   browser's own rule for [hidden], and one that was not told so by name stood on the screen all the same. */
+[hidden] { display:none !important; }
 html, body { height:100%; }
 body {
   margin:0; background:var(--canvas); color:var(--ink);
@@ -190,6 +193,7 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
             background:var(--sel); box-shadow:var(--sel-shadow); transform:translateX(var(--ind-x,0));
             transition:transform var(--slide), width var(--slide); pointer-events:none; }
 @media (prefers-reduced-motion:reduce) { .seg .ind { transition:none } }
+.seg.still .ind { transition:none; }
 
 /* what is being looked at, and in what order */
 .scope { margin:0; display:flex; align-items:center; gap:6px; min-height:26px; font-size:13px; color:var(--muted); }
@@ -200,9 +204,6 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
 .scope-chip .x { color:var(--muted); font-size:15px; line-height:1; }
 .scope-chip:active { background:var(--track-hover); }
 .scope[hidden] { display:none; }
-.pick select { font:inherit; font-size:13px; font-weight:600; color:var(--ink); background:var(--track);
-               border:0; border-radius:999px; padding:5px 9px; max-width:46vw; }
-.pick select:disabled { opacity:.45; }
 
 /* ---------- the library ---------- */
 /* --kb is what the phone's keyboard covers, which is nothing until it is up: the end of a list
@@ -671,29 +672,47 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
                padding-inline-start:12px; box-shadow:inset 1px 0 0 currentColor; }
 .toast .undo:active { opacity:1; }
 .toast[hidden] { display:none; }
+.toast.brief span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+/* The foot of the listening screen is all buttons, and what is over them is the sentence being read. There it is said in
+   the bar at the top, over the name of the paper and between the two buttons beside that, and what is under it can still
+   be pressed: driving, the whole page is a button. */
+#listen:not([hidden]) ~ #paper[hidden] ~ .toast { top:calc(var(--top) + 7px); bottom:auto; padding:8px 14px; border-radius:17px;
+  max-width:min(560px, calc(100vw - 2 * (var(--pad) + 44px))); font-size:13px; line-height:18px; text-wrap:balance;
+  pointer-events:none; }
+#listen:not([hidden]) ~ #paper[hidden] ~ .toast .undo { font-size:13px; pointer-events:auto; }
 
 /* ---------- listening ---------- */
 /* The transcript is the paper itself: one sentence a line, the one being read raised onto a white
    card like the chosen pill, so the eye finds it without the page jumping about. */
-.transcript { padding-bottom:calc(var(--bottom) + 240px); }
+/* The bar stands over the end of it, and is as high as what is open on it: the last sentence comes up over that as well,
+   with room under it for the way back to the voice, and so does whatever is brought into view. The room is after the
+   words and not around them, or a phone lying down would have a transcript that is higher than its screen. */
+.transcript { --clear:240px; --room:max(calc(var(--bottom) + var(--clear)), calc(var(--bar,0px) + 50px));
+              padding-bottom:0; scroll-padding:8px 0 calc(var(--bar,0px) + 8px); }
+.transcript::after { content:''; display:block; height:var(--room); }
+@media (max-width:567px) { .transcript { --clear:284px; } }     /* a bar of one line more */
 /* Not set in capitals, for the reason the cards are not: it would be shouting the one English
    word on a screen of Korean. */
-.transcript .sec { display:block; width:100%; text-align:start; margin:20px 0 6px; padding:4px 6px; border-radius:8px;
+.transcript .sec { display:block; width:100%; text-align:start; margin:20px 0 6px; padding:4px 12px; border-radius:8px;
                    font-size:13px; font-weight:700; letter-spacing:-.01em; color:var(--muted); }
 .transcript .sec:active { background:var(--track); color:var(--ink); }
 .transcript .sent { display:block; width:100%; text-align:start; padding:7px 12px; border-radius:10px;
                     font-size:calc(16px * var(--read)); line-height:1.62; color:var(--ink);
                     transition:background var(--slide), box-shadow var(--slide); }
 /* Heard already, and set back for it — but never the one being read, which comes after this rule
-   so that it wins the colour back at the same weight of selector. */
-.transcript .sent.said { color:var(--faint); }
+   so that it wins the colour back at the same weight of selector. The mark has a name of its own:
+   .said is the line that is only for a screen reader, and took the words of every sentence with it. */
+.transcript .sent.past { color:var(--faint); }
 .transcript .sent[aria-current="true"] { background:var(--sel); box-shadow:var(--sel-shadow);
                                          font-weight:600; color:var(--ink); }
 .transcript .sent.caption { color:var(--muted); font-size:calc(14px * var(--read)); }
 .transcript .sent:active { background:var(--track); }
-/* The way back to the voice, stuck to the bottom of what is being looked at. */
-.to-now { position:sticky; bottom:6px; z-index:2; display:block; width:-webkit-fit-content; width:fit-content;
-          margin:10px auto 0; height:34px; padding:0 16px; border-radius:999px; background:var(--card);
+/* The way back to the voice, stuck to the bottom of what is being looked at: just over the bar, at the very end of the
+   words as well. It takes no room among them. A page that got shorter as it went away was pulled back from its end, and
+   a glide that has only just set out is given up for that on an iPhone. */
+.to-now { position:sticky; top:calc(100% - var(--bar,0px) - 40px); bottom:calc(var(--bar,0px) + 6px); z-index:2; display:block;
+          width:-webkit-fit-content; width:fit-content;
+          margin:0 auto -34px; height:34px; padding:0 16px; border-radius:999px; background:var(--card);
           box-shadow:var(--lift);
           font-size:13px; font-weight:650; color:var(--link); }
 .to-now[hidden] { display:none; }
@@ -736,62 +755,132 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 @media (prefers-reduced-motion:reduce) { .listen-flash { transition:none } }
 /* Said once, under the place and the time left: this voice stops when the screen does. */
 /* What is said there may be two things, a line each, and may have the name of a file in it, which has no spaces. */
-.warn-line { font-size:12px; line-height:1.35; color:var(--muted); margin:4px 0 0; white-space:pre-line; overflow-wrap:anywhere; }
+.warn-line { font-size:12px; line-height:1.35; color:var(--muted); margin:4px 0 0; white-space:pre-line; word-break:keep-all; overflow-wrap:anywhere; }
 #listen.driving .warn-line { font-size:14px; }
 .player-meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* The one in the middle is over the play button, however long the two beside it are: but for English on the narrowest
+   of phones, where there is no room for that. */
+#listen-where, #listen-left { flex:1 1 0; }
+#listen-left { text-align:end; }
+@media (max-width:359px) { :root:lang(en) #listen-where, :root:lang(en) #listen-left { flex:0 1 auto; } }
+/* Not a place but a reason, and what to do about it: that is not cut short, and has the line to itself. */
+.player-meta.tells span { white-space:normal; overflow:visible; word-break:keep-all; overflow-wrap:anywhere; line-height:1.45; }
+.player-meta.tells #listen-left, .player-meta.tells #listen-source { display:none; }
 .player-row { display:flex; align-items:center; justify-content:center; gap:20px; }
-.player-row.wrap { gap:10px; justify-content:space-between; }
-.player-row.wrap + .player-row.wrap { margin-top:1px; }
-.play-btn { width:54px; height:54px; border-radius:999px; background:var(--sel); box-shadow:var(--sel-shadow);
+/* What is pressed all the time stands in the middle of the screen, and what is pressed now and then at its two
+   sides. All of it is wider than a phone held upright, where those have a line of their own, on the same two edges. */
+.deck { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:8px 20px; }
+.deck-main { grid-area:1 / 2; display:flex; align-items:center; justify-content:space-between; gap:20px; }
+.deck-side { grid-area:1 / 1; display:flex; align-items:center; gap:12px; }
+.deck-side.end { grid-area:1 / 3; justify-content:flex-end; }
+.deck-side .icon-btn { background:var(--track); }
+@media (max-width:567px) {
+  .deck { grid-template-columns:1fr 1fr; }
+  .deck-main { grid-area:1 / 1 / 2 / 3; gap:0; }
+  .deck-side { grid-area:2 / 1; }
+  .deck-side.end { grid-area:2 / 2; }
+}
+.play-btn { flex:none; width:54px; height:54px; border-radius:999px; background:var(--sel); box-shadow:var(--sel-shadow);
             display:grid; place-items:center; transition:transform 90ms, background 90ms; }
 .play-btn svg { width:25px; height:25px; fill:currentColor; stroke:none; }
 .play-btn:active { background:var(--track-hover); transform:scale(.94); }
 /* The two choices in 설정 (언어, 화면) are small, not cramped: 26px of pill with 12px in it was
    half a fingertip and hard to read in a moving car. */
 .small-seg button { height:32px; font-size:13px; }
-.pick { display:flex; align-items:center; gap:6px; min-width:0; }
-/* A setting that opens a menu rather than holding a list: the name on the left, what it is set to
-   on the right, the whole thing one press. */
-.pick-btn { display:flex; align-items:center; gap:7px; min-width:0; height:30px; padding:0 11px;
-            border-radius:999px; background:var(--track); color:var(--ink); }
-.pick-btn:active { background:var(--track-hover); }
-.voice-now { font-size:13px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+/* Low, but not hard to hit: each of them can be pressed a little above and below itself. */
+.player .small-seg button { overflow:visible; min-width:44px; }
+.player .small-seg button::before { content:''; position:absolute; inset:-5px 0 -7px; }
 /* How loud, which on a phone can only ever be as loud as the phone itself. */
 .vol { flex:1; min-width:90px; accent-color:var(--ink); height:18px; }
 .player .small-btn { height:28px; padding:0 12px; font-size:13px; border-radius:999px; }
 .seek { width:100%; margin:0 0 -2px; accent-color:var(--ink); height:18px; }
-/* The voice, the range, the section and the sleep timer are set once and then left alone, so they
-   are not in the way of the three buttons that are pressed all the time. */
-#listen-extra { display:flex; flex-direction:column; gap:7px; padding-top:3px; }
-#listen-extra[hidden] { display:none; }
+
+/* What is under the buttons: how fast, and the rest of it, which is set once and then left alone and so is not in the way
+   of what is pressed all the time. Every row is as high as the others and as far from the next one, and what can be pressed
+   on it reaches half of the way there: 36px of it are drawn and 44 pressed, and in driving mode 50 and 60. What a thing is
+   called has one edge and what it is set to has two, the same ones all the way down. */
+#listen-bar { max-height:calc(100% - var(--top) - 51px); }      /* as far as the bar at the top */
+#listen-bar > :not(#listen-rows) { flex:none; }
+#listen-bar .player-meta:not(.tells) { line-height:18px; }
+#listen-bar .listen-source { line-height:16px; }
+#listen-rows { --tall:36px; --apart:8px; --name:64px; --by:10px; --words:13px;
+               align-self:center; width:calc(min(100%, 760px) + 2 * var(--pad)); max-width:none;
+               margin:calc(1px - var(--apart) / 2) 0 calc(var(--apart) / -2); padding:calc(var(--apart) / 2) var(--pad);
+               display:flex; flex-direction:column; gap:var(--apart); min-height:0; overflow-y:auto; scrollbar-width:none;
+               overscroll-behavior:contain; }
+#listen-rows::-webkit-scrollbar { display:none; }
+/* Where all of it is higher than what a phone has left for it, it moves under a finger while the buttons stay, and fades
+   out at the end that goes on. What is cut there may be the space between two rows, so there is a mark for it as well. */
+#listen-bar.rows-go-on #listen-rows, #listen-bar.rows-gone-by #listen-rows {
+  -webkit-mask-image:linear-gradient(to bottom, transparent, #000 var(--gone-by,0px), #000 calc(100% - var(--go-on,0px)), transparent calc(100% - var(--go-on,0px) / 3));
+          mask-image:linear-gradient(to bottom, transparent, #000 var(--gone-by,0px), #000 calc(100% - var(--go-on,0px)), transparent calc(100% - var(--go-on,0px) / 3)); }
+#listen-bar.rows-gone-by { --gone-by:12px; }
+#listen-bar.rows-go-on { --go-on:48px; }
+#listen-bar.rows-go-on::after { content:''; position:absolute; left:calc(50% - 4px); bottom:calc(var(--bottom) + 11px); width:8px; height:8px;
+                                border:solid var(--muted); border-width:0 2px 2px 0; border-radius:1px; transform:rotate(45deg); pointer-events:none; }
+#listen-rows > * { flex:none; }
+#listen-extra { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:var(--apart) 20px; }
+@media (max-width:619px) { #listen-extra { grid-template-columns:minmax(0,1fr); } }
+.set-line { display:flex; align-items:center; gap:var(--by); height:var(--tall); min-width:0; }
+.set-line.whole { grid-column:1 / -1; }
+.set-line > * { flex:1 1 0; min-width:0; }
+.set-line > .muted { flex:none; }
+.set-line > .muted:first-child { width:var(--name); }
+.set-line > .vol { height:calc(var(--tall) + var(--apart)); margin:calc(var(--apart) / -2) 0; }
+.set-line > .vol ~ .muted { min-width:2.2em; text-align:end; font-variant-numeric:tabular-nums; }
+/* Each choice is as wide as its own words, and what is over is shared out. */
+#listen-extra .seg button { flex:1 1 auto; padding:0 5px; }
+#listen-rows .small-seg button::before { inset:calc(-2px - var(--apart) / 2) 0; }
+/* What opens a list says so at its end, as far in as its words begin. The phone's own mark stands against the edge, and on
+   every phone another. */
+.drop { position:relative; display:flex; align-items:center; height:var(--tall); border-radius:999px; background:var(--track);
+        color:var(--ink); font-size:var(--words); font-weight:600; text-align:start; }
+button.drop { padding:0 31px 0 11px; }
+button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -2) 0; }
+.drop:active { background:var(--track-hover); }
+.drop svg { position:absolute; right:11px; width:12px; height:12px; stroke-width:2; color:var(--muted); pointer-events:none; }
+.drop select { -webkit-appearance:none; appearance:none; width:100%; min-width:0; height:calc(var(--tall) + var(--apart));
+               margin:calc(var(--apart) / -2) 0; padding:0 31px 0 11px; border:0; border-radius:999px; background:none;
+               font:inherit; color:inherit; text-overflow:ellipsis; outline-offset:-2px; }
+.drop select:disabled, .drop select:disabled ~ svg { opacity:.45; }
+.voice-now { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 /* ---- 운전 모드 ----
    A phone in a cradle, looked at for a second at a time. The sentence being read is the size of a
    road sign and sits in the middle of the screen; everything that is not the three buttons gets
    out of the way; the whole page is the pause button. */
-#listen.driving .transcript { padding-bottom:calc(var(--bottom) + 300px); }
+#listen.driving .transcript { --clear:360px; }
 #listen.driving .transcript .sent { font-size:calc(17px * var(--read)); color:var(--faint); padding:9px 14px; }
 #listen.driving .transcript .sent[aria-current="true"] { font-size:calc(27px * var(--read)); line-height:1.44;
                                                          font-weight:680; color:var(--ink); padding:16px 14px; }
 #listen.driving .transcript .sec { display:none; }
 #listen.driving #listen-pdf { display:none; }
 #listen.driving:not(.settings) #listen-rate { display:none; }
-#listen.driving #listen-extra { padding-top:4px; }
-#listen.driving #listen-extra .player-row { gap:12px; padding:6px 0; }
-#listen.driving #listen-extra .small { font-size:15px; }
-#listen.driving #listen-extra .small-seg button { height:46px; font-size:16px; }
-#listen.driving #listen-extra .pick-btn { min-height:52px; }
-#listen.driving #listen-extra .voice-now { font-size:16px; }
-#listen.driving #listen-extra .vol { height:30px; }
-#listen.driving #listen-extra select { min-height:46px; font-size:16px; }
+#listen.driving:not(.settings) #listen-rows { display:none; }
+#listen.driving #listen-rows { --tall:50px; --apart:10px; --name:80px; --by:12px; --words:16px; }
+#listen.driving #listen-rows .small { font-size:15px; }
+#listen.driving #listen-rate button, #listen.driving #listen-extra .small-seg button { height:46px; font-size:16px; }
+@media (max-width:359px) { #listen.driving #listen-extra .small-seg button { font-size:14px; padding:0 3px; } }
+@media (max-width:719px) { #listen.driving #listen-extra { grid-template-columns:minmax(0,1fr); } }
 /* How far in and how much is left stay — at a glance from a cradle they are the whole dashboard. */
 #listen.driving .player-meta span { font-size:15px; font-weight:600; }
+#listen.driving .player-meta:not(.tells) { line-height:22px; }
+#listen.driving .listen-source { line-height:20px; }
+/* What gives way where a phone is too low for all of it: what is only told, and the sections, which are among the settings
+   as well. With those open there is no room for them on a small phone or one lying down, and driving on none. And lying
+   down the sections alone took the last line of the sentence, and on the smallest one put the buttons over the edge. */
+@media (max-height:700px) { #listen.settings .gives-way { display:none; } }
+@media (max-width:719px) { #listen.driving.settings .gives-way { display:none; } }
+@media (max-height:395px) { #listen.driving .listen-sections { display:none; } }
+#listen.driving .player-meta .listen-source { font-size:13px; }
 #listen.driving .play-btn { width:88px; height:88px; }
 #listen.driving .play-btn svg { width:40px; height:40px; }
-#listen.driving .player-row .icon-btn { width:68px; height:68px; }
-#listen.driving .player-row .icon-btn svg { width:34px; height:34px; }
+#listen.driving .deck-main .icon-btn { width:68px; height:68px; }
+#listen.driving .deck-main .icon-btn svg { width:34px; height:34px; }
+#listen.driving .deck-side .icon-btn { width:52px; height:52px; }
+#listen.driving .deck-side .icon-btn svg { width:28px; height:28px; }
 #listen.driving .seek { height:30px; }
-#listen-drive[aria-pressed="true"] { background:var(--sel); box-shadow:var(--sel-shadow); color:var(--link); }
+#listen-drive[aria-pressed="true"], #listen-more[aria-expanded="true"] { background:var(--sel); box-shadow:var(--sel-shadow); color:var(--link); }
 
 /* The menu under a bar: a card of its own, each thing on it a row with its mark. */
 .menu { position:absolute; z-index:12; top:calc(var(--top) + 52px); inset-inline-end:10px; width:218px;
@@ -832,6 +921,9 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 /* A menu that hangs off a button is put where the button is, by the hand that opened it. */
 .menu.float { position:fixed; z-index:40; width:196px; max-width:calc(100vw - 16px);
               max-height:min(66vh,440px); overflow-y:auto; }
+/* It goes on below: its foot fades, however evenly the last row in sight is cut. */
+.menu.float.goes-on::after { content:''; position:sticky; bottom:-5px; flex:none; height:40px; margin:-40px -5px -5px;
+                          background:linear-gradient(to bottom, transparent, var(--card)); pointer-events:none; }
 .menu-row .tick { width:17px; flex:none; display:flex; color:var(--link); }
 .menu-row .tick svg { width:17px; height:17px; stroke-width:2.4; }
 
@@ -849,6 +941,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
    glass hid the last two inches of every page, and the slider and the search it also covered. */
 #paper-bar.player { position:static; }
 #paper-bar .player-meta { align-items:center; }
+#paper-bar.voiceless .player-row { display:none; }
 .bar-fold { flex:none; width:26px; height:26px; border-radius:999px; display:grid; place-items:center;
             color:var(--muted); transition:transform 180ms cubic-bezier(.2,.8,.2,1), background 120ms; }
 .bar-fold svg { width:16px; height:16px; }
@@ -1013,7 +1106,10 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .mark-tr-out { margin:0; padding:6px 10px; border-radius:9px; background:color-mix(in srgb,var(--link) 10%,var(--track));
                color:var(--ink); font-size:12.5px; line-height:1.5; max-width:320px;
                max-height:min(34vh,200px); overflow-y:auto; overscroll-behavior:contain; }
-.skip15 { flex:none; height:32px; padding:0 8px; font-size:12px; font-weight:650; font-variant-numeric:tabular-nums; }
+/* The two are as wide as each other, or what is between them would not be in the middle. */
+.skip15 { position:relative; flex:none; justify-content:center; width:48px; height:32px; padding:0; font-size:12px; font-weight:650;
+          font-variant-numeric:tabular-nums; }
+.skip15::before { content:''; position:absolute; inset:-6px 0; }
 #listen.driving .skip15 { display:none; }
 .upnext-line { margin:2px 0 4px; font-size:12px; color:var(--muted); overflow:hidden;
                text-overflow:ellipsis; white-space:nowrap; }
@@ -1090,7 +1186,18 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .paper-top { gap:6px; padding-bottom:8px; }
 .paper-row { display:flex; align-items:center; gap:2px; min-height:36px; }
 .paper-row .icon-btn + .icon-btn { margin-inline-start:-2px; }
-.paper-sub { display:flex; align-items:center; gap:8px; }
+/* What does not fit on a narrow phone is under a finger, not off the edge for good. */
+.paper-sub { display:flex; align-items:center; gap:8px; overflow-x:auto; scrollbar-width:none;
+             margin-block:-4px; padding-block:4px; }
+.paper-sub::-webkit-scrollbar { display:none; }
+@media (max-width:619px) {
+  .paper-sub { margin-inline:calc(-1 * var(--pad)); padding-inline:var(--pad); }
+  /* What can be pressed comes before what is only told, or there would be nothing in sight to say that there is more. */
+  .paper-eta { order:1; }
+  /* Nor is there where a button happens to end at the edge: what goes on beyond it fades out there. */
+  .paper-sub.sub-goes-on { -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent);
+                           mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent); }
+}
 .mode-seg { width:116px; flex:none; }
 .tr-btn { height:28px; padding:0 11px; font-size:12px; font-weight:650; flex:none; }
 .tr-btn.on { background:var(--sel); color:var(--link); box-shadow:var(--sel-shadow); }
@@ -1301,11 +1408,11 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .paper-stage.tr-side { flex-direction:row; }
 .paper-stage.tr-side .article, .paper-stage.tr-side .pdf { flex:1 1 0; min-width:0; }
 .paper-stage.tr-side .art-inner { padding:14px 12px calc(var(--bottom) + 40px); }
-.paper-tr { flex:none; height:48%; min-height:148px; max-height:76%; display:flex; flex-direction:column;
+.paper-tr { --edge:var(--pad); flex:none; height:48%; min-height:148px; max-height:76%; display:flex; flex-direction:column;
             background:var(--canvas); color:var(--ink); border-top:1px solid var(--line); z-index:4;
             animation:tr-in 190ms cubic-bezier(.2,.8,.2,1); }
 .paper-tr[hidden] { display:none; }
-.paper-stage.tr-side .paper-tr { order:3; flex:1 1 0; width:auto; min-width:0; height:auto; min-height:0;
+.paper-stage.tr-side .paper-tr { --edge:12px; order:3; flex:1 1 0; width:auto; min-width:0; height:auto; min-height:0;
                                  max-height:none; border-top:0; border-inline-start:1px solid var(--line); animation:none; }
 .paper-stage.tr-side .tr-grab { display:none; }
 .paper-tr.inline-bar { height:auto !important; min-height:0; max-height:none; background:var(--card); }
@@ -1319,16 +1426,34 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .tr-grab { flex:none; display:flex; align-items:center; justify-content:center; padding:12px 0 8px; cursor:row-resize;
            background:var(--card); touch-action:none; overscroll-behavior:contain; }
 .tr-grab i { display:block; width:38px; height:4px; border-radius:999px; background:var(--line); }
-.tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px 8px 6px 12px;
-           background:var(--card); border-bottom:1px solid var(--line); }
+.tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px var(--edge) 6px;
+           background:var(--card); border-bottom:1px solid var(--line); overflow-x:auto; scrollbar-width:none; }
+.tr-head::-webkit-scrollbar { display:none; }
+/* Longer in English than the phone is wide: the rest moves under a finger, and under the way out, which stays where it
+   is, on the right edge of the cards. */
+.tr-head .icon-btn { position:sticky; inset-inline-end:0; flex:none; isolation:isolate; }
+.tr-head .icon-btn::after { content:''; position:absolute; z-index:-1; inset:0 calc(-1 * var(--edge)) 0 -14px; pointer-events:none;
+                            background:linear-gradient(to right,transparent,var(--card) 14px); opacity:0; }
+.tr-head.head-goes-on .icon-btn::after { opacity:1; }     /* with no more of it, the last button is seen whole */
 .tr-head .pill { height:28px; padding:0 10px; font-size:12px; font-weight:650; flex:none; }
-.tr-status { font-size:12px; font-weight:650; color:var(--muted); min-width:0;
-             overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
-.tr-body { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
-           padding:12px 14px calc(var(--bottom) + 28px); display:flex; flex-direction:column; gap:10px; }
-.paper-stage.tr-side .tr-body { padding:12px 12px calc(var(--bottom) + 28px); }
+/* What is being done is the last thing to give way to the buttons beside it. */
+.tr-status { flex:1 0 auto; font-size:12px; font-weight:650; color:var(--muted);
+             white-space:nowrap; font-variant-numeric:tabular-nums; }
+/* On the narrowest phone they stand closer, and in Korean they are all there. In English, and beside the text, where there
+   is not the room for what is being done on one line, a button may end just where the way out begins: that there are more
+   under it has a mark of its own. */
+@media (max-width:359px) {
+  .tr-head { gap:5px; }
+  .tr-head .pill { padding:0 9px; }
+  .tr-side .tr-status { flex:none; width:min-content; min-width:45px; white-space:normal; word-break:keep-all; line-height:1.15; }
+  .tr-head.head-goes-on::after { content:''; position:sticky; inset-inline-end:32px; flex:none; width:7px; height:7px; margin-inline-start:-12px;
+                                 border:solid var(--muted); border-width:2px 2px 0 0; border-radius:1px; transform:rotate(45deg); pointer-events:none; }
+}
+/* `position`: how far down it a paragraph stands is measured from here. */
+.tr-body { position:relative; flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
+           padding:12px var(--edge) calc(var(--bottom) + 28px); display:flex; flex-direction:column; gap:10px; }
 .tr-sec-h { margin:6px 0 0; font-size:calc(14px * var(--read)); font-weight:750; color:var(--muted);
-            letter-spacing:-.01em; padding:0 2px; }
+            letter-spacing:-.01em; }
 .tr-block { margin:0; padding:9px 11px; border-radius:12px; background:var(--card);
             font-size:calc(15px * var(--read)); line-height:var(--art-lead,1.72); color:var(--ink);
             overflow-wrap:break-word; cursor:pointer; box-shadow:var(--card-shadow);
@@ -1357,13 +1482,15 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
             border-radius:18px; box-shadow:var(--over); overflow:hidden;
             animation:pop-rise 180ms cubic-bezier(.2,.8,.2,1); }
 .cite-pop[hidden] { display:none; }
-.cite-head { display:flex; align-items:center; gap:6px; padding:8px 8px 8px 14px;
+/* Its name over the words of the cards under it, its close on their right edge. */
+.cite-head { display:flex; align-items:center; gap:6px; padding:8px 10px 8px 22px;
              border-bottom:1px solid var(--line); flex:none; }
 .cite-head .pill { height:28px; padding:0 10px; font-size:12px; flex:none; }
 .cite-head .pill[hidden] { display:none; }
 .cite-body { position:relative; overflow-y:auto; -webkit-overflow-scrolling:touch; padding:10px; display:flex; flex-direction:column; gap:8px; }
-.cite-body.more::after { content:''; position:sticky; bottom:-10px; left:0; right:0; height:18px; flex:none; margin:-18px -10px -10px;
-                         background:linear-gradient(to bottom, transparent, var(--chrome)); pointer-events:none; }
+/* Each thing that goes on has a name of its own for it: one that is shared brings along what is said of it elsewhere. */
+.cite-body.cite-goes-on::after { content:''; position:sticky; bottom:-10px; left:0; right:0; height:18px; flex:none; margin:-18px -10px -10px;
+                              background:linear-gradient(to bottom, transparent, var(--chrome)); pointer-events:none; }
 
 /* Responsive floating figure popup: blurred scrim + spring card, tap image/backdrop or swipe down to dismiss. */
 .paper-lb { position:fixed; inset:0; z-index:30; display:flex; align-items:center; justify-content:center;
@@ -1516,7 +1643,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
   .back-jump:hover { background:var(--press); }
   .tab:hover, .seg button:hover, .rail .step:hover, .chev:hover { color:var(--ink); }
   .primary:hover, .secondary:hover, .listen-start:hover, .paper-start:hover { filter:brightness(.97); }
-  .play-btn:hover { background:var(--track-hover); }
+  .play-btn:hover, .deck-side .icon-btn:hover { background:var(--track-hover); }
   .recent-row .x:hover, .tip .x:hover { color:var(--ink); }
 }
 
@@ -1525,6 +1652,8 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
    anyone wants to read: the app keeps a phone's measure and sits in the middle. */
 @media (min-width:620px) {
   .top:not(.detail-top) > *, .list, .pdf-msg, .finder-list { max-width:760px; margin-inline:auto; width:100%; }
+  /* The sentences are as wide as the bar under them and the title line over them, and the page's own edge is around that. */
+  .transcript { max-width:calc(760px + 2 * var(--pad)); }
   .top.detail-top { padding-inline:max(var(--pad), calc(50% - 380px)); }
   .tabbar { max-width:780px; margin-inline:auto; width:100%; }
   .pair { left:50%; right:auto; transform:translateX(-50%); width:min(520px,calc(100% - 32px)); }

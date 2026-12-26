@@ -1,4 +1,4 @@
-/* nonmun-v57 */
+/* nonmun-v58 */
 /* Getting the PDF itself onto the phone.
 
    Where a paper's file actually lives decides this. Zotero's API serves the bytes only for the
@@ -261,15 +261,15 @@ export function createDropbox({
 
     /* The bytes. A path that is not found is looked for by name once: a file renamed or moved
        inside the folder is still the one the paper means. */
-    async download(path) {
+    async download(path, onPart = null) {
       const response = await authedPost(DROPBOX.download, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Dropbox-API-Arg': headerArg({path})}
       }));
-      if (response.ok) return await response.arrayBuffer();
+      if (response.ok) return await wholeOf(response, onPart);
       const text = await response.text().catch(() => '');
       if (response.status === 409 && /not_found/.test(text)) {
         const found = await self.find(path);
-        if (found && found !== path) return await self.download(found);
+        if (found && found !== path) return await self.download(found, onPart);
         throw Object.assign(new Error('Dropbox에 이 파일이 없습니다. 맥에서 Dropbox 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
       if (response.status === 401) {
@@ -524,7 +524,7 @@ export function createGoogleDrive({
     return /invalid_grant|expired|revoked|invalid_token/i.test(code);
   };
 
-  async function apiGet(url, params, {retry = true, binary = false} = {}) {
+  async function apiGet(url, params, {retry = true, binary = false, onPart = null} = {}) {
     const token = await self.access();
     const qs = params ? `?${new URLSearchParams(params)}` : '';
     const response = await fetchImpl(`${url}${qs}`, {
@@ -535,7 +535,7 @@ export function createGoogleDrive({
       if (retry && self.hasRefresh) {
         set(GDRIVE_KEYS.access, '');
         set(GDRIVE_KEYS.until, '');
-        return apiGet(url, params, {retry: false, binary});
+        return apiGet(url, params, {retry: false, binary, onPart});
       }
       set(GDRIVE_KEYS.access, '');
       set(GDRIVE_KEYS.until, '');
@@ -546,7 +546,7 @@ export function createGoogleDrive({
       const answer = await response.json().catch(() => ({}));
       throw new Error(gdriveWhy(answer, response.status));
     }
-    return binary ? response.arrayBuffer() : response.json().catch(() => ({}));
+    return binary ? wholeOf(response, onPart) : response.json().catch(() => ({}));
   }
 
   async function resolveSharedDrive(driveName) {
@@ -801,7 +801,7 @@ export function createGoogleDrive({
       finally { refreshing = null; }
     },
 
-    async download(path) {
+    async download(path, onPart = null) {
       let hit = await resolveFile(path);
       if (!hit) {
         const name = String(path || '').split('/').pop();
@@ -810,7 +810,7 @@ export function createGoogleDrive({
       if (!hit || !hit.id) {
         throw Object.assign(new Error('Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
-      return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true});
+      return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true, onPart});
     },
 
     async list(folder) {
@@ -920,11 +920,27 @@ export function createGoogleDrive({
 }
 
 /* ---------- one paper's file ---------- */
+/* The whole of an answer, with word of it (`onPart`) as each part of it comes: on a slow signal a paper of thirty
+   megabytes is minutes on its way, and one that is coming is not one that is not. Told `false`, it lets go of the rest. */
+export async function wholeOf(response, onPart = null) {
+  const reader = onPart && response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
+  if (!reader) return response.arrayBuffer();
+  const parts = [];
+  let size = 0;
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    parts.push(part.value);
+    size += part.value.byteLength;
+    if (onPart(size) === false) { reader.cancel().catch(() => {}); throw new Error('not wanted any more'); }
+  }
+  const whole = new Uint8Array(size);
+  for (let at = 0; parts.length;) { const part = parts.shift(); whole.set(part, at); at += part.byteLength; }
+  return whole.buffer;
+}
 /* From this phone first, then from wherever it lives. Kept apart from the app so the order, the
    errors and what is asked of each service are checked without a phone. */
 export async function paperFile({
   attachment, base = '', gdriveBase = '', cache = null, zoteroFile = null,
-  dropbox = null, gdrive = null, onStep = () => {}
+  dropbox = null, gdrive = null, onStep = () => {}, onPart = null
 } = {}) {
   const key = (attachment && (attachment.key || attachment.data?.key)) || '';
   if (cache) {
@@ -942,7 +958,7 @@ export async function paperFile({
   let bytes;
   if (source.kind === 'zotero') {
     if (!zoteroFile) throw new Error('Zotero에서 파일을 가져올 수 없습니다.');
-    bytes = await zoteroFile(key);
+    bytes = await zoteroFile(key, onPart);
   } else if (source.kind === 'gdrive') {
     if (!gdrive || !gdrive.linked) {
       throw Object.assign(new Error(gdrive?.expired
@@ -950,23 +966,23 @@ export async function paperFile({
         : '이 PDF는 Google Drive 폴더에 있습니다. Google Drive를 연결해 주세요.'), {need: 'gdrive', expired: !!gdrive?.expired, source});
     }
     try {
-      bytes = await gdrive.download(source.path);
+      bytes = await gdrive.download(source.path, onPart);
     } catch (error) {
       if (error && error.missing && source.dropboxPath && dropbox && dropbox.linked) {
-        bytes = await dropbox.download(source.dropboxPath);
+        bytes = await dropbox.download(source.dropboxPath, onPart);
       } else throw error;
     }
   } else {
     if (dropbox && dropbox.linked) {
       try {
-        bytes = await dropbox.download(source.path);
+        bytes = await dropbox.download(source.path, onPart);
       } catch (error) {
         if (error && error.missing && source.gdrivePath && gdrive && gdrive.linked) {
-          bytes = await gdrive.download(source.gdrivePath);
+          bytes = await gdrive.download(source.gdrivePath, onPart);
         } else throw error;
       }
     } else if (gdrive && gdrive.linked && source.gdrivePath) {
-      bytes = await gdrive.download(source.gdrivePath);
+      bytes = await gdrive.download(source.gdrivePath, onPart);
     } else if (gdrive && gdrive.expired && (!dropbox || !dropbox.appKey)) {
       throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true, source});
     } else {

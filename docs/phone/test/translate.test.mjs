@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   detectTargetLang, detectSourceLang, providerOfKey, hashBlockText,
   protectTerms, restoreTerms, chunkForTranslate,
-  parseNotePairs, matchSavedTranslation, translateText,
+  parseNotePairs, matchSavedTranslation, translateText, languageOf, ofLanguage, addToNote, buildTranslationNoteHtml,
   nextSplitLayout, normalizeSplitLayout, resetTranslatorCooldown
 } from '../translate.js';
 
@@ -74,6 +74,114 @@ test('parseNotePairs and matchSavedTranslation align Zotero desktop translation 
   assert.equal(matched.get('b1'), '박테리아는 바이러스 포식에 맞서 다양한 면역 경로를 진화시켰다.');
   assert.equal(matched.get('b2'), '오페론 발현은 모든 시험 균주에서 바이러스 플라크 형성을 완전히 차단했다.');
   assert.equal(matched.has('b3'), false);
+});
+
+test('a translation is told by its letters, whatever it is called', () => {
+  assert.equal(languageOf('Wi-Fi와 Bluetooth를 켜고 USB 케이블로 PC에 이은 뒤 A4, B5 종이를 넣었다.'), 'ko');
+  assert.equal(languageOf('The printer is in the second room on the left (서울, 부산).'), 'en');
+  assert.equal(languageOf('駅の前にある店は朝の七時から開いている。'), 'other');
+  assert.equal(languageOf('Fig. 2'), '', 'too little to tell by');
+  // A list of names is left as it is in Korean too, so only a whole note of Latin letters is not Korean.
+  const [korean, names] = ['박테리아는 여러 방어 체계를 갖는다.', 'Smith J., Jones K., Kim S.'].map(translation => ({translation}));
+  assert.deepEqual(ofLanguage([korean, names], 'en'), [names]);
+  assert.deepEqual(ofLanguage([korean, names], 'ko'), [korean, names]);
+  assert.deepEqual(ofLanguage([names], 'ko'), []);
+});
+
+/* Seven paragraphs over four pages, as the phone reads them: a section names itself once. */
+const READ = [['Introduction', 1], ['', 1], ['Results', 2], ['', 2], ['', 3], ['', 4], ['Discussion', 4]]
+  .map(([heading, page], i) => ({id: `b${i}`, heading, page, hash: `h${i}`, text: [
+    'Bacteria have evolved diverse immune pathways to counter viral predation.', 'Retrons are one of them and were found long before anybody knew what they are for.',
+    'The toxin was held back by the antitoxin in every strain that was looked at.', 'Three phages got past the defence by changing one protein of their tail fibres.',
+    'The toxin was held back by the antitoxin until a phage came into the cell.', 'Growth without any phage was the same with the operon & without it (P < 0.01).',
+    'What the retron senses is still not known for most families.'][i]}));
+const SAID = new Map(READ.map(({hash}, i) => [hash, `${i + 1}번째 문단을 우리말로 옮긴 것이다.`]));
+
+test('a paragraph gets the translation of the one it was made from, on whatever page the note has it', () => {
+  // The Mac heads the results with the page they begin on. The fifth paragraph begins as the third does, which it has not got.
+  const pairs = [READ[4], READ[5]].map((block, i) => ({page: 2, original: block.text, translation: `번역 ${i}`}));
+  assert.deepEqual([...matchSavedTranslation(READ.map(block => ({...block, page: block.page + 4})), pairs)], [['b4', '번역 0'], ['b5', '번역 1']]);
+  // One that was cut differently there is known by how it begins, near where it is.
+  const long = [{page: 1, original: `${READ[0].text} ${READ[1].text}`, translation: '둘을 하나로'}];
+  assert.deepEqual([...matchSavedTranslation(READ, long)], [['b0', '둘을 하나로']]);
+});
+
+test('a saved translation that is gone on with is as if it had been made at once', () => {
+  const whole = buildTranslationNoteHtml('Defence & offence', 'ko', READ, SAID);
+  assert.match(whole, /^<h1>Defence &amp; offence \(KO\)<\/h1>\n<h2>Introduction \(p\. 1\)<\/h2>\n<p>Bacteria/);
+  assert.match(whole, /P &lt; 0\.01/);
+  assert.equal(buildTranslationNoteHtml('Nothing yet', 'ko', READ, new Map()), '');
+  for (let some = 1; some < 2 ** READ.length; some++) {
+    const first = new Map([...SAID].filter((_, i) => some & (1 << i)));
+    assert.equal(addToNote(buildTranslationNoteHtml('Defence & offence', 'ko', READ, first), READ, SAID, 'ko'), whole, `begun with ${[...first.keys()]}`);
+  }
+});
+
+test('nothing in a saved translation goes when it is added to', () => {
+  // Between a paragraph and its translation somebody has written something; the last has no paragraph over it at all.
+  const saved = `<div data-schema-version="9"><h1>Defence (KO)</h1>\n<p><em>DeepL · 2026-12-01</em></p>\n<h2 style="color: red">RESULTS (p. 2)</h2>
+<p>${READ[2].text}</p>\n<p>이 문단은 그림 1과 같이 볼 것.</p>\n<blockquote>\n<p>사람이 <strong>다듬은</strong> 번역이다.</p>\n<p><em>Claude</em></p>\n</blockquote>
+<p>Paragraph the phone has not got, about something else entirely.</p><blockquote>따옴표만 있는 번역이다.</blockquote>\n<blockquote><p>원문 없는 번역이다.</p></blockquote>\n<p>끝까지 읽음.</p>\n</div>\n`;
+  const own = new Map([['h2', '사람이 다듬은 번역이다.']]);
+  assert.equal(addToNote(saved, READ, own, 'ko'), saved, 'with nothing to add it is the very same');
+  const pair = (block, words) => `<p>${block.text.replace('&', '&amp;').replace('<', '&lt;')}</p>\n<blockquote><p>${words}</p></blockquote>\n`;
+  // The one after it is read under the same heading, and goes in before the paragraph the phone has not got.
+  const next = '<p>Paragraph the phone has not got', head = '<h2 style="color: red">RESULTS (p. 2)</h2>';
+  assert.equal(addToNote(saved, READ, new Map([...own, ['h3', '새로 옮긴 것이다.']]), 'ko'), saved.replace(next, pair(READ[3], '새로 옮긴 것이다.') + next));
+  // One of another section takes its heading along, and what follows has its own back. One read before it all comes before.
+  assert.equal(addToNote(saved, READ, new Map([...own, ['h0', '첫째 것이다.'], ['h6', '끝의 것이다.']]), 'ko'), saved
+    .replace(head, `<h2>Introduction (p. 1)</h2>\n${pair(READ[0], '첫째 것이다.')}${head}`)
+    .replace(next, `<h2>Discussion (p. 4)</h2>\n${pair(READ[6], '끝의 것이다.')}${head}\n${next}`));
+  // Made again, only its own words are changed.
+  assert.equal(addToNote(saved, READ, new Map([['h2', '기계가 <다시> 옮긴 것이다.']]), 'ko'),
+    saved.replace('사람이 <strong>다듬은</strong> 번역이다.', '기계가 &lt;다시&gt; 옮긴 것이다.'));
+  // Korean in an English one stays, and the English goes in after it, under the heading it has; once.
+  const mixed = saved.replace('(KO)', '(EN)'), english = 'What a machine makes of the third paragraph.';
+  const both = mixed.replace(next, pair(READ[2], english) + next);
+  assert.equal(addToNote(mixed, READ, new Map([['h2', english]]), 'en'), both);
+  assert.equal(addToNote(both, READ, new Map([['h2', english]]), 'en'), both);
+  assert.equal(addToNote(both, READ, new Map([['h2', 'Made once more by the machine.']]), 'en'), both.replace(english, 'Made once more by the machine.'));
+  // What is written under a paragraph stays with it when another goes in after the two.
+  const under = `<div><h1>Defence (KO)</h1>\n<h2>Results (p. 2)</h2>\n${pair(READ[2], '셋째 것이다.')}<p>여기는 그림 1과 같이 볼 것.</p>\n${pair(READ[4], '다섯째 것이다.')}</div>`;
+  assert.equal(addToNote(under, READ, new Map([['h3', '넷째 것이다.']]), 'ko'), under.replace(`<p>${READ[4].text}`, `${pair(READ[3], '넷째 것이다.')}<p>${READ[4].text}`));
+});
+
+test('a paragraph the note has is not put into it once more, whatever letters its translation is in', () => {
+  // Korean, but names for the most part, as nearly all that is said of tools is: by its letters the note could be English.
+  const names = ['Microsoft Excel 2021 (Microsoft Corporation, Redmond)을 썼다.', 'Adobe Illustrator 2024 (Adobe Incorporated, San Jose)를 썼다.',
+    'GraphPad Prism 9.0 (GraphPad Software, San Diego)을 썼다.', 'Zotero 7.0 (Corporation for Digital Scholarship, Vienna)을 썼다.'];
+  const said = new Map(names.map((text, i) => [`h${i}`, text])), note = buildTranslationNoteHtml('Tools', 'ko', READ, said);
+  assert.deepEqual(ofLanguage(parseNotePairs(note).pairs, 'ko'), []);
+  assert.equal(addToNote(note, READ, said, 'ko'), note);
+  const more = new Map([...said, ['h4', '다섯째 문단이다.']]);
+  assert.equal(addToNote(note, READ, more, 'ko'), buildTranslationNoteHtml('Tools', 'ko', READ, more));
+  // It was not on the screen: what this phone has made of the same paragraph does not take its place.
+  assert.equal(addToNote(note, READ, new Map([['h1', '그림은 Illustrator로 그렸다.']]), 'ko'), note);
+});
+
+test('of a paragraph that is in the paper twice, a translation somebody has put right stays', () => {
+  const twice = [READ[0], READ[2], READ[3], {...READ[2], id: 'b9', page: 4}, READ[6]], words = ['첫째 것이다.', '사람이 고친 것이다.', '넷째 것이다.', '기계의 것이다.'];
+  const note = `<h1>Defence (KO)</h1>${twice.slice(0, 4).map((block, i) => `\n<p>${block.text}</p>\n<blockquote><p>${words[i]}</p></blockquote>`).join('')}`;
+  const said = html => parseNotePairs(html).pairs.map(pair => pair.translation);
+  // What is on the screen under both is the last of the two.
+  const map = new Map([...matchSavedTranslation(twice, parseNotePairs(note).pairs)].map(([id, text]) => [twice.find(block => block.id === id).hash, text]));
+  assert.equal(map.get('h2'), words[3]);
+  assert.equal(addToNote(note, twice, map, 'ko'), note);
+  assert.deepEqual(said(addToNote(note, twice, new Map([...map, ['h6', '끝의 것이다.']]), 'ko')), [...words, '끝의 것이다.']);
+  // Made again here, it takes the place of the one that was seen.
+  assert.deepEqual(said(addToNote(note, twice, new Map([...map, ['h2', '다시 옮긴 것이다.']]), 'ko')), ['첫째 것이다.', '사람이 고친 것이다.', '넷째 것이다.', '다시 옮긴 것이다.']);
+});
+
+test('a saved translation with a great deal of nothing in it is added to at once', () => {
+  // Twenty places to add to, and in each of them the end of the note was looked for anew.
+  const many = Array.from({length: 41}, (_, i) => ({id: `m${i}`, page: 1, heading: 'Methods', hash: `m${i}`, text: `Paragraph number ${i} says what was done on day ${i} of all of them.`}));
+  const words = new Map(many.map(({hash}, i) => [hash, `${i}번째 문단을 옮긴 것이다.`]));
+  const some = buildTranslationNoteHtml('Long', 'ko', many, new Map([...words].filter((_, i) => i % 2)));
+  const wide = some.replace('</blockquote>', `</blockquote>${' '.repeat(10_000)}${'\n'.repeat(10_000)}`), began = Date.now();
+  const whole = addToNote(`${wide}\n</div> </DIV>\n`, many, words, 'ko'), took = Date.now() - began;
+  assert.equal(parseNotePairs(whole).pairs.length, many.length);
+  assert.match(whole, /40번째 문단을 옮긴 것이다\.<\/p><\/blockquote>\n<\/div> <\/DIV>\n$/, 'and the last goes in before the end');
+  assert.ok(took < 1500, `${took} ms`);
 });
 
 test('translateText routes Gemini/OpenAI keys and falls back from rate-limited Google to MyMemory with term protection', async () => {

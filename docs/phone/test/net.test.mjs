@@ -128,3 +128,13 @@ test('두 번 그은 줄은 두 개로 남고, 한 번 지우라는 뜻은 하�
   assert.equal(queue.filter(w => w.kind === 'unmark').length, 1, 'one mark taken off is one change');
   assert.deepEqual(queue.map(w => w.kind), ['mark', 'mark', 'unmark']);
 });
+
+test('a tag taken off again has still to be taken off, for the putting on may have gone in unheard', () => {
+  const said = (kind, value = 'phage', key = 'A') => ({kind, key, value});
+  const left = (...writes) => writes.reduce(mergeQueue, []).map(w => `${w.kind}:${w.key}=${w.value}`);
+  assert.deepEqual(left(said('tagAdd'), said('tagRemove')), ['tagRemove:A=phage']);
+  assert.deepEqual(left(said('tagRemove'), said('tagAdd'), said('tagAdd')), ['tagAdd:A=phage'], 'and what was asked for last is asked for once');
+  assert.deepEqual(left(said('colAdd', 'C1'), said('colRemove', 'C1')), ['colRemove:A=C1'], 'a collection is no different');
+  assert.deepEqual(left(said('tagAdd'), said('tagAdd', 'operon'), said('tagAdd', 'phage', 'B'), said('tagRemove')),
+    ['tagAdd:A=operon', 'tagAdd:B=phage', 'tagRemove:A=phage'], 'nothing else is touched by it');
+});

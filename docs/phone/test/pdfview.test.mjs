@@ -283,6 +283,42 @@ test('viewer.findTextRects locates single-page, shifted-page, and cross-page art
   }
 });
 
+test('a paper closed while it was opening is let go of, and one closed while words are being found is kept until they are', async () => {
+  const {parseHTML} = await import('../../../zotero-style-custom/node_modules/linkedom/esm/index.js');
+  const {window} = parseHTML('<div id="root"></div>');
+  const was = globalThis.document;
+  globalThis.document = window.document;
+  try {
+    let gone = 0, arrive = () => {}, read = () => {};
+    const root = window.document.getElementById('root'), slow = new Promise(resolve => { arrive = resolve; });
+    const doc = {numPages: 1, getPageLabels: async () => ['11'], destroy() { gone++; }, getPage: async () => {
+      if (gone) throw new Error('Worker was destroyed');
+      return {getViewport: () => ({width: 600, height: 800, viewBox: [0, 0, 600, 800]}),
+        getTextContent: () => new Promise(resolve => { read = () => resolve({items: [pdfItem('The operon provided effective protection.', 72, 720, 260, 10)]}); })};
+    }};
+    let told = 0;
+    const closed = createViewer({root, pdfjs: {getDocument: () => ({promise: slow})}, onPage: () => { told++; }});
+    const opening = closed.open(new Uint8Array(1));
+    closed.destroy();
+    arrive(doc);
+    assert.equal(await opening, 0);
+    assert.deepEqual([gone, told, root.children.length], [1, 0, 0], 'nothing of it is drawn, and it is not left open');
+
+    gone = 0;
+    const viewer = createViewer({root, pdfjs: {getDocument: () => ({promise: Promise.resolve(doc)})}});
+    await viewer.open(new Uint8Array(1), {deferDraw: true});
+    const finding = viewer.findTextRects('provided effective protection', {pageHint: 1});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    viewer.destroy();
+    assert.deepEqual([gone, root.children.length], [0, 0], 'off the screen at once');
+    read();
+    const found = await finding;
+    assert.deepEqual([found?.pageIndex, found?.pageLabel, found?.rects.length], [0, '11', 1]);
+    assert.equal(gone, 1, 'and let go of when they have been');
+    assert.equal(await viewer.findTextRects('provided effective protection', {pageHint: 1}), null);
+  } finally { globalThis.document = was; }
+});
+
 test('Zotero ink annotations parse via markPlace, project cleanly to SVG paths, and render/draw with palm rejection & trackpad pinch', async () => {
   // 1) markPlace reads Zotero ink shape with paths, width, and bounding rect
   const inkItem = {
