@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* 논문 — the phone app for a Zotero library.
 
    It is meant to feel like an app on the phone rather than a page in a browser: a grouped list on
@@ -26,6 +26,14 @@
   /* How big the words are in what is being read, as against the chrome around it. */
   --read:1;
   --top:calc(env(safe-area-inset-top,0px)); --bottom:calc(env(safe-area-inset-bottom,0px)); --kb:0px;
+  /* One line down each side, and everything on a screen begins and ends on it: the bar at the top, the cards, the bar at the
+     foot. It is the page's own edge, or the edge of a column 760px wide in the middle of anything wider (an iPad, or Safari on
+     the Mac: a line of text the full width of the window is not a list anyone wants to read), or what a phone that lies on
+     its side keeps free for its camera. That is kept on both sides, whichever of them the camera is on. What stands beside
+     something else has a line of its own on the side where that is. */
+  --sides:max(env(safe-area-inset-left,0px), env(safe-area-inset-right,0px));
+  --edge:max(var(--pad), var(--sides));
+  --left:max(var(--edge), calc(50vw - 380px)); --right:var(--left);
   color-scheme: light dark;
 }
 /* Dark is the one most reading is done in: a true black canvas, cards lifted off it, so the list
@@ -110,7 +118,7 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
 
 /* ---------- the bar at the top ---------- */
 .top { position:relative; z-index:3; flex:none; background:var(--canvas);
-       padding:calc(var(--top) + 6px) var(--pad) 8px; display:flex; flex-direction:column; gap:9px; }
+       padding:calc(var(--top) + 6px) var(--right) 8px var(--left); display:flex; flex-direction:column; gap:9px; }
 /* The hairline is only drawn once there is something scrolled under it. */
 .top::after { content:''; position:absolute; left:0; right:0; bottom:0; height:1px; background:var(--line);
               transform:scaleY(.5); transform-origin:bottom; opacity:0; transition:opacity 160ms; }
@@ -209,7 +217,7 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
 /* --kb is what the phone's keyboard covers, which is nothing until it is up: the end of a list
    has to stay reachable while something is being typed into the top of it. */
 .list { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior-y:contain;
-        padding:12px var(--pad) calc(var(--bottom) + 20px + var(--kb, 0px)); }
+        padding:12px var(--right) calc(var(--bottom) + 20px + var(--kb, 0px)) var(--left); }
 /* The heading stays at the top of the list while its own papers scroll under it. */
 .group { position:sticky; top:0; z-index:1; margin:18px 0 8px; padding:5px 4px 7px;
          background:var(--canvas); font-size:13px; font-weight:700; letter-spacing:-.01em;
@@ -400,7 +408,7 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
 .resume-sub .sub-at { flex:none; font-variant-numeric:tabular-nums; color:var(--faint); }
 
 /* Return-to-top chip deep in a long library */
-.to-top { position:absolute; z-index:4; right:16px; bottom:calc(var(--bottom) + 64px);
+.to-top { position:absolute; z-index:4; right:var(--right); bottom:calc(var(--bottom) + 64px);
           height:44px; padding:0 14px 0 11px; border-radius:999px; display:inline-flex; align-items:center; gap:5px;
           background:var(--card); color:var(--ink); box-shadow:var(--float-shadow);
           font-size:13px; font-weight:650; letter-spacing:-.01em; transition:opacity 160ms, transform 160ms; }
@@ -412,7 +420,7 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
 /* The landmarks down the right edge: a finger laid on them slides the library to the letter,
    the year or the stars it is over, and the one it is over is said in full beside it. Only for an
    order whose headings have a short form, and only when the list is long enough to be lost in. */
-.rail { position:absolute; z-index:2; right:0; bottom:calc(var(--bottom) + 62px);
+.rail { position:absolute; z-index:2; right:calc(var(--right) - var(--pad)); bottom:calc(var(--bottom) + 62px);
         display:flex; flex-direction:column; align-items:center; width:27px; padding:5px 0;
         touch-action:none; -webkit-touch-callout:none; -webkit-user-select:none; user-select:none; }
 .rail[hidden] { display:none; }
@@ -482,6 +490,16 @@ svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.9;
         font-size:11px; font-weight:700; flex:0 1 auto; min-width:0; transition:opacity 140ms;
         overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .held[hidden] { display:none; }
+/* On a phone the count gets the middle of the toolbar, on two lines if both counts are needed. */
+@media (max-width:519px) {
+  .tab-state:has(+ .held:not([hidden])) { display:none; }
+  .tabbar .held { margin-inline:auto; height:auto; min-height:22px; padding-block:4px;
+                  line-height:14px; white-space:normal; text-wrap:balance; }
+}
+@media (max-width:379px) {
+  .held-divider { display:none; }
+  .held-divider + span { display:block; }
+}
 .held:active { opacity:.8; }
 .held.flushing { opacity:.75; pointer-events:none; animation:breathe 1.2s ease-in-out infinite; }
 
@@ -605,6 +623,7 @@ a.out { display:inline-flex; align-items:center; justify-content:center; text-de
 .card.rows { padding:0; gap:0; overflow:hidden; }
 .set-row { position:relative; display:flex; align-items:center; gap:12px; width:100%; min-height:50px;
            text-align:start; padding:10px var(--pad); font-size:15px; }
+.set-confirm-row + .set-row::before,
 .set-row + .set-row::before { content:''; position:absolute; top:0; left:var(--pad); right:0; height:1px;
                               background:var(--line); transform:scaleY(.5); transform-origin:top; }
 button.set-row:active { background:var(--press); }
@@ -617,10 +636,13 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .set-field input::placeholder { color:var(--faint); }
 .set-go { color:var(--link); font-weight:600; }
 .set-go.bad { color:var(--bad); }
+.previous-writes { justify-content:space-between; font-weight:400; color:var(--ink);
+                   font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.previous-writes span:last-child { flex:none; color:var(--bad); font-weight:600; }
 .set-confirm-row { position:relative; display:flex; align-items:center; gap:8px; width:100%; min-height:50px; padding:6px var(--pad); }
 .set-confirm-row::before { content:''; position:absolute; top:0; left:var(--pad); right:0; height:1px;
                            background:var(--line); transform:scaleY(.5); transform-origin:top; }
-.set-confirm-row .set-go { flex:1; min-height:38px; padding:6px 0; }
+.set-confirm-row .set-go { flex:1; min-height:38px; padding:6px 0; text-align:start; font-size:15px; }
 .set-cancel { flex:none; height:30px; padding:0 12px; border-radius:999px; background:var(--track);
               color:var(--muted); font-size:13px; font-weight:600; }
 .set-cancel:active { background:var(--track-hover); color:var(--ink); }
@@ -656,7 +678,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .set-row .seg button { flex:0 0 auto; padding:0 11px; }
 
 /* the card that carries the key into the home-screen app */
-.pair { position:absolute; left:var(--pad); right:var(--pad); bottom:calc(var(--bottom) + 68px);
+.pair { position:absolute; left:var(--left); right:var(--right); bottom:calc(var(--bottom) + 68px);
         background:var(--card); border-radius:var(--radius); padding:var(--pad);
         box-shadow:var(--over); display:flex; flex-direction:column; gap:12px; z-index:20; }
 .pair[hidden] { display:none; }
@@ -677,7 +699,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
    the bar at the top, over the name of the paper and between the two buttons beside that, and what is under it can still
    be pressed: driving, the whole page is a button. */
 #listen:not([hidden]) ~ #paper[hidden] ~ .toast { top:calc(var(--top) + 7px); bottom:auto; padding:8px 14px; border-radius:17px;
-  max-width:min(560px, calc(100vw - 2 * (var(--pad) + 44px))); font-size:13px; line-height:18px; text-wrap:balance;
+  max-width:min(560px, calc(100vw - 2 * (var(--left) + 44px))); font-size:13px; line-height:18px; text-wrap:balance;
   pointer-events:none; }
 #listen:not([hidden]) ~ #paper[hidden] ~ .toast .undo { font-size:13px; pointer-events:auto; }
 
@@ -685,12 +707,14 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 /* The transcript is the paper itself: one sentence a line, the one being read raised onto a white
    card like the chosen pill, so the eye finds it without the page jumping about. */
 /* The bar stands over the end of it, and is as high as what is open on it: the last sentence comes up over that as well,
-   with room under it for the way back to the voice, and so does whatever is brought into view. The room is after the
-   words and not around them, or a phone lying down would have a transcript that is higher than its screen. */
-.transcript { --clear:240px; --room:max(calc(var(--bottom) + var(--clear)), calc(var(--bar,0px) + 50px));
+   with room under it for the way back to the voice, and so does whatever is brought into view. On a phone lying down that
+   room would be all there is to see at the very end: there is no more of it than leaves a line of the sentence (--last)
+   between the two bars. It is after the words and not around them, or the transcript would be higher than such a screen. */
+.transcript { --last:calc(28px * var(--read) + 9px); --room:calc(var(--bar,0px) + max(0px, min(50px, var(--seen,50px) - var(--last))));
               padding-bottom:0; scroll-padding:8px 0 calc(var(--bar,0px) + 8px); }
 .transcript::after { content:''; display:block; height:var(--room); }
-@media (max-width:567px) { .transcript { --clear:284px; } }     /* a bar of one line more */
+/* What is said there before the words come begins where they will. */
+.transcript > p { margin:0; padding:7px 12px; }
 /* Not set in capitals, for the reason the cards are not: it would be shouting the one English
    word on a screen of Korean. */
 .transcript .sec { display:block; width:100%; text-align:start; margin:20px 0 6px; padding:4px 12px; border-radius:8px;
@@ -719,7 +743,7 @@ button.set-row:active::before, button.set-row:active + .set-row::before { backgr
 .to-now:active { background:var(--press); }
 
 .player { position:absolute; left:0; right:0; bottom:0; z-index:2;
-          padding:8px var(--pad) calc(var(--bottom) + 8px);
+          padding:8px var(--right) calc(var(--bottom) + 8px) var(--left);
           display:flex; flex-direction:column; gap:7px;
           background:var(--chrome);
           -webkit-backdrop-filter:saturate(180%) blur(20px); backdrop-filter:saturate(180%) blur(20px);
@@ -849,7 +873,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
    A phone in a cradle, looked at for a second at a time. The sentence being read is the size of a
    road sign and sits in the middle of the screen; everything that is not the three buttons gets
    out of the way; the whole page is the pause button. */
-#listen.driving .transcript { --clear:360px; }
+#listen.driving .transcript > p { padding:9px 14px; }
 #listen.driving .transcript .sent { font-size:calc(17px * var(--read)); color:var(--faint); padding:9px 14px; }
 #listen.driving .transcript .sent[aria-current="true"] { font-size:calc(27px * var(--read)); line-height:1.44;
                                                          font-weight:680; color:var(--ink); padding:16px 14px; }
@@ -883,7 +907,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 #listen-drive[aria-pressed="true"], #listen-more[aria-expanded="true"] { background:var(--sel); box-shadow:var(--sel-shadow); color:var(--link); }
 
 /* The menu under a bar: a card of its own, each thing on it a row with its mark. */
-.menu { position:absolute; z-index:12; top:calc(var(--top) + 52px); inset-inline-end:10px; width:218px;
+.menu { position:absolute; z-index:12; top:calc(var(--top) + 52px); inset-inline-end:calc(var(--right) - 6px); width:218px;
         background:var(--card); border-radius:14px; padding:5px; display:flex; flex-direction:column;
         box-shadow:var(--over);
         transform-origin:top right; animation:pop 140ms cubic-bezier(.2,.9,.3,1); }
@@ -917,7 +941,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .menu-line { height:1px; margin:4px 10px; background:var(--line); flex:none; }
 /* A menu long enough to need reading — every voice this phone can speak with — is read by its
    headings, which are quiet and never themselves a thing to press. */
-.menu-head { padding:7px 12px 3px; font-size:11px; font-weight:700; color:var(--faint); }
+.menu-head { padding:7px 12px 3px; font-size:11px; font-weight:700; color:var(--faint); word-break:keep-all; }
 /* A menu that hangs off a button is put where the button is, by the hand that opened it. */
 .menu.float { position:fixed; z-index:40; width:196px; max-width:calc(100vw - 16px);
               max-height:min(66vh,440px); overflow-y:auto; }
@@ -946,7 +970,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
             color:var(--muted); transition:transform 180ms cubic-bezier(.2,.8,.2,1), background 120ms; }
 .bar-fold svg { width:16px; height:16px; }
 .bar-fold:active { background:var(--track); }
-#paper-bar.compact { flex-direction:row; align-items:center; gap:8px; padding:6px var(--pad) calc(var(--bottom) + 6px); }
+#paper-bar.compact { flex-direction:row; align-items:center; gap:8px; padding:6px var(--right) calc(var(--bottom) + 6px) var(--left); }
 #paper-bar.compact .player-meta { flex:1; min-width:0; gap:6px; order:2; }
 #paper-bar.compact #paper-left { display:none; }
 #paper-bar.compact .seg { display:none; }
@@ -973,7 +997,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .page-now.on { opacity:1; }
 .page-now[hidden] { display:none; }
 /* Always-reachable exit button while full-screen bare reading mode hides the top header bar. */
-.bare-back { position:absolute; z-index:6; top:calc(var(--top) + 8px); inset-inline-start:12px;
+.bare-back { position:absolute; z-index:6; top:calc(var(--top) + 8px); inset-inline-start:max(12px, var(--sides));
              width:36px; height:36px; border-radius:999px; display:grid; place-items:center;
              background:var(--chrome); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px);
              box-shadow:var(--lift); color:var(--ink); opacity:0; pointer-events:none;
@@ -996,7 +1020,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
             border-radius:3px; box-shadow:0 1px 5px rgba(0,0,0,.35); overflow:hidden; }
 .pdf-page canvas { display:block; }
 .pdf-page:not(.ready)::after { content:''; display:block; height:100%; }
-.pdf-msg { flex:1; min-height:0; padding:var(--pad); overflow-y:auto; }
+.pdf-msg { flex:1; min-height:0; padding:var(--pad) var(--right) var(--pad) var(--left); overflow-y:auto; }
 .pdf-msg[hidden] { display:none; }
 .pdf-count { font-variant-numeric:tabular-nums; padding:4px 8px; border-radius:8px; font-size:13px; color:var(--muted); }
 .pdf-count:active { background:var(--track); }
@@ -1006,13 +1030,13 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
    figures more than it has to. */
 .pdf.night .pdf-page { background:#111; }
 .pdf.night canvas { filter:invert(1) hue-rotate(180deg); }
-.jump { display:flex; align-items:center; gap:10px; padding:8px var(--pad) calc(var(--bottom) + 8px);
+.jump { display:flex; align-items:center; gap:10px; padding:8px var(--right) calc(var(--bottom) + 8px) var(--left);
         background:var(--card); border-top:1px solid var(--line); }
 .jump[hidden] { display:none; }
 /* With the player standing under them, these two do not need the home bar's room as well. */
 #paper:has(#paper-bar:not([hidden])) .jump { padding-bottom:8px; }
 #paper:has(#paper-bar:not([hidden])) .finder-list { padding-bottom:calc(8px + var(--kb, 0px)); }
-.jump input { flex:1; accent-color:var(--ink); }
+.jump input { flex:1; margin:0; accent-color:var(--ink); }
 
 /* the reader's own marks */
 .pdf-marks { position:absolute; inset:0; pointer-events:none; }
@@ -1253,7 +1277,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
                  --muted:#655847; --faint:#756756; --line:rgba(92,74,48,.2);
                  --track:rgba(120,96,62,.14); --track-hover:rgba(120,96,62,.24);
                  --sel:#fffaf0; --link:#1459b3; }
-.art-inner { max-width:680px; margin-inline:auto; padding:20px 20px calc(var(--bottom) + 56px); }
+.art-inner { max-width:680px; margin-inline:auto; padding:20px max(20px, var(--sides)) calc(var(--bottom) + 56px); }
 .art-head { padding-bottom:16px; margin-bottom:18px; border-bottom:1px solid var(--line); }
 .art-kicker { margin:0 0 8px; font-size:12px; font-weight:650; color:var(--muted); letter-spacing:.01em; }
 .art-title { margin:0 0 10px; font-size:calc(22px * var(--read)); font-weight:800; line-height:1.28;
@@ -1341,10 +1365,10 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
              background:var(--canvas); border-top:1px solid var(--line);
              animation:nav-in 200ms cubic-bezier(.2,.8,.2,1); }
 .paper-nav[hidden] { display:none; }
-.nav-head { display:flex; align-items:center; gap:8px; padding:8px var(--pad) 6px; border-bottom:1px solid var(--line);
+.nav-head { display:flex; align-items:center; gap:8px; padding:8px var(--right) 6px var(--left); border-bottom:1px solid var(--line);
             background:var(--card); flex:none; }
 .nav-head .seg { flex:1; min-width:0; }
-.nav-search { position:relative; display:flex; align-items:center; gap:6px; padding:8px var(--pad);
+.nav-search { position:relative; display:flex; align-items:center; gap:6px; padding:8px var(--right) 8px var(--left);
               background:var(--card); border-bottom:1px solid var(--line); flex:none; }
 .nav-search input { flex:1; min-width:0; height:36px; border-radius:10px; border:0; background:var(--track);
                     color:var(--ink); padding:0 12px; font:inherit; font-size:15px; outline:none; }
@@ -1356,7 +1380,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
                  background:transparent; color:var(--muted); font-size:12px; font-weight:600; white-space:nowrap; }
 .pin-clear-all:active { background:var(--track); color:var(--ink); }
 .nav-body { flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch;
-            padding:10px var(--pad) calc(var(--bottom) + 18px); display:flex; flex-direction:column; gap:10px; }
+            padding:10px var(--right) calc(var(--bottom) + 18px) var(--left); display:flex; flex-direction:column; gap:10px; }
 .nav-group { font-size:11px; font-weight:700; color:var(--faint); letter-spacing:.02em; padding:4px 2px 0; }
 .nav-card { background:var(--card); border-radius:var(--radius); padding:10px; display:flex; flex-direction:column;
             gap:8px; box-shadow:var(--card-shadow); }
@@ -1385,16 +1409,16 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
              background:var(--card); border-bottom:1px solid var(--line); z-index:4;
              animation:pin-in 200ms cubic-bezier(.2,.8,.2,1); }
 .paper-pin[hidden] { display:none; }
-.pin-tabs { display:flex; align-items:center; gap:6px; padding:6px 10px 0; overflow-x:auto; flex:none; }
+.pin-tabs { display:flex; align-items:center; gap:6px; padding:6px var(--right) 0 var(--left); overflow-x:auto; flex:none; }
 .pin-tabs[hidden] { display:none; }
 .pin-chip { flex:none; height:28px; padding:0 11px; border-radius:999px; background:var(--track);
             color:var(--muted); font-size:12px; font-weight:600; }
 .pin-chip.on { background:var(--sel); color:var(--ink); box-shadow:var(--sel-shadow); }
-.pin-head { display:flex; align-items:center; gap:4px; padding:4px 8px 4px 12px; border-bottom:1px solid var(--line); flex:none; }
+.pin-head { display:flex; align-items:center; gap:4px; padding:4px var(--right) 4px var(--left); border-bottom:1px solid var(--line); flex:none; }
 .pin-media { flex:1; min-height:0; overflow:auto; -webkit-overflow-scrolling:touch; padding:6px;
              background:var(--canvas); display:flex; justify-content:center; align-items:center; }
 .pin-canvas { display:block; max-width:100%; max-height:100%; object-fit:contain; height:auto; background:#fff; border-radius:6px; cursor:zoom-in; }
-.pin-cap { margin:0; padding:6px 12px 6px; max-height:68px; overflow-y:auto; font-size:12px; line-height:1.45;
+.pin-cap { margin:0; padding:6px var(--right) 6px var(--left); max-height:68px; overflow-y:auto; font-size:12px; line-height:1.45;
            color:var(--muted); border-top:1px solid var(--line); flex:none; }
 .pin-cap[hidden] { display:none; }
 .pin-grab { flex:none; display:flex; justify-content:center; padding:5px 0 6px; cursor:pointer;
@@ -1407,12 +1431,12 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .paper-stage.tr-stack { flex-direction:column; }
 .paper-stage.tr-side { flex-direction:row; }
 .paper-stage.tr-side .article, .paper-stage.tr-side .pdf { flex:1 1 0; min-width:0; }
-.paper-stage.tr-side .art-inner { padding:14px 12px calc(var(--bottom) + 40px); }
-.paper-tr { --edge:var(--pad); flex:none; height:48%; min-height:148px; max-height:76%; display:flex; flex-direction:column;
+.paper-stage.tr-side .art-inner { padding:14px var(--pad) calc(var(--bottom) + 40px) var(--edge); }
+.paper-tr { flex:none; height:48%; min-height:148px; max-height:76%; display:flex; flex-direction:column;
             background:var(--canvas); color:var(--ink); border-top:1px solid var(--line); z-index:4;
             animation:tr-in 190ms cubic-bezier(.2,.8,.2,1); }
 .paper-tr[hidden] { display:none; }
-.paper-stage.tr-side .paper-tr { --edge:12px; order:3; flex:1 1 0; width:auto; min-width:0; height:auto; min-height:0;
+.paper-stage.tr-side .paper-tr { --left:var(--pad); --right:var(--edge); order:3; flex:1 1 0; width:auto; min-width:0; height:auto; min-height:0;
                                  max-height:none; border-top:0; border-inline-start:1px solid var(--line); animation:none; }
 .paper-stage.tr-side .tr-grab { display:none; }
 .paper-tr.inline-bar { height:auto !important; min-height:0; max-height:none; background:var(--card); }
@@ -1426,13 +1450,13 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .tr-grab { flex:none; display:flex; align-items:center; justify-content:center; padding:12px 0 8px; cursor:row-resize;
            background:var(--card); touch-action:none; overscroll-behavior:contain; }
 .tr-grab i { display:block; width:38px; height:4px; border-radius:999px; background:var(--line); }
-.tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px var(--edge) 6px;
+.tr-head { flex:none; display:flex; align-items:center; gap:6px; padding:4px var(--right) 6px var(--left);
            background:var(--card); border-bottom:1px solid var(--line); overflow-x:auto; scrollbar-width:none; }
 .tr-head::-webkit-scrollbar { display:none; }
 /* Longer in English than the phone is wide: the rest moves under a finger, and under the way out, which stays where it
    is, on the right edge of the cards. */
 .tr-head .icon-btn { position:sticky; inset-inline-end:0; flex:none; isolation:isolate; }
-.tr-head .icon-btn::after { content:''; position:absolute; z-index:-1; inset:0 calc(-1 * var(--edge)) 0 -14px; pointer-events:none;
+.tr-head .icon-btn::after { content:''; position:absolute; z-index:-1; inset:0 calc(-1 * var(--right)) 0 -14px; pointer-events:none;
                             background:linear-gradient(to right,transparent,var(--card) 14px); opacity:0; }
 .tr-head.head-goes-on .icon-btn::after { opacity:1; }     /* with no more of it, the last button is seen whole */
 .tr-head .pill { height:28px; padding:0 10px; font-size:12px; font-weight:650; flex:none; }
@@ -1451,7 +1475,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 }
 /* `position`: how far down it a paragraph stands is measured from here. */
 .tr-body { position:relative; flex:1; min-height:0; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
-           padding:12px var(--edge) calc(var(--bottom) + 28px); display:flex; flex-direction:column; gap:10px; }
+           padding:12px var(--right) calc(var(--bottom) + 28px) var(--left); display:flex; flex-direction:column; gap:10px; }
 .tr-sec-h { margin:6px 0 0; font-size:calc(14px * var(--read)); font-weight:750; color:var(--muted);
             letter-spacing:-.01em; }
 .tr-block { margin:0; padding:9px 11px; border-radius:12px; background:var(--card);
@@ -1494,7 +1518,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 
 /* Responsive floating figure popup: blurred scrim + spring card, tap image/backdrop or swipe down to dismiss. */
 .paper-lb { position:fixed; inset:0; z-index:30; display:flex; align-items:center; justify-content:center;
-            padding:calc(var(--top) + 10px) 10px calc(var(--bottom) + 10px);
+            padding:calc(var(--top) + 10px) max(10px, var(--sides)) calc(var(--bottom) + 10px);
             background:rgba(0,0,0,.52); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px);
             animation:sheet-fade 160ms ease-out; transition:opacity 180ms ease; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .paper-lb { background:rgba(0,0,0,.74); } }
@@ -1559,10 +1583,12 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .mark-memo { margin:0; padding:5px 9px; border-radius:9px; background:var(--track); color:var(--ink);
              font-size:12.5px; line-height:1.45; max-width:300px; display:-webkit-box;
              -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
-.mark-note-input { flex:1; min-width:140px; height:34px; padding:0 10px; border-radius:9px;
-                   border:1px solid var(--line); background:var(--card); color:var(--ink);
-                   font:inherit; font-size:14px; outline:none; }
-.mark-note-input:focus { border-color:var(--link); }
+.mark-bar.editing { padding:12px; gap:8px; overflow:auto; }
+.mark-quote { flex:none; font-size:14px; line-height:20px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.mark-note-input { flex:auto; field-sizing:fixed; font-size:16px; line-height:24px; padding:8px;
+                   min-height:42px; max-height:162px; resize:none; overflow-y:auto; }
+.mark-bar.editing .mark-tools { flex:none; justify-content:space-between; gap:8px; }
+.mark-bar.editing .pill { height:40px; }
 .mark-tools .pill { height:34px; }
 /* The chosen one is the raised white pill, as everywhere else in this app. */
 .mark-tools .pill.on { background:var(--sel); box-shadow:var(--sel-shadow); }
@@ -1593,7 +1619,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
           flex-direction:column; }
 .finder[hidden] { display:none; }
 .finder.stepping .finder-list { display:none; }
-.finder-row { display:flex; align-items:center; gap:6px; padding:8px var(--pad); }
+.finder-row { display:flex; align-items:center; gap:6px; padding:8px var(--right) 8px var(--left); }
 .finder-row input { flex:1; min-width:0; height:36px; border-radius:10px; border:0; background:var(--track);
                     color:var(--ink); padding:0 12px; font:inherit; font-size:15px; outline:none; }
 .find-hits { flex:none; padding:4px 6px; border-radius:8px; font-variant-numeric:tabular-nums; white-space:nowrap; }
@@ -1601,7 +1627,7 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 .find-hits:active { background:var(--track); }
 .find-step[hidden] { display:none; }
 .art-hit { background:var(--sel); color:var(--ink); box-shadow:var(--sel-shadow); border-radius:4px; padding:0 2px; }
-.finder-list { overflow-y:auto; padding:0 var(--pad) calc(var(--bottom) + 8px + var(--kb, 0px)); }
+.finder-list { overflow-y:auto; padding:0 var(--right) calc(var(--bottom) + 8px + var(--kb, 0px)) var(--left); }
 .found { display:flex; gap:9px; width:100%; text-align:start; padding:9px 0; border-bottom:1px solid var(--line); }
 .found:last-child { border-bottom:0; }
 .found:active { background:var(--track); border-radius:8px; }
@@ -1648,23 +1674,11 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 }
 
 /* ---------- a wider screen ---------- */
-/* On an iPad, or Safari on the Mac, a line of text the full width of the window is not a list
-   anyone wants to read: the app keeps a phone's measure and sits in the middle. */
+/* What is wider than a phone keeps a phone's measure: --left and --right, at the top of this file. */
 @media (min-width:620px) {
-  .top:not(.detail-top) > *, .list, .pdf-msg, .finder-list { max-width:760px; margin-inline:auto; width:100%; }
-  /* The sentences are as wide as the bar under them and the title line over them, and the page's own edge is around that. */
-  .transcript { max-width:calc(760px + 2 * var(--pad)); }
-  .top.detail-top { padding-inline:max(var(--pad), calc(50% - 380px)); }
-  .tabbar { max-width:780px; margin-inline:auto; width:100%; }
-  .pair { left:50%; right:auto; transform:translateX(-50%); width:min(520px,calc(100% - 32px)); }
-  .player:not(.compact) > * { max-width:760px; margin-inline:auto; width:100%; }
-  #paper-bar.compact { padding-inline:max(var(--pad), calc(50% - 380px)); }
-  .to-top { right:max(16px, calc(50% - 364px)); }
+  .tabbar { padding-inline:var(--left) var(--right); }
+  .pair { max-width:520px; margin-inline:auto; }
   .lb-desk-zoom { display:grid; }
-  /* The landmarks belong to the edge of the list, not to the edge of the window: on a wide
-     screen those are nowhere near each other, and a rail by the window is a rail nobody reaches
-     for. The same half-of-the-difference that centres the list moves it. */
-  .rail { right:max(0px, calc(50% - 380px)); }
 }
 
 /* Dedicated DOI & DOI-link copy strip sitting below the action pills in the detail hero card. */
@@ -1706,23 +1720,20 @@ button.drop::before { content:''; position:absolute; inset:calc(var(--apart) / -
 /* On wide viewports, the navigator docks as a left sidebar and pinned figures dock on the right so
    the PDF column responsively narrows and re-centres inside the remaining room. */
 @media (min-width:860px) {
-  #paper .top > * { max-width:none; }
+  /* The bar over all of that is as wide as they are together. */
+  #paper .top, #paper .menu { --left:var(--edge); --right:var(--edge); }
   .paper-stage { flex-direction:row; }
   .paper-stage.tr-stack { flex-direction:column; }
-  .paper-nav { position:static; width:min(340px, 32vw); flex:none; border-top:0; border-inline-end:1px solid var(--line); animation:none; }
-  .paper-stage.tr-stack .paper-nav { width:auto; max-height:42%; border-inline-end:0; border-bottom:1px solid var(--line); }
-  .paper-pin { order:2; width:min(420px, 38vw); height:auto; max-height:none; border-bottom:0; border-inline-start:1px solid var(--line); animation:none; }
+  .paper-nav { --left:var(--edge); --right:var(--pad); position:static; width:calc(min(340px, 32vw) + var(--edge) - var(--pad)); flex:none; border-top:0; border-inline-end:1px solid var(--line); animation:none; }
+  .paper-stage.tr-stack .paper-nav { --left:inherit; --right:inherit; width:auto; max-height:42%; border-inline-end:0; border-bottom:1px solid var(--line); }
+  .paper-pin { --left:var(--pad); --right:var(--edge); order:2; width:calc(min(420px, 38vw) + var(--edge) - var(--pad)); height:auto; max-height:none; border-bottom:0; border-inline-start:1px solid var(--line); animation:none; }
   .pin-grab { display:none; }
   .lb-canvas { max-height:74vh; }
 }
 
 /* ---------- iPad landscape & desktop Master-Detail split ---------- */
 @media (min-width:900px) {
-  body.split-detail #main { right:auto; width:390px; border-inline-end:1px solid var(--line); }
-  body.split-detail #main .top > *, body.split-detail #main .list, body.split-detail #main .tabbar { max-width:none; }
-  body.split-detail #main .rail { right:0; }
-  body.split-detail #main .to-top { right:14px; }
-  body.split-detail #detail { left:390px; right:0; animation:none; z-index:9; }
-  body.split-detail #detail .detail-top { padding-inline:var(--pad); }
-  body.split-detail #detail .list { max-width:820px; margin-inline:auto; width:100%; }
+  body.split-detail #main { --left:var(--edge); --right:var(--pad); right:auto; width:calc(390px + var(--edge) - var(--pad)); border-inline-end:1px solid var(--line); }
+  body.split-detail #detail { --left:var(--pad); --right:var(--edge); left:calc(390px + var(--edge) - var(--pad)); right:0; animation:none; z-index:9; }
+  body.split-detail #detail > * { padding-inline:max(var(--left), calc(50% - 394px)) max(var(--right), calc(50% - 394px)); }
 }

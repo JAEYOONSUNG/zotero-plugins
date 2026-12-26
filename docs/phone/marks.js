@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* Making a mark on the page, rather than only looking at one.
 
    A highlight drawn on the phone has to be the same object Zotero would have made: a child item of
@@ -168,7 +168,7 @@ export function annotationBody({attachment, kind = 'highlight', colour = DEFAULT
     parentItem: String(attachment),
     annotationType: type,
     annotationText: markText(text),
-    annotationComment: markText(comment),
+    annotationComment: String(comment ?? ''),
     annotationColor: isColour(colour) ? String(colour).toLowerCase() : DEFAULT_COLOUR,
     annotationPageLabel: String(pageLabel || pageIndex + 1),
     annotationSortIndex: sortIndex({pageIndex, rects: boxes, pageHeight, offset}),
@@ -288,7 +288,7 @@ export function inkAnnotationBody({attachment, colour = DEFAULT_COLOUR, comment 
     parentItem: String(attachment),
     annotationType: 'ink',
     annotationText: '',
-    annotationComment: markText(comment),
+    annotationComment: String(comment ?? ''),
     annotationColor: isColour(colour) ? String(colour).toLowerCase() : DEFAULT_COLOUR,
     annotationPageLabel: String(pageLabel || pageIndex + 1),
     annotationSortIndex: sortIndex({pageIndex, rects: [bbox], pageHeight, offset: 0}),

@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* The figures, tables, outline and citations of a paper on the phone.
 
    Pure ESM with no DOM and no network, so every parser and matching rule runs in Node without a
@@ -904,6 +904,53 @@ export function isSafeSupContext(rawText, prevText, maxRefNum, nextText = '') {
   return expandNumericList(s, maxRefNum).length > 0;
 }
 
+/* The first page carries the names and the addresses of the authors as well, and a number raised beside those ("Mira Fenwick¹˒²", "²School of …")
+   stands for an address and never for a reference. Where they are differs from paper to paper: above a heading, above a text that has none, in
+   small print under it. Two things do not: nearly every word of such a list begins with a capital, and the number of an address belongs to the
+   word after it. The rule is the one of Style Custom on the Mac (`citationBoxes`), for what this phone knows of a page. */
+// A hyphenated word is one, known by its first letter: "Min-young" is a name, and "young" alone would not be.
+const WORDS = /\p{L}+(?:[-\u2010\u2011'\u2019]\p{L}+)*/gu, isWord = word => /^\p{Ll}[^\p{Lu}]{2,}$/u.test(word);
+const BETWEEN_NAMES = /^(?:and|und|et|van|von|der|den|de|del|della|di|da|du|dos|la|le|ter|ten|bin|al|el)$/;
+// A short sentence listing proper nouns may have just one verb among all those capitals.
+// Name particles and the connecting words of affiliations are not evidence of prose.
+const hasProse = words => words.some(word => isWord(word) && !/^(?:the|for|with|behalf|des|les|aux)$/.test(word));
+/* Korean has no capitals to tell a name by, but its sentences end in "다.", and names and addresses do not. */
+function isNames(text, korean = !/다\./.test(text)) {
+  const words = (text.match(WORDS) || []).filter(word => !BETWEEN_NAMES.test(word));
+  if (hasProse(words)) return false;
+  return words.length > 0 && words.filter(word => /^\p{Lu}/u.test(word) || (korean && /^\p{Script=Hangul}/u.test(word))).length * 5 >= words.length * 3;
+}
+/* What the first page says, in letters: `said`, its text, and `named`, its lists, each with the letters before it, so that whatever ends in the one
+   or the other is found there. A list can stand in one with the text, line by line; a line that goes on in small letters is none, however many
+   capitals it has. */
+const TAIL = 16;
+export function proseOfPage(text) {
+  let all = '', said = '', named = '', continued = false;
+  for (const block of repairLigatures(text).split(/\n\s*\n/)) {
+    const lines = block.split('\n'), names = !continued && isNames(block);
+    const goesOn = line => (/^\p{Ll}+/u.exec(line || '') || []).some(word => !BETWEEN_NAMES.test(word));
+    if (!names) said += all.slice(1 - TAIL) + lettersOf(block);
+    lines.forEach((line, i) => {
+      const letters = lettersOf(line);
+      if (names || (!continued && isNames(line, false) && !goesOn(lines[i + 1]))) named += all.slice(1 - TAIL) + letters;
+      all += letters;
+    });
+    // Some PDFs leave a blank line at every line break, even in the middle of a sentence.
+    continued = !names && (/(?:^|\s)(?:in|of|and|or)\s*$/u.test(block)
+      || (/\d+\s*$/.test(block) && /\b(?:a|an|the)\s+\p{Lu}/u.test(block)));
+  }
+  return {said, named};
+}
+/* Whether a number stands in a sentence there. `before` is what comes before it; `apart`, there is a gap between the two; `joined`, and none to
+   the word after it. A whole word of prose right before it is enough, for a page can be read in another order than it is laid out in. */
+export function inSentence({said, named}, before, {apart = false, joined = false} = {}) {
+  const near = repairLigatures(String(before || '').slice(-160)), tail = lettersOf(near).slice(-TAIL);
+  const [last = '', second = ''] = (near.match(WORDS) || []).slice(-2).reverse(), inText = said.includes(tail), inNames = named.includes(tail);
+  if (apart) return inText && !inNames && !joined && (isWord(last) || /^\p{Ll}/u.test(second));
+  if (inNames) return inText && isWord(last);
+  return inText || /(?:^|\s)["'(\u2018\u201c]?\p{Ll}[\p{Ll}'\u2019\u2010\u2011-]{2,}[^\p{L}\s]*\s*$|\p{Script=Hangul}\s?다\.\s*$/u.test(near);
+}
+
 export function parseReferenceEntry(rawText, page, fallbackIdx) {
   let text = String(rawText || '').replace(/\s+/g, ' ').trim();
   if (!text || text.length < 8) return null;
@@ -1193,6 +1240,7 @@ export function extractPaperGuide(pageTexts, {readablePaper = null, bookmarks = 
   const byRefNum = new Map(references.filter(r => r.num > 0).map(r => [r.num, r]));
   const byRefId = new Map(references.map(r => [r.id, r]));
   const maxRefNum = references.reduce((m, r) => Math.max(m, r.num || 0), 0);
+  const prose = proseOfPage((pages.find(({page}) => page === 1) || {}).text);
 
   for (const {page, text} of pages) {
     if (refPages.has(page)) continue;
@@ -1219,6 +1267,7 @@ export function extractPaperGuide(pageTexts, {readablePaper = null, bookmarks = 
           if (!isSafeSupContext(gm[2], prev, maxRefNum)) continue;
           const wordBefore = /([A-Za-z]+)$/.exec(prev);
           if (wordBefore && wordBefore[1].length <= 4 && /^\d+$/.test(gm[2])) continue;
+          if (page === 1 && !inSentence(prose, text.slice(0, gm.index + 1))) continue;
           for (const n of expandNumericList(gm[2], maxRefNum)) {
             const r = byRefNum.get(n);
             if (!r) continue;
@@ -1269,7 +1318,7 @@ export function extractPaperGuide(pageTexts, {readablePaper = null, bookmarks = 
   const atEnd = numberedFigs.length >= 2 && lastBody > 0
     && numberedFigs.filter(f => f.page >= lastBody).length >= Math.ceil(numberedFigs.length * 0.8);
 
-  return {figures, references, outline, refPages, atEnd};
+  return {figures, references, outline, refPages, atEnd, prose};
 }
 
 /* ---- Column-aware PDF text ordering (single & 2-column scientific PDFs) --------------------- */
@@ -1566,6 +1615,41 @@ export function orderPageItems(rawItems, pageWidth = 612) {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/* ---------- Where in the article a reader is ---------- */
+/* In the words, and not in how far down: the same text is another height without its figures, with them drawn and in another size of letters,
+   and the words Zotero has of it are broken into other paragraphs than the PDF's. Letters only, for a number between them is a citation in
+   the one and gone in the other. */
+const lettersOf = text => String(text || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}]+/gu, '');
+const PLACE = 60;
+/* The words from `share` of this paragraph on, and as much of what comes `next` as they want; at the very end of it all, some of those before. */
+export function placeWords(text, share = 0, next = () => '') {
+  let all = lettersOf(text);
+  const at = Math.max(0, Math.min(1, Number(share) || 0)) * all.length;
+  for (let more = '-'; all.length < at + PLACE && more;) { more = next(); all += lettersOf(more); }
+  const from = Math.max(0, Math.min(Math.floor(at), all.length - PLACE));
+  return {words: all.slice(from, from + PLACE), past: Math.round((at - from) * 100) / 100};
+}
+/* Which of these paragraphs ({text, page}) they are in now and what share of it is before them; of several, the one nearest the page they
+   were on. Half of them will do: the other half may be on the far side of a legend in this one. */
+export function findPlace(paragraphs, {words = '', past = 0, page = 1} = {}) {
+  const starts = [];
+  let all = '';
+  for (const {text} of paragraphs) { starts.push(all.length); all += lettersOf(text); }
+  const inside = at => { let i = starts.length - 1; while (i > 0 && starts[i] > at) i--; return i; };
+  for (const [from, to] of words.length < PLACE ? [[0, words.length]] : [[0, PLACE], [0, PLACE / 2], [PLACE / 2, PLACE]]) {
+    const some = words.slice(from, to);
+    let best = null;
+    for (let at = some ? all.indexOf(some) : -1; at >= 0; at = all.indexOf(some, at + 1)) {
+      const far = Math.abs((Number(paragraphs[inside(at)].page) || 1) - page);
+      if (!best || far < best.far) best = {at, far};
+    }
+    if (!best || (some.length < words.length && best.far > 2)) continue;
+    const at = Math.max(0, best.at - from + past), i = inside(at), size = (i + 1 < starts.length ? starts[i + 1] : all.length) - starts[i];
+    return {at: i, share: size ? Math.min(1, (at - starts[i]) / size) : 0};
+  }
+  return null;
+}
+
 /* ---- Automatic Mobile Article Builder & Inline Rich Tokenization ---------------------------- */
 const ART_FURNITURE = [
   /^\s*\d{1,4}\s*$/,
@@ -1640,6 +1724,7 @@ function repeatedEdgeLines(pages) {
 
 function isAuthorBlock(line) {
   if (/[†‡§¶]/.test(line) && /,/.test(line) && !/[.!?]\s/.test(line)) return true;
+  if (/[.!?]$/.test(line) && hasProse((line.match(WORDS) || []).filter(word => !BETWEEN_NAMES.test(word)))) return false;
   const names = (line.match(/\p{Lu}\p{L}{1,}\s*\d{1,2}(?:\s*,\s*\d{1,2})*/gu) || []).length;
   const commas = (line.match(/,/g) || []).length;
   const stops = (line.match(/[.!?]\s/g) || []).length;
@@ -2003,12 +2088,14 @@ export function buildArticle(pageTexts, {
   };
 }
 
-export function tokenizeParagraph(text, guide) {
+/* `page`: the one the paragraph begins on. One of the first page is held against what that says, and against itself, for it can go on overleaf. */
+export function tokenizeParagraph(text, guide, page = 0) {
   const source = String(text || '');
   if (!source) return [];
   const figs = (guide && Array.isArray(guide.figures)) ? guide.figures : [];
   const refs = (guide && Array.isArray(guide.references)) ? guide.references : [];
   if (!figs.length && !refs.length) return [{type: 'text', text: source}];
+  const first = page === 1 && guide.prose, prose = first && {said: first.said + proseOfPage(source).said, named: first.named};
 
   const spans = [];
   if (figs.length) {
@@ -2035,6 +2122,7 @@ export function tokenizeParagraph(text, guide) {
         if (!isSafeSupContext(gm[2], prev, maxNum, next)) continue;
         const wordBefore = /([A-Za-z]+)$/.exec(prev);
         if (wordBefore && wordBefore[1].length <= 4 && /^\d+$/.test(gm[2])) continue;
+        if (prose && !inSentence(prose, source.slice(0, numStart))) continue;
         const nums = expandNumericList(gm[2], maxNum).filter(n => byNum.has(n));
         if (!nums.length) continue;
         spans.push({

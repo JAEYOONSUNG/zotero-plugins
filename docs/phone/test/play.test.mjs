@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createPlayer, pickVoice, paperLanguage, speechEngine, spokenSeconds, sectionsOf, WATCH_EVERY,
-        voiceTier, voiceMenu, langName, sampleFor, RATES, bakedVoice, splitForVoice, VOICE_MAX, GIVE_UP} from '../play.js';
+        voiceTier, voiceMenu, langName, sampleFor, RATES, bakedVoice, splitForVoice, VOICE_MAX, GIVE_UP, DRY} from '../play.js';
 
 /* A voice that speaks when told to: queue(), then finish() ends the oldest utterance. */
 function fakeEngine({supportsPause = true} = {}) {
@@ -917,4 +917,75 @@ test('bounded landed() rejects bogus clock jumps far past until, live setRate ne
   voice.dispose();
   const remaining = [...listeners.values()].reduce((n, set) => n + set.size, 0);
   assert.equal(remaining, 0, 'all audio listeners detached cleanly on dispose');
+});
+
+test('a file that says it plays while its clock stands still has run dry, and that is told', () => {
+  const audio = fakeAudio(), clock = handClock(), seen = [];
+  const player = createPlayer({engine: bakedVoice({audio, marks: [{at: 0, seconds: 600}, {at: 600, seconds: 5}]}), ...clock, onChange: event => seen.push(event.type)});
+  const dry = () => seen.filter(type => type === 'dry').length;
+  const stands = ms => { for (let gone = 0; gone < ms; gone += WATCH_EVERY) clock.pass(WATCH_EVERY); };
+  player.load(units('A long one.', 'Two.'));
+  player.play();
+  // It plays: its clock goes, however slowly, and now and then not at all for a while.
+  for (let i = 1; i <= 20; i++) { audio.to(i); stands(DRY); }
+  assert.equal(dry(), 0, 'a signal comes and goes');
+  stands(WATCH_EVERY);
+  assert.equal(dry(), 1);
+  assert.deepEqual([player.state().status, player.state().index, player.state().revivals], ['playing', 0, 0], 'what is to be done about it is for others to say');
+  audio.to(25);
+  stands(DRY);
+  assert.equal(dry(), 1, 'and when it goes on, it goes on');
+  // Paused it may stand for as long as it likes, and is not at once dry when it is put on again.
+  player.pause();
+  stands(20 * DRY);
+  player.play();
+  stands(DRY);
+  assert.equal(dry(), 1);
+  // Nor is it when the app comes back after a while in which nobody looked.
+  audio.to(30);
+  clock.pass(WATCH_EVERY);
+  clock.pass(60 * DRY);
+  stands(DRY - WATCH_EVERY);
+  assert.equal(dry(), 1);
+  stands(WATCH_EVERY);
+  assert.equal(dry(), 2);
+  player.stop();
+  // One that the phone itself has paused, for a call say, is not dry: it is to be put on again, and is.
+  const held = fakeAudio(), long = units(Array(400).fill('word').join(' '));
+  const other = createPlayer({engine: bakedVoice({audio: held, marks: [{at: 0, seconds: 600}]}), ...clock, onChange: event => seen.push(event.type)});
+  other.load(long);
+  other.play();
+  held.to(5);
+  stands(DRY);
+  held.paused = true;
+  stands(3 * DRY);
+  assert.equal(dry(), 2);
+  other.stop();
+});
+
+test('a voice that has no clock of its own does not run dry', () => {
+  const engine = fakeEngine(), clock = handClock(), seen = [];
+  engine.speaking = () => true;
+  const player = createPlayer({engine, ...clock, onChange: event => seen.push(event.type)});
+  player.load(units('One sentence here.', 'Two.'));
+  player.play();
+  engine.start();
+  for (let i = 0; i < 3; i++) clock.pass(WATCH_EVERY);
+  assert.ok(!seen.includes('dry'));
+  player.stop();
+});
+
+test('a file paused before it has begun to sound is paused, and one the phone will not play says why', async () => {
+  for (const [name, end, error] of [['AbortError', 'paused', ''], ['NotAllowedError', 'error', 'NotAllowedError'], ['NotSupportedError', 'error', 'NotSupportedError']]) {
+    const audio = fakeAudio(), player = makePlayer({engine: bakedVoice({audio, marks: MARKS})});
+    let no = null;
+    audio.play = function () { this.paused = false; return new Promise((_, fail) => { no = fail; }); };
+    player.load(units('One.', 'Two.', 'Three.'));
+    player.play();
+    if (name === 'AbortError') player.pause();
+    no(Object.assign(new Error('no'), {name}));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([player.state().status, player.state().error || ''], [end, error], name);
+    player.stop();
+  }
 });

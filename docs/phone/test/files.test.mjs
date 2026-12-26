@@ -963,3 +963,308 @@ test('v53 cloud probe(): reports ok, empty, missing (+ suggestions), scope, auth
   assert.deepEqual(await badIdx.names(), []);
   assert.equal(badIdx.error.need, 'dropbox');
 });
+
+/* ---- this paper's own file and no other, and what is there is not said to be missing ---- */
+const CLOUD = {'np.db.app': 'A', 'np.db.refresh': 'RT', 'np.db.access': 'AT', 'np.db.until': String(Date.now() + 1e7), 'np.db.base': '/Zotero'};
+/* A Dropbox that holds `files`, each of which gives its own path as its bytes. It is searched the way Dropbox does it: by the
+   words of a name, so that a search for one paper finds the others by the same author too. `search` answers instead. */
+function dropboxOf(files, {search = null} = {}) {
+  const fetched = [], words = text => text.normalize('NFC').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const db = createDropbox({store: fakeStore(CLOUD), fetchImpl: async (url, init) => {
+    if (url === DROPBOX.download) {
+      const {path} = JSON.parse(init.headers['Dropbox-API-Arg']);
+      fetched.push(path);
+      return files.includes(path) ? new Response(path) : new Response('{"error_summary":"path/not_found/"}', {status: 409});
+    }
+    const {query, options} = JSON.parse(init.body), other = search && search(options);
+    if (other) return other;
+    const hits = files.filter(path => path.startsWith(options.path || '') && words(query).some(word => words(path).includes(word)));
+    return new Response(JSON.stringify({matches: hits.map(path => ({metadata: {metadata: {'.tag': 'file', name: path.split('/').pop(), path_display: path}}}))}));
+  }});
+  return {db, fetched, read: async path => new TextDecoder().decode(await db.download(path))};
+}
+
+test('a file that was moved is the one of exactly that name, and never another that is like it', async () => {
+  const mine = '/Zotero/A/Kim 2020 - Phage.pdf', other = '/Zotero/B/Kim 2021 - Phage.pdf';
+  const gone = dropboxOf([other]);
+  await assert.rejects(() => gone.read(mine), error => error.missing === true && /없습니다/.test(error.message));
+  assert.deepEqual(gone.fetched, [mine], 'another paper’s file is not even fetched');
+  assert.equal(await dropboxOf([other, '/Zotero/C/Kim 2020 - Phage.pdf']).read(mine), '/Zotero/C/Kim 2020 - Phage.pdf');
+  // Taken out of the folder, with another like it left in there.
+  assert.equal(await dropboxOf([other, '/Old/Kim 2020 - Phage.pdf']).read(mine), '/Old/Kim 2020 - Phage.pdf');
+  // A Mac spells a Korean name out in its parts, and Dropbox gives it either way.
+  const korean = '/Zotero/파지/박테리아 방어.pdf';
+  for (const [there, said] of [['NFC', 'NFD'], ['NFD', 'NFC']]) {
+    assert.equal(await dropboxOf([korean.normalize(there)]).read('/Zotero/박테리아 방어.pdf'.normalize(said)), korean.normalize(there), there);
+  }
+});
+
+test('of two files of one name nobody can say which is this paper’s, and that is what is said', async () => {
+  for (const files of [['/Zotero/B/a.pdf', '/Zotero/C/a.pdf'], ['/Old/a.pdf', '/Older/a.pdf']]) {
+    const two = dropboxOf(files);
+    await assert.rejects(() => two.read('/Zotero/A/a.pdf'), error => error.missing === true && /이름이 같은 파일이 여러 개/.test(error.message));
+    assert.deepEqual(two.fetched, ['/Zotero/A/a.pdf']);
+  }
+  // One of them in the folder of the papers is the one.
+  assert.equal(await dropboxOf(['/Zotero/B/a.pdf', '/Old/a.pdf']).read('/Zotero/A/a.pdf'), '/Zotero/B/a.pdf');
+});
+
+test('a search that failed does not say that the file is missing', async () => {
+  for (const [search, so] of [[() => new Response('', {status: 503}), /503/], [() => new Response('', {status: 429}), /429/], [() => { throw new TypeError('Load failed'); }, /Load failed/]]) {
+    await assert.rejects(() => dropboxOf([], {search}).read('/Zotero/A/a.pdf'), error => !error.missing && so.test(error.message));
+  }
+  // A folder that is not there is no failure: the file is looked for everywhere then.
+  const nowhere = ({path}) => (path ? new Response('{"error_summary":"path/not_found/"}', {status: 409}) : null);
+  assert.equal(await dropboxOf(['/Old/a.pdf'], {search: nowhere}).read('/Zotero/A/a.pdf'), '/Old/a.pdf');
+});
+
+/* The two clouds, each connected for good, with what the token is asked of answered by `token` and everything else by `rest`. */
+const connected = (token, rest = async () => new Response(JSON.stringify({entries: [], files: []}))) => [
+  ['dropbox', createDropbox, {'np.db.app': 'A', 'np.db.refresh': 'RT'}, 'np.db.refresh'],
+  ['gdrive', F.createGoogleDrive, {'np.gd.client': 'C', 'np.gd.secret': 'S', 'np.gd.refresh': 'RT'}, 'np.gd.refresh']
+].map(([name, make, seed, refresh]) => {
+  const store = fakeStore(seed), ask = {token};
+  return {name, store, ask, held: () => store.getItem(refresh), cloud: make({store, fetchImpl: (url, init) => (/token$/.test(String(url)) ? ask.token(url, init) : rest(url, init))})};
+});
+const GOOD_TOKEN = async () => new Response(JSON.stringify({access_token: 'AT', expires_in: 14400}));
+
+test('a key typed wrongly, and a cloud that is not well for a moment, leave the connection where it is', async () => {
+  const no = (status, error) => async () => new Response(JSON.stringify(error ? {error} : {}), {status});
+  // Whose it is to put right is said as well: a key is the reader's, a cloud that is not well is nobody's here.
+  for (const [token, theirs] of [[no(401, 'invalid_client'), true], [no(400, 'invalid_client'), true], [no(401), true], [no(503), false], [no(429), false], [no(500, 'server_error'), false]]) {
+    for (const {name, cloud, ask, held} of connected(token)) {
+      await assert.rejects(() => cloud.access(), error => (error.need === name) === theirs && !error.expired);
+      assert.equal(held(), 'RT', name);
+      assert.equal(cloud.linked, true);
+      ask.token = GOOD_TOKEN;
+      assert.equal(await cloud.access(), 'AT', 'and it is good again as soon as that is over');
+    }
+  }
+  // One that was taken back is of no use to anybody, whatever number that is said with.
+  for (const status of [400, 401]) for (const {name, cloud, held} of connected(no(status, 'invalid_grant'))) {
+    await assert.rejects(() => cloud.access(), error => error.need === name);
+    assert.equal(held(), null, name);
+  }
+});
+
+test('one refusal of a Google token that is still good does not end the connection', async () => {
+  let asked = 0;
+  const store = fakeStore({'np.gd.client': 'C', 'np.gd.access': 'AT', 'np.gd.until': String(Date.now() + 1e7)});
+  const gd = F.createGoogleDrive({store, fetchImpl: async () => (++asked === 1 ? new Response('', {status: 401}) : new Response(JSON.stringify({files: [{id: 'D', name: 'x.m4b'}]})))});
+  assert.deepEqual((await gd.list('/')).map(entry => entry.name), ['x.m4b']);
+  assert.equal(gd.linked, true);
+});
+
+/* Everything that was asked for has had its turn. */
+const turns = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+test('a token that never comes is given up, and whoever asks next asks anew', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  for (const {name, cloud, ask, held} of connected(() => new Promise(() => {}))) {
+    let end = '';
+    cloud.access().then(() => { end = 'came'; }, error => { end = error.offline ? 'no signal' : 'other'; });
+    await turns();
+    t.mock.timers.tick(19_000);
+    await turns();
+    assert.equal(end, '', 'a slow one is waited for');
+    t.mock.timers.tick(1_000);
+    await turns();
+    assert.equal(end, 'no signal', name);
+    assert.equal(held(), 'RT');
+    ask.token = GOOD_TOKEN;
+    assert.equal(await cloud.access(), 'AT', name);
+  }
+});
+
+test('a list of voices that cannot be had again is not an empty one', async () => {
+  let fails = false, lists = 0, clock = 0;
+  const dropbox = {linked: true, async list() { lists++; if (fails) throw new TypeError('Load failed'); return [{name: 'A paper.m4b', path: '/논문 음성/A paper.m4b'}]; }};
+  const index = F.bakedIndex({dropbox, now: () => clock}), names = async how => (await index.names(how)).map(entry => entry.name);
+  assert.deepEqual(await names(), ['A paper.m4b']);
+  fails = true;
+  assert.deepEqual(await names({refresh: true}), ['A paper.m4b'], 'what is known of it stays');
+  assert.match(index.error.message, /Load failed/, 'and that it could not be asked is known too');
+  fails = false;
+  clock = 1000;
+  assert.deepEqual(await names(), ['A paper.m4b']);
+  assert.equal(lists, 3, 'so the next one to look asks again, though the list is not old');
+  assert.equal(index.error, null);
+  await names();
+  assert.equal(lists, 3);
+});
+
+test('a list that never comes is not waited for for ever, and one that comes late is taken all the same', async t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const waiting = [];
+  const index = F.bakedIndex({dropbox: {linked: true, list: () => new Promise((come, fail) => waiting.push({come, fail}))}, now: () => 0});
+  const told = [], look = () => { index.names().then(list => told.push(list.map(entry => entry.name).join())); };
+  look();
+  look();
+  await turns();
+  assert.equal(waiting.length, 1, 'two papers opened at once ask one question between them');
+  t.mock.timers.tick(20_000);
+  await turns();
+  assert.deepEqual(told, ['', '']);
+  assert.ok(index.error, 'which is not to say that there are none');
+  // Asked again beside the one that did not come: the first of them to be here is the list.
+  look();
+  await turns();
+  assert.equal(waiting.length, 2);
+  waiting[0].come([{name: 'A paper.m4b'}]);
+  await turns();
+  assert.equal(told.at(-1), 'A paper.m4b');
+  assert.equal(index.error, null);
+  // And what becomes of the other changes nothing any more.
+  waiting[1].fail(new TypeError('Load failed'));
+  await turns();
+  assert.equal(index.error, null);
+  look();
+  await turns();
+  assert.deepEqual([told.at(-1), told.length, waiting.length], ['A paper.m4b', 4, 2]);
+});
+
+test('the folder of voices is the one meant, however it was written, and a list broken off is not the whole of it', async () => {
+  const asked = [], store = fakeStore(CLOUD), entry = name => ({'.tag': 'file', name, path_display: `/논문 음성/${name}`});
+  const db = createDropbox({store, fetchImpl: async (url, init) => {
+    const {path, cursor} = init.body ? JSON.parse(init.body) : JSON.parse(init.headers['Dropbox-API-Arg']);
+    asked.push(path);
+    if (cursor === 'gone') return new Response('{"error_summary":"reset/"}', {status: 409});
+    if (path === '/dead') return new Response('{"entries": [{".tag": "file", ');
+    if (path === '/half') return new Response(JSON.stringify({entries: [entry('A.m4b')], has_more: true, cursor: 'gone'}));
+    if (path && !/^\/.*[^/]$/.test(path)) return new Response('did not match pattern', {status: 400});
+    if (url === DROPBOX.link) return new Response(JSON.stringify({link: `https://dl.test${path}`}));
+    return url === DROPBOX.download ? new Response(path) : new Response(JSON.stringify({entries: path === '/논문 음성' ? [entry('A.m4b')] : []}));
+  }});
+  for (const folder of ['/논문 음성', '논문 음성', '/논문 음성/', '논문 음성//']) assert.deepEqual((await db.list(folder)).map(e => e.path), ['/논문 음성/A.m4b'], folder);
+  assert.equal(await db.link('논문 음성/A.m4b'), 'https://dl.test/논문 음성/A.m4b');
+  assert.equal(new TextDecoder().decode(await db.download('논문 음성/A.json')), '/논문 음성/A.json');
+  await db.list('/');
+  assert.equal(asked.at(-1), '', 'the whole of a Dropbox has no name');
+  await assert.rejects(() => db.list('/half'), /409/, 'half of it would say of the rest that it was never baked');
+  await assert.rejects(() => db.list('/dead'), 'and one that died on its way, of all of them');
+});
+
+/* ---- a voice that is too long to be held in hand ---- */
+const MB = 1024 * 1024;
+/* An answer of these megabytes, each filled with its own number, that come one at a time as they are asked for. `dies` after so many. */
+function streamed(size, {dies = Infinity} = {}) {
+  const road = {given: 0, let: false};
+  road.answer = new Response(new ReadableStream({
+    pull: to => { if (road.given === dies) to.error(new TypeError('Load failed')); else if (road.given === size) to.close(); else to.enqueue(new Uint8Array(MB).fill(++road.given)); },
+    cancel: () => { road.let = true; }
+  }, {highWaterMark: 0}));
+  return road;
+}
+const firsts = buffer => { const all = new Uint8Array(buffer); return Array.from({length: Math.ceil(all.length / MB)}, (_, i) => all[i * MB]); };
+
+test('what is too long to be held is handed on a piece at a time, and no more of it is taken before that is put away', async () => {
+  const road = streamed(10), pieces = [], heard = [];
+  let put = null;
+  const whole = F.wholeOf(road.answer, size => heard.push(size / MB), bytes => { pieces.push(bytes); return new Promise(go => { put = go; }); });
+  for (let i = 0; i < 30; i++) await turns();
+  assert.deepEqual([pieces.length, road.given], [1, 4], 'the phone is not done with the first of it');
+  put();
+  for (let i = 0; i < 30; i++) await turns();
+  assert.deepEqual([pieces.length, road.given], [2, 8]);
+  put();
+  const rest = await whole;
+  assert.deepEqual([...pieces, rest].map(firsts), [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10]]);
+  assert.deepEqual(heard, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'and that it is coming is heard all the way');
+  // Whoever has no pieces put away is given all of it, as ever.
+  assert.deepEqual(firsts(await F.wholeOf(streamed(6).answer, () => {})), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(firsts(await F.wholeOf(streamed(6).answer)), [1, 2, 3, 4, 5, 6]);
+});
+
+test('one that cannot be put away, dies, or is wanted no more is let go of', async () => {
+  const full = streamed(10), left = streamed(10), dead = streamed(10, {dies: 5}), pieces = [];
+  await assert.rejects(() => F.wholeOf(full.answer, null, async () => { throw new Error('no room'); }), /no room/);
+  assert.deepEqual([full.let, full.given], [true, 4], 'nor does the rest of it go on coming');
+  await assert.rejects(() => F.wholeOf(left.answer, size => size < 2 * MB, async () => {}));
+  assert.deepEqual([left.let, left.given], [true, 2]);
+  await assert.rejects(() => F.wholeOf(dead.answer, null, async bytes => { pieces.push(firsts(bytes)); }), /Load failed/);
+  assert.deepEqual(pieces, [[1, 2, 3, 4]], 'half of it is not called the whole');
+});
+
+test('either cloud hands a voice on in pieces, asked a second time or found under another folder as well', async () => {
+  const signed = {'np.gd.client': 'C', 'np.gd.secret': 'S', 'np.gd.refresh': 'RT', 'np.gd.access': 'AT', 'np.gd.until': String(Date.now() + 1e7)};
+  let refused = 0;
+  const clouds = {
+    dropbox: createDropbox({store: fakeStore(CLOUD), fetchImpl: async (url, init) => {
+      if (url !== DROPBOX.download) return new Response(JSON.stringify({matches: [{metadata: {metadata: {'.tag': 'file', name: 'A paper.m4b', path_display: '/옮긴 곳/A paper.m4b'}}}]}));
+      return JSON.parse(init.headers['Dropbox-API-Arg']).path === VOICE ? new Response('{"error_summary":"path/not_found/"}', {status: 409}) : streamed(6).answer;
+    }}),
+    gdrive: F.createGoogleDrive({store: fakeStore(signed), fetchImpl: async url => {
+      if (/token$/.test(String(url))) return GOOD_TOKEN();
+      if (/alt=media/.test(String(url))) return ++refused === 1 ? new Response('', {status: 401}) : streamed(6).answer;
+      return new Response(JSON.stringify({files: [{id: 'D', name: 'A paper.m4b'}]}));
+    }})
+  };
+  for (const [name, cloud] of Object.entries(clouds)) {
+    const pieces = [], heard = [];
+    const rest = await cloud.download(VOICE, size => heard.push(size / MB), async bytes => { pieces.push(firsts(bytes)); });
+    assert.deepEqual([pieces, firsts(rest), heard.length], [[[1, 2, 3, 4]], [5, 6], 6], name);
+  }
+  assert.equal(refused, 2);
+});
+
+/* A phone that puts a voice away as it comes (`fill`): `room` for it or not. And a cloud that has it on its list, and with it what it `has`,
+   with an address to play it from or not. */
+function filling({room = true, link = true, has = [VOICE, TIMES], dies = false} = {}) {
+  const did = [], cache = phoneCache();
+  const dropbox = {linked: true, list: async () => [{name: 'A paper.m4b', path: VOICE}], async link(path) { did.push('link'); return link && has.includes(path) ? 'https://dl.test/voice' : ''; },
+    async download(path, onPart, onPiece) {
+      did.push(`${path === TIMES ? 'times' : 'voice'}${onPiece ? ' in pieces' : ''}`);
+      if (!has.includes(path)) throw Object.assign(new Error('not there'), {missing: true});
+      if (dies) throw new TypeError('Load failed');
+      return path === TIMES ? asBytes({marks: [{at: 0, text: 'One.'}]}) : new Uint8Array([3]).buffer;
+    }};
+  const put = cache.put;
+  Object.assign(cache, {
+    async put(key, value) { did.push(`put ${key === TIMES ? 'times' : 'voice'}`); return put(key, value); },
+    async fill(key, download) { const bytes = await download(() => true, async () => {}); if (room) cache.held.set(key, bytes); return room; }});
+  return {did, cache, dropbox, had: how => F.bakedAudio({title: 'A paper', dropbox, cache, index: F.bakedIndex({dropbox}), ...how})};
+}
+
+test('a voice is played from an address where there is one, and else from this phone, where it is put away as it comes', async () => {
+  const far = filling(), near = filling({link: false}), full = filling({link: false, room: false});
+  assert.deepEqual(await far.had(), {path: VOICE, url: 'https://dl.test/voice', fromCache: false});
+  assert.deepEqual(far.did, ['link']);
+  const kept = await near.had();
+  assert.deepEqual([kept.kept, kept.fromCache, new Uint8Array(kept.bytes)[0], near.did], [true, false, 3, ['link', 'voice in pieces']]);
+  assert.deepEqual([(await near.had()).fromCache, near.did.length], [true, 2], 'it is here from then on');
+  // There is no room for it here: it is held in hand, for want of anything better, and nobody is told that it is kept.
+  const held = await full.had();
+  assert.deepEqual([held.kept, new Uint8Array(held.bytes)[0], full.did, full.cache.held.size], [undefined, 3, ['link', 'voice in pieces', 'voice'], 0]);
+});
+
+test('one that has broken off on its way is brought here whole, and only without room for it played from afar again', async () => {
+  const near = filling(), full = filling({room: false}), none = filling({has: []}), dead = filling({dies: true});
+  assert.equal((await near.had({whole: true})).kept, true);
+  assert.deepEqual(near.did, ['voice in pieces'], 'nobody asks for an address');
+  assert.deepEqual([(await full.had({whole: true})).url, full.did], ['https://dl.test/voice', ['voice in pieces', 'link']]);
+  assert.equal(await none.had({whole: true}), null);
+  await assert.rejects(() => dead.had({whole: true}), /Load failed/, 'which is not to say that there is none');
+  assert.equal(dead.cache.held.size, 0);
+});
+
+test('a voice listened to for long is kept the same way, its times with it', async () => {
+  const near = filling(), full = filling({room: false}), dead = filling({dies: true});
+  const keep = one => F.keepBaked({path: VOICE, dropbox: one.dropbox, cache: one.cache});
+  assert.deepEqual([await keep(near), near.did], [true, ['times', 'put times', 'voice in pieces']]);
+  assert.deepEqual([await keep(near), near.did.length], [true, 3]);
+  assert.deepEqual([await keep(full), await keep(dead)], [false, false]);
+  // One brought here whole by another way has its times kept beside it as well, or it could not be followed with no signal.
+  const other = filling();
+  await other.had({whole: true});
+  await F.bakedMarks({path: VOICE, dropbox: other.dropbox, cache: other.cache, keep: true});
+  assert.equal((await F.bakedMarks({path: VOICE, cache: other.cache, kept: true})).marks[0].text, 'One.');
+  const passing = filling();
+  await F.bakedMarks({path: VOICE, dropbox: passing.dropbox, cache: passing.cache});
+  assert.equal(passing.cache.held.size, 0, 'and one that is only played from afar leaves nothing here');
+});
+
+test('Dropbox recognises a moved filename regardless of case and still rejects ambiguity', async () => {
+  const file = '/Zotero/A/Kim Phage.pdf', other = '/Zotero/B/kim phage.PDF';
+  assert.equal(await dropboxOf([other]).read(file), other);
+  await assert.rejects(() => dropboxOf([other, '/Zotero/C/Kim Phage.pdf']).read(file), /이름이 같은 파일이 여러 개/);
+});

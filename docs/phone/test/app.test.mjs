@@ -65,6 +65,7 @@ function fakeIndexedDB() {
           const tx = {error: null, oncomplete: null, onerror: null, onabort: null,
             objectStore: () => ({
               getAll: () => task([...held.values()]),
+              getAllKeys: () => task([...held.keys()]),
               get: key => task(held.get(key)),
               put: row => {
                 if (idb.full) fault ||= new DOMException('The quota has been exceeded.', 'QuotaExceededError');
@@ -224,7 +225,7 @@ registerHooks({
   resolve: (what, context, next) => (globalThis.fakePdfjs && what.endsWith('vendor/pdf.min.js')
     ? {url: 'fake:pdf.js', format: 'module', shortCircuit: true} : next(what, context)),
   load: (url, context, next) => (url === 'fake:pdf.js'
-    ? {format: 'module', shortCircuit: true, source: 'export const GlobalWorkerOptions = {}, getDocument = asked => globalThis.fakePdfjs.getDocument(asked);'}
+    ? {format: 'module', shortCircuit: true, source: 'export const GlobalWorkerOptions = {}, getDocument = asked => globalThis.fakePdfjs.getDocument(asked); export class TextLayer { constructor(asked) { return new globalThis.fakePdfjs.TextLayer(asked); } }'}
     : next(url, context))
 });
 /* The app, loaded into that phone. Returns the window it runs in. `idb` is the database of a phone
@@ -236,6 +237,12 @@ async function boot({server = fakeServer(), stored = {'np.user': '90000001', 'np
   const {window, document} = parseHTML(page(read('index.html')));
   const storage = new Map(Object.entries(stored)), session = new Map();
   if (gate) window.gate = gate;
+  // An answer with nothing in it (204) has a body in a browser all the same, and no bytes in that.
+  const fetchImpl = async (...asked) => {
+    const answer = await server.fetchImpl(...asked);
+    if (answer && answer.status === 204) Object.defineProperty(answer, 'body', {value: new Response('').body});
+    return answer;
+  };
   Object.assign(window, {
     localStorage: {
       getItem: k => (storage.has(k) ? storage.get(k) : null),
@@ -245,7 +252,7 @@ async function boot({server = fakeServer(), stored = {'np.user': '90000001', 'np
       key: i => [...storage.keys()][i] ?? null
     },
     indexedDB: idb,
-    fetch: server.fetchImpl,
+    fetch: fetchImpl,
     requestAnimationFrame: fn => setTimeout(fn, 0),
     matchMedia: () => ({matches: false, addEventListener() {}}),
     Response, Request, Headers, URL, URLSearchParams, queueMicrotask, console
@@ -1260,6 +1267,9 @@ const onWrites = answer => ({method}) => (method === 'GET' ? null : answer());
 
 const queued = open => [...open.window.indexedDB._stores.get('queue').values()];
 const chip = open => (open.document.getElementById('held').hidden ? '' : open.document.getElementById('held').textContent);
+/* How many the app says are waiting. In its queue (`waiting`) a change is from the moment it is made, before it is sent; it is
+   said to be waiting when it did not get there. */
+const waits = open => Number((/\d+/.exec(chip(open)) || [0])[0]);
 /* Changes that were already waiting when the app was opened. */
 const hold = (open, ...rows) => rows.forEach((row, i) =>
   open.window.indexedDB._stores.get('queue').set(`${row.kind}:${row.key}`, {id: `${row.kind}:${row.key}`, at: i + 1, ...row}));
@@ -1291,12 +1301,15 @@ test('a change Zotero cannot take just now is kept, whatever it says, and goes o
     'the paper died on its way here': ({method, path}) => (method === 'PATCH' ? no(412) : path === '/items/P1' ? cutShort() : null)
   };
   let to = ['완료', '/done'], other = ['읽는 중', '/reading'];
+  const tried = () => until(open, () => /^보낼 변경/.test(chip(open)), 9);      // what breaks off is asked for four times over
   for (const [what, how] of Object.entries(days)) {
     server.how = how;
     tap(open, '#detail .seg', to[0]);
     await open.settle(30);
     assert.equal(waiting(open), 1, `${what}: the change is on the phone`);
+    await tried();
     await sendNow(open);
+    await tried();
     assert.equal(waiting(open), 1, `${what}: trying again did not lose it`);
     assert.match(chip(open), /보낼 변경 1건/, `${what}: and the phone says that it waits`);
     server.how = null;
@@ -1791,9 +1804,9 @@ test('what has gone in from a phone with no room left stays on the paper as it w
   const {open, server} = await noted();
   server.how = noSignal;
   tap(open, '#detail .seg', '완료');
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   open.document.querySelectorAll('#detail .rate button')[3].dispatchEvent(new open.window.Event('click'));
-  await until(open, () => waiting(open) === 2);
+  await until(open, () => waits(open) === 2);
   await press(open, '#back', 8);
   open.window.indexedDB.full = true;
   server.how = null;
@@ -2162,13 +2175,74 @@ test('what has already been heard is set back, and going back to a sentence undo
 const rulesOver = node => [...read('app.css').replace(/\/\*[^]*?\*\//g, '').matchAll(/([^{};]+)\{([^{}]*)\}/g)]
   .filter(([, names]) => names.split(/,(?![^(]*\))/).some(name => { try { return node.matches(name.trim()); } catch (_) { return false; } }))
   .map(([, , rule]) => rule);
-/* What it says last of one thing, and how many pixels that is, given the lengths that it goes by. */
+/* What it says last of one thing. */
 const styled = (node, what, rules = rulesOver(node)) => rules.map(rule => new RegExp(`(?:^|[;\\s])${what}:([^;]+)`).exec(rule)?.[1].trim()).filter(Boolean).at(-1);
-const inPixels = (length, of = {}) => {
-  let sum = length;
-  for (let was = ''; was !== sum;) { was = sum; sum = sum.replace(/var\((--[a-z]+)(?:,(?:[^()]|\([^()]*\))*)?\)/g, (_, name) => `(${of[name] || 0})`); }
-  return Function(`return ${sum.replace(/([\d.]+)%/g, (_, n) => `(${n / 100 * of.all})`).replace(/px|calc/g, '').replace(/max\(/g, 'Math.max(')}`)();
+/* app.css as a window of some size reads it: what it says of an element, how long a length there is, and from where to where the
+   element goes across the window — its own box, and what is left inside its padding. `left`, `right` and `foot` are what the
+   phone keeps free beside its screen and under it; what the app has told a screen itself (--bar) counts as well.
+   windowsOf(open) is the page as it is now, and gives a window of any size: after a change of the page, ask for it again. */
+const apiece = (text, at) => {
+  const out = [''];
+  let deep = 0;
+  for (const c of text) { deep += (c === '(') - (c === ')'); if (!deep && at.test(c)) out.push(''); else out[out.length - 1] += c; }
+  return out.map(one => one.trim()).filter(Boolean);
 };
+const APP_CSS = [...read('app.css').replace(/\/\*[^]*?\*\/|@keyframes[^{]+\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, '').matchAll(/@media([^{]+)\{((?:[^{}]*\{[^{}]*\})*)\s*\}|[^{}@]+\{[^{}]*\}/g)]
+  .flatMap(([all, when, inside]) => [...(when ? inside : all).matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map(([, who, what]) => ({when, who: apiece(who, /,/), what: apiece(what, /;/).map(one => [one.slice(0, one.indexOf(':')).trim(), one.slice(one.indexOf(':') + 1).trim()])})));
+const weight = name => [[/#[\w-]+/g, 1e4], [/\.[\w-]+|\[[^\]]*\]|:[a-z-]+/g, 100], [/(^|[\s>+~(])[a-z][\w-]*/g, 1]]
+  .reduce((sum, [like, worth]) => sum + (name.replace(/:(?:not|is|has)\(/g, ' (').match(like) || []).length * worth, 0);
+function windowsOf({document}) {
+  const found = new Map(), set = so => !!so && !/^(auto|none)$/.test(so);
+  const rules = node => found.get(node) || found.set(node, APP_CSS.map(({when, who, what}) =>
+    ({when, what, heavy: Math.max(...who.map(name => { try { return node.matches(name) ? weight(name) : -1; } catch (_) { return -1; } }))}))
+    .filter(rule => rule.heavy >= 0).sort((a, b) => a.heavy - b.heavy)).get(node);
+  return ({wide, high = 800, left = 0, right = left, foot = 0}) => {
+    const holds = when => !when || apiece(when, /,/).some(one => [...one.matchAll(/\(([\w-]+):([^)]+)\)/g)].every(([, what, so]) =>
+      ({'min-width': wide >= parseFloat(so), 'max-width': wide <= parseFloat(so), 'max-height': high <= parseFloat(so), orientation: so === (wide > high ? 'landscape' : 'portrait')}[what])));
+    const says = node => rules(node).filter(rule => holds(rule.when)).flatMap(rule => rule.what);     // the word that counts comes last
+    const last = (node, name) => says(node).filter(([what]) => what === name).at(-1)?.[1];
+    const known = (node, name) => {
+      for (let at = node; at; at = at.parentElement) { const own = at.style?.getPropertyValue(name) || last(at, name); if (own && own !== 'inherit') return plain(at, own); }
+      return '';
+    };
+    const plain = (node, text) => text.replace(/var\((--[\w-]+)(?:,([^()]*))?\)/g, (_, name, or) => `(${known(node, name) || or || 0})`);
+    const px = (node, text, all = 0) => Function(`return ${plain(node, text).replace(/env\(safe-area-inset-(\w+)[^)]*\)/g, (_, at) => `${{left, right, bottom: foot}[at] || 0}px`)
+      .replace(/([\d.]+)(%|vw|px)/g, (_, n, of) => `(${n * {'%': all / 100, vw: wide / 100, px: 1}[of]})`).replace(/calc\(/g, '(').replace(/\b(min|max)\(/g, 'Math.$1(')}`)();
+    /* What is said of one end (0, 1) of its padding, its margin, or its inset. */
+    const end = (node, what, at) => {
+      const alone = [`${what}-inline-${at ? 'end' : 'start'}`, `${what === 'inset' ? '' : `${what}-`}${at ? 'right' : 'left'}`];
+      let own;
+      for (const [name, so] of says(node)) {
+        const some = apiece(so, /\s/);
+        if (name === what) own = at ? some[1] ?? some[0] : some[3] ?? some[1] ?? some[0];
+        else if (name === `${what}-inline`) own = some[at] ?? some[0];
+        else if (alone.includes(name)) own = so;
+      }
+      return own;
+    };
+    const around = node => {                   // what it is laid out in
+      if (!/absolute|fixed/.test(last(node, 'position'))) return inside(node.parentElement);
+      let up = node.parentElement;
+      while (up !== document.body && !/absolute|fixed|relative|sticky/.test(last(up, 'position'))) up = up.parentElement;
+      return box(up);
+    };
+    const box = node => {
+      if (node === document.body) return [0, wide];
+      const [from, to] = around(node), all = to - from, off = /absolute|fixed/.test(last(node, 'position'));
+      const long = (so, or) => (set(so) ? px(node, so, all) : or), inset = [0, 1].map(at => (off ? end(node, 'inset', at) : '')), margin = [0, 1].map(at => end(node, 'margin', at));
+      const [near, far] = [0, 1].map(at => long(inset[at], 0) + long(margin[at], 0)), own = Math.min(long(last(node, 'width'), all - near - far), long(last(node, 'max-width'), Infinity));
+      const at = set(inset[1]) && !set(inset[0]) ? to - far - own : from + near + (margin.every(so => so === 'auto') || last(node, 'align-self') === 'center' ? (all - near - far - own) / 2 : 0);
+      return [at, at + own];
+    };
+    const inside = node => {
+      const [from, to] = box(node), [a, b] = node === document.body ? [0, wide] : around(node), [near, far] = [0, 1].map(at => px(node, end(node, 'padding', at) || '0px', b - a));
+      return [from + near, to - far];
+    };
+    const round = ends => ends.map(at => Math.round(at * 10) / 10);
+    return {last, px, box: node => round(box(node)), inside: node => round(inside(node))};
+  };
+}
 test('a sentence that has been heard is still there to be read: only the line for a screen reader is out of sight', async () => {
   const {open} = await openListening({fulltext: SEVEN}), sents = () => [...open.document.querySelectorAll('#listen .sent')];
   const gone = /clip-path|display:none|visibility:hidden|opacity:0[;}\s]|position:absolute|(^|[^-])(width|height):1px/;
@@ -2383,6 +2457,7 @@ function laysOut(open, {head = 52, height = 700, foot = 235, tall = 300, more = 
   Object.defineProperties(body, {getBoundingClientRect: {configurable: true, value: () => ({top: head, height})}, clientHeight: {configurable: true, get: () => height},
     scrollTop: {configurable: true, get: () => Math.min(at, end()), set: to => { at = Math.max(0, Math.min(to, end())); }}});
   on(open, 'listen-bar').getBoundingClientRect = () => ({height: foot});
+  Object.defineProperty(on(open, 'listen-bar'), 'offsetHeight', {configurable: true, get: () => foot});
   const now = () => sents().find(reading), scrolled = () => { at = body.scrollTop; body.dispatchEvent(new open.window.Event('scroll')); };
   body.scrollTo = ({top: to, behavior}) => { sent.push({from: body.scrollTop, to, behavior}); body.scrollTop = to; Promise.resolve().then(scrolled); };
   return {body, sents, now, sent, scrolled, at: () => sents().indexOf(now()), from: node => node.offsetTop - head - body.scrollTop,
@@ -2514,8 +2589,9 @@ test('the way back to the voice goes all of the way from the very end of a paper
   const {open} = await openListening({fulltext: SEVEN}), here = on(open, 'listen-here'), height = 700, foot = 235, real = Date.now;
   // By app.css: what the button takes of the page while it is offered, and what is kept free under the last sentence.
   const [over, , below = over] = styled(here, 'margin').split(' ').map(one => parseFloat(one)), high = parseFloat(styled(here, 'height'));
-  const under = () => inPixels(styled(on(open, 'listen-body'), '--room'), {'--bar': foot}) + (here.hidden ? 0 : over + high + below);
-  const page = laysOut(open, {height, foot, more: 0, under}), {body} = page;
+  const win = windowsOf(open)({wide: 390, high: 844}), under = () => win.px(body, win.last(body, '--room')) + (here.hidden ? 0 : over + high + below);
+  const page = laysOut(open, {height, foot, more: 0, under: () => under()}), {body} = page;
+  open.window.dispatchEvent(new open.window.Event('resize'));          // the app sees how high the two are, and tells the page
   // A page that is shorter all at once than where it has got to is pulled back to its end, and has then given up where it was going.
   let goes = null;
   body.scrollTo = ({top}) => { goes = {top, from: body.scrollTop}; };
@@ -2544,8 +2620,7 @@ test('the way back to the voice goes all of the way from the very end of a paper
     assert.deepEqual([page.at(), body.scrollTop, here.hidden], [3, place + 300, true], 'left alone, the voice is followed from there as well');
   } finally { Date.now = real; }
   // At the end of the words or in the middle of them, it stands in the same place.
-  const at = {'--bar': foot, all: height};
-  assert.deepEqual([height - high - inPixels(styled(here, 'top'), at), inPixels(styled(here, 'bottom'), at)], [foot + 6, foot + 6], 'just over the bar');
+  assert.deepEqual([height - high - win.px(here, win.last(here, 'top'), height), win.px(here, win.last(here, 'bottom'), height)], [foot + 6, foot + 6], 'just over the bar');
 });
 
 test('운전 모드: the page is one sentence and one pause button', async () => {
@@ -3553,30 +3628,22 @@ test('a pointer gets a hover, and only a real pointer does', () => {
   }
 });
 
-test('on a wide screen, what is pinned to an edge is pinned to the list, not the window', () => {
-  const css = read('app.css');
-  const wide = /@media \(min-width:620px\) \{([\s\S]*?)\n\}/.exec(css);
-  assert.ok(wide, 'there is a wider-screen measure');
-  const block = wide[1];
-  assert.match(block, /\.list[^{]*\{[^}]*max-width:760px/, 'the list keeps a readable measure');
-  assert.match(block, /\.rail \{[^}]*calc\(50% - 380px\)/, 'and the rail comes in with it');
-  // Half of the list's own width, so the two cannot drift apart.
-  const measure = /max-width:(\d+)px/.exec(block)[1];
-  const moved = /calc\(50% - (\d+)px\)/.exec(block)[1];
-  assert.equal(Number(moved) * 2, Number(measure), 'the rail moves by half the measure, exactly');
+test('on a wide screen, what is pinned to an edge is pinned to the list, not the window', async () => {
+  const open = await boot(), look = windowsOf(open);
+  for (const wide of [620, 744, 780, 792, 800, 844, 1180, 1440, 1920]) {
+    const win = look({wide}), [from, to] = win.inside(on(open, 'list'));
+    assert.deepEqual([to - from, from], [Math.min(760, wide - 32), wide - to], `${wide}: the list keeps a readable measure, in the middle`);
+    // Out of the list's own two ends, so that they cannot drift apart.
+    assert.deepEqual(['rail', 'btn-top'].map(id => win.box(on(open, id))[1]), [to + 16, to], `${wide}: and the rail and the way to the top come in with it`);
+  }
 });
 
 test('what is read has the edges of the bar and of the title line, and the name of its part begins where it begins', async () => {
-  const {open} = await openListening({fulltext: SEVEN}), body = on(open, 'listen-body'), css = read('app.css').replace(/\/\*[^]*?\*\//g, '');
-  const beside = node => styled(node, 'padding').split(' ')[1], [part] = open.document.querySelectorAll('#listen .sec'), [first] = open.document.querySelectorAll('#listen .sent');
-  assert.equal(beside(part), beside(first), 'one line for the words of both');
-  const wide = [.../@media \(min-width:620px\) \{([^]*?)\n\}/.exec(css)[1].matchAll(/([^{};]+)\{([^{}]*)\}/g)], pad = 16;
-  const there = (node, what) => styled(node, what, wide.filter(([, names]) => names.split(',').some(name => node.matches(name.trim()))).map(([, , rule]) => rule));
-  for (const all of [320, 390, 568, 620, 667, 744, 780, 800, 844, 1180]) {
-    const of = {'--pad': pad, all}, most = node => Math.min(all, all < 620 ? all : inPixels(there(node, 'max-width'), of));
-    const sentence = (all - most(body)) / 2 + pad, bar = Math.max(pad, (all - most(on(open, 'listen-seek'))) / 2);
-    const title = all < 620 ? pad : inPixels(there(open.document.querySelector('#listen .top'), 'padding-inline'), of);
-    assert.deepEqual([sentence, title], [bar, bar], `${all} wide`);
+  const {open} = await openListening({fulltext: SEVEN}), look = windowsOf(open), first = name => open.document.querySelector(`#listen ${name}`);
+  for (const wide of [320, 390, 568, 620, 667, 744, 780, 800, 844, 1180, 1920]) {
+    const win = look({wide}), bar = win.box(on(open, 'listen-seek')), pad = Math.max(16, wide / 2 - 380);
+    assert.deepEqual([bar, win.box(first('.sent')), win.box(first('.sec')), win.inside(first('.top'))], Array(4).fill([pad, wide - pad]), `${wide} wide`);
+    assert.equal(win.inside(first('.sec'))[0], win.inside(first('.sent'))[0], 'one line for the words of both');
   }
 });
 
@@ -3796,6 +3863,7 @@ test('what the listening screen says is over the name of the paper, never over i
   const {open} = await openListening(), css = read('app.css').replace(/\/\*[\s\S]*?\*\//g, '');
   const at = '#listen:not([hidden]) ~ #paper[hidden] ~ .toast', of = what => css.slice(css.indexOf(`${what} {`)).split('}')[0];
   assert.equal(open.document.querySelector('#listen ~ #paper ~ .toast'), on(open, 'toast'), 'as the page is made');
+  for (const {win, wide, line: [from, to]} of everyWindow(open)) assert.ok(win.px(on(open, 'toast'), win.last(on(open, 'toast'), 'max-width')) <= to - from - 87.9, `${wide} wide: between the two buttons`);
   assert.match(of(at), /top:calc\(var\(--top\)[^;]*;\s*bottom:auto/);
   assert.match(of(at), /pointer-events:none/, 'and what is under it can be pressed: driving, all of the page is a button');
   assert.match(of(`${at} .undo`), /pointer-events:auto/, 'the way back in it can be too');
@@ -5254,17 +5322,17 @@ test('폰 기본 음성은 떔빵이다 — 구운 파일이 있으면 지난번
 });
 
 test('파일을 못 읽으면 폰 목소리가 이어 읽는다 — 달리는 차가 조용해지지 않게', async () => {
-  const {open} = await openListening({dropbox: bakedDropbox()});
+  const dropbox = bakedDropbox(), {open} = await openListening({dropbox});
   await open.settle();
   open.document.getElementById('listen-play').dispatchEvent(new open.window.Event('click'));
   await open.settle();
   const audio = open.audios.at(-1);
   assert.equal(audio.paused, false, 'the file is playing');
   // The signal dies and the file cannot go on.
+  dropbox.handle = async () => { throw new TypeError('Load failed'); };
   audio.fire('error');
   await open.settle();
-  const buttons = [...open.document.querySelectorAll('#listen-saying button')];
-  assert.equal(buttons[1].getAttribute('aria-pressed'), 'true', 'the phone’s voice took over');
+  assert.equal(open.document.getElementById('listen-source').textContent, '폰 음성', 'the phone’s voice took over');
   assert.ok(open.speech.queue.length > 0, 'and it is reading, not silent');
   assert.match(open.document.getElementById('toast').textContent, /폰 목소리/);
 });
@@ -5842,21 +5910,22 @@ const SHELVED = [['AAA', 'PDFA'], ['BBB', 'PDFB']].flatMap(([paper, file], i) =>
     annotationSortIndex: `00000|00010${i}|00050`}}
 ]);
 const SHEET = {width: 612, height: 792};
-const pdfjsOf = (leaves, reads, getOutline) => ({getDocument: ({data}) => {
+const pdfjsOf = (leaves, reads, getOutline, draws = () => Promise.resolve(), opens = () => Promise.resolve()) => ({getDocument: ({data}) => {
   const pages = leaves[`PDF${String.fromCharCode(new Uint8Array(data)[0])}`];
-  return {promise: Promise.resolve({numPages: pages.length, getPageLabels: async () => null, getOutline, destroy() {}, getPage: async n => ({
+  return {promise: opens().then(() => ({numPages: pages.length, getPageLabels: async () => null, getOutline, destroy() {}, getPage: async n => ({
     getViewport: ({scale = 1} = {}) => ({width: SHEET.width * scale, height: SHEET.height * scale, viewBox: [0, 0, SHEET.width, SHEET.height]}),
+    streamTextContent: () => null,
     getTextContent: async () => {
       await reads();
       return {items: pages[n - 1].map((str, i) => ({str, width: 440, height: 10, transform: [10, 0, 0, 10, 72, 700 - i * 14]}))};
     },
-    render: () => ({promise: Promise.resolve(), cancel() {}})
-  })})};
+    render: () => ({promise: draws(), cancel() {}})
+  })}))};
 }});
 /* The library with those two in it. `slow` is held back until the test says `server.come()`, `answer` may say
-   something else, the page gives up its words once `reads` has, and the file its `outline`; the reader opens on the page
+   something else, the page gives up its words once `reads` has and is drawn once `draws` is, and the file is open once `opens` is and gives its `outline`; the reader opens on the page
    itself unless `mode` says otherwise. */
-async function shelf({slow = () => false, answer = () => null, reads = () => {}, outline, mode = 'pdf', stored = {}, leaves = LEAVES, nav = {},
+async function shelf({slow = () => false, answer = () => null, reads = () => {}, draws, opens, outline, mode = 'pdf', stored = {}, leaves = LEAVES, nav = {},
                       zotero = fakeServer({items: [...ITEMS, ...SHELVED], children: under(SHELVED)})} = {}) {
   const server = slowly({sent: zotero.sent, fetchImpl: async (input, init = {}) => {
     const url = String(typeof input === 'string' ? input : input.url), [, file, what] = /\/items\/(PDF[AB])\/(file|fulltext)/.exec(url) || [];
@@ -5866,7 +5935,7 @@ async function shelf({slow = () => false, answer = () => null, reads = () => {},
     if (what) return new Response(JSON.stringify({content: leaves[file].map(lines => lines.join('\n\n')).join('\f')}));
     return zotero.fetchImpl(input, init);
   }}, slow);
-  const open = await boot({server, nav, pdfjs: pdfjsOf(leaves, reads, outline), stored: {'np.user': '90000001', 'np.key': 'k'.repeat(24), 'np.paper.mode': mode, ...stored}});
+  const open = await boot({server, nav, pdfjs: pdfjsOf(leaves, reads, outline, draws, opens), stored: {'np.user': '90000001', 'np.key': 'k'.repeat(24), 'np.paper.mode': mode, ...stored}});
   await open.settle(20);
   return {open, server};
 }
@@ -6039,7 +6108,7 @@ test('a line that waited is not drawn on the paper whose page is open when it go
   await take(open, 'AAA');
   zotero.how = noSignal;
   await pen(open);
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   assert.equal(drawn(), 1);
   await putBack(open);
   await press(open, '#list .row[data-key="BBB"]', 20);
@@ -6064,7 +6133,7 @@ test('a line that waited is not drawn on the paper whose page is open when it go
   zotero.how = noSignal;
   await take(open, 'AAA');
   await pen(open);
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   await press(open, '#paper-back', 8);
   await press(open, '#back', 8);
   await press(open, '#list .row[data-key="AAA"]', 20);
@@ -6097,7 +6166,7 @@ test('a stroke or a line rubbed out before Zotero was heard of does not come bac
     else {
       zotero.how = noSignal;
       await pen(open);
-      await until(open, () => waiting(open));
+      await until(open, () => waits(open));
       zotero.how = null; slow();
       await sendNow(open, 2);
     }
@@ -6768,7 +6837,7 @@ test('words put beside the Mac’s are there once, though the answer to that was
   lose(server, 'POST');
   open.document.querySelector('.note-edit-box').value = 'what the phone wrote';
   tap(open, '#detail .note-item', '저장');
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   assert.deepEqual(notesIn(server), ['what the Mac wrote', 'what the phone wrote'], 'it is there, and that is not known');
   await sendNow(open);
   await until(open, () => !waiting(open));
@@ -6874,7 +6943,7 @@ test('a mark changed twice on a slow signal is as it was put last', async () => 
     assert.equal((await touch(open)).colour, '파랑', `${day}: it is on the page at once`);
     paint(open, '보라');
     await quiet(open, zotero, 2);
-    if (day === 'neither') await until(open, () => waiting(open));
+    if (day === 'neither') await until(open, () => waits(open));
     come();
     await open.settle(day === 'neither' ? 300 : 30);
     assert.equal((await touch(open)).colour, '보라', `${day}: what was put last is on the page`);
@@ -6984,7 +7053,7 @@ test('a tag or a shelf put on and taken off again here stays when it is the Mac 
     } else for (const label of ['Phage defence', '✓ Phage defence']) {
       tap(open, '#detail', '+ 컬렉션');
       await choose(open, label);
-      await until(open, () => waiting(open));
+      await until(open, () => waits(open));
       await open.settle(5);
     }
     await until(open, () => /Remove$/.test(queued(open)[0]?.kind));
@@ -7218,7 +7287,7 @@ test('a note taken back stays so when the app is closed on it, and one put back 
     server.how = noSignal;
     open.document.querySelector('#detail .note-box').value = 'a thought';
     tap(open, '#detail', '메모 저장');
-    await until(open, () => waiting(open));
+    await until(open, () => waits(open));
     const kept = queued(open);
     await takeBack(open, '메모 추가 취소 · Paper 1');
     if (back) await putItBack(open);
@@ -7253,7 +7322,7 @@ test('a change taken back is off the paper too, with no signal and when the app 
   server.how = noSignal;
   await press(open, '#list .row[data-key="P1"]', 20);
   tap(open, '#detail .seg', '완료');
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   open.document.querySelectorAll('#detail .rate button')[4].dispatchEvent(new open.window.Event('click'));
   await open.settle(10);
   await tagged(open, 'mine');
@@ -7289,7 +7358,7 @@ test('a change taken back does not go out with the next one to that paper, nor o
   await open.settle();
   server.how = noSignal;
   await pressStatus(open, '완료', 5);
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   await takeBack(open, '읽기 상태 취소 · Paper 1');
   server.how = null;
   await tagged(open, 'mine');
@@ -7300,13 +7369,13 @@ test('a change taken back does not go out with the next one to that paper, nor o
   await open.settle(15);
   server.how = noSignal;
   tap(open, '#detail .seg', '읽는 중');
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   await tagged(open, 'later');
-  await until(open, () => waiting(open) === 2);
+  await until(open, () => waits(open) === 2);
   let through = 1;
   server.how = ({method}) => (method === 'PATCH' && through-- > 0 ? null : noSignal());
   await sendNow(open, 5);
-  await until(open, () => waiting(open) === 1 && /1건/.test(chip(open)));
+  await until(open, () => waits(open) === 1 && /1건/.test(chip(open)));
   assert.deepEqual(statusTags(server.row('P1')), ['mine', '/reading'], 'each goes by itself');
   await press(open, '#back', 8);
   assert.deepEqual((await pageOf(open)).tags, ['mine', 'later'], 'while the page has them both');
@@ -7515,7 +7584,7 @@ test('what the version before kept does not go out with the next change either w
     const server = badDay(livingServer(2)), open = await keptBefore(server, before), [first] = queued(open);
     await press(open, '#list .row[data-key="P1"]', 20);
     change(open);
-    await until(open, () => queued(open)[0].id !== first.id, 5);
+    await until(open, () => queued(open)[0].id !== first.id && waits(open), 5);
     await open.settle(10);
     await takeBack(open, `${taken} · Paper 1`);
     await until(open, () => !waiting(open), 10);              // it may have been on its way, and is heard of first
@@ -7536,7 +7605,7 @@ test('a change taken back that had gone in unheard is on the paper again as soon
   await open.settle();
   lose(server, 'PATCH', 2);
   await pressStatus(open, '완료', 5);
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   assert.deepEqual(statusTags(server.row('P1')), ['/done']);
   await press(open, '#back', 8);
   await takeBack(open, '읽기 상태 취소 · Paper 1');
@@ -7552,10 +7621,10 @@ test('beside the list, the page of the paper follows what is taken back and put 
   await open.settle(10);
   server.how = noSignal;
   tap(open, '#detail .seg', '완료');
-  await until(open, () => waiting(open));
+  await until(open, () => waits(open));
   tap(open, '#detail .note-item', '삭제');
   tap(open, '#detail .note-item', '정말 삭제');
-  await until(open, () => waiting(open) === 2);
+  await until(open, () => waits(open) === 2);
   await open.settle(10);
   const notes = () => [...open.document.querySelectorAll('#detail .note')].map(n => n.textContent);
   assert.deepEqual([says(open).status, notes()], ['완료', []]);
@@ -7748,9 +7817,16 @@ test('while nobody can say what there is in Zotero no second English note is mad
   assert.equal(on(open, 'paper-tr-save').disabled, true);
   await until(open, () => !on(open, 'paper-tr-save').disabled);
   globalThis.setTimeout = after;
-  assert.match(say(open), /신호가 없습니다/);
+  assert.match(say(open), /신호가 없어 저장해 두었습니다/);
   assert.deepEqual(Object.keys(inZotero()).sort(), ['EN1', 'KO1']);
   assert.ok(cards(open).every(text => /^What a machine/.test(text)), 'and what was made is still there');
+  // It waits, and by the time it can be asked there is one that says all of it already.
+  assert.deepEqual([waiting(open), chip(open)], [1, '보낼 변경 1건']);
+  slow.on = false;
+  zotero.tried.length = 0;
+  await sendNow(open);
+  await until(open, () => !waiting(open));
+  assert.deepEqual([Object.keys(inZotero()).sort(), wordsOf(inZotero().EN1), waiting(open), zotero.tried], [['EN1', 'KO1'], ENGLISH, 0, []]);
 });
 
 test('an English translation is one note when the answer to saving it was lost', async () => {
@@ -7825,6 +7901,3417 @@ test('of two translations the one that is not in the paper’s own language is h
     note: TRANSLATION_NOTE.data.note.replace('(KO)', '(EN)').replace(/<blockquote><p>[^<]*/g, '<blockquote><p>The same again in the language it was written in.')}};
   const {open} = await openListening({children: [...PDF_CHILD, TRANSLATION_NOTE, english], stored: {'np.user': '90000001', 'np.key': 'k'.repeat(24), 'np.said': 'tr'}});
   assert.ok([...open.document.querySelectorAll('#listen .sent')].some(node => /미생물 분해자는/.test(node.textContent)));
+});
+
+/* ---- a change that is on its way when the app is closed ---- */
+/* Everything that can be changed on the page of a paper, by pressing it there, and what Zotero has of it in the end. */
+const papersPage = async () => {
+  const server = badDay(livingServer(2));
+  server.mac.shelve('C1', 'Phage defence');
+  server.mac.shelve('C2', 'Reading group');
+  server.mac.edit('P1', {tags: [{tag: '/unread', type: 1}, {tag: 'phage'}], extra: 'Rating: 2', collections: ['C1']});
+  const {open} = await noted({server});
+  return {open, server, zotero: server};
+};
+const shelve = label => async open => { tap(open, '#detail', '+ 컬렉션'); await choose(open, label); };
+const starred = n => open => open.document.querySelectorAll('#detail .rate button')[n - 1].dispatchEvent(new open.window.Event('click'));
+const jot = words => open => {
+  const box = open.document.querySelector('#detail .note-box:not(.note-edit-box)');
+  box.value = words;
+  box.dispatchEvent(new open.window.Event('input'));
+  tap(open, '#detail', '메모 저장');
+};
+const memo = words => async open => {
+  await touch(open);
+  tap(open, '#paper-mark', '메모');
+  open.document.querySelector('#paper-mark .mark-note-input').value = words;
+  tap(open, '#paper-mark', '메모 저장');
+};
+const marksIn = (zotero, type) => zotero.under('PDFA').filter(row => row.data.annotationType === type && row.key !== 'MARKAAA').map(row => row.data.annotationText || 'a stroke');
+const CHANGES = {
+  'its status': [papersPage, open => tap(open, '#detail .seg', '완료'), zotero => statusTags(zotero.row('P1')), ['phage', '/done']],
+  'its stars': [papersPage, starred(4), zotero => zotero.row('P1').data.extra, 'Rating: 4'],
+  'a tag put on it': [papersPage, open => tagged(open, 'mine'), zotero => statusTags(zotero.row('P1')), ['/unread', 'phage', 'mine']],
+  'a tag taken off': [papersPage, open => press(open, '#detail .chip-x', 2), zotero => statusTags(zotero.row('P1')), ['/unread']],
+  'a shelf it is put on': [papersPage, shelve('Reading group'), zotero => zotero.row('P1').data.collections, ['C1', 'C2']],
+  'a shelf it is taken off': [papersPage, shelve('✓ Phage defence'), zotero => zotero.row('P1').data.collections, []],
+  'a new note': [papersPage, jot('a thought'), notesIn, ['old words', 'a thought']],
+  'a note changed': [papersPage, open => {
+    tap(open, '#detail .note-item', '수정');
+    open.document.querySelector('.note-edit-box').value = 'new words';
+    tap(open, '#detail .note-item', '저장');
+  }, notesIn, ['new words']],
+  'a note thrown away': [papersPage, open => { tap(open, '#detail .note-item', '삭제'); tap(open, '#detail .note-item', '정말 삭제'); }, notesIn, []],
+  'the colour of a mark': [living, async open => { await touch(open); paint(open, '파랑'); }, zotero => zotero.row('MARKAAA').data.annotationColor, '#2ea8e5'],
+  'the memo on a mark': [living, memo('look again'), zotero => zotero.row('MARKAAA').data.annotationComment, 'look again'],
+  'a mark rubbed out': [living, async open => { await touch(open); tap(open, '#paper-mark', '지우기'); }, zotero => zotero.under('PDFA').length, 0],
+  'a stroke of the pen': [living, pen, zotero => marksIn(zotero, 'ink'), ['a stroke']],
+  'a line': [() => living({mode: 'read'}), async open => { await holdWords(open, 'makes many copies of a short piece'); tap(open, '#paper-mark', '하이라이트'); },
+    zotero => marksIn(zotero, 'highlight'), ['makes many copies of a short piece']],
+  'a translation': [async () => { const made = await translatedAs([]); await translateAll(made.open); return made; }, open => press(open, '#paper-tr-save', 2),
+    zotero => zotero.under('AAA').filter(row => row.data.itemType === 'note').map(row => wordsOf(row.data.note).length), [PARTS.length]]
+};
+/* Zotero has done what it was asked (`there`), or has never heard of it, and either way no answer comes: the app is closed on that. */
+async function closedOn({open, server, zotero}, act, there, {meanwhile = () => {}, sets = 1} = {}) {
+  const never = () => new Promise(() => {});
+  zotero.tried.length = 0;
+  if (there) zotero.between = (url, how) => (how === 'GET' ? null : never()); else zotero.how = onWrites(never);
+  await act(open);
+  await until(open, () => zotero.tried.length, 5);
+  if (sets) assert.equal(zotero.tried.length, sets, 'it has set out');
+  await open.settle(5);
+  assert.equal(chip(open), '', 'and while it is on its way it is not one of those that wait');
+  zotero.between = zotero.how = null;
+  meanwhile(zotero);
+  const next = await reopened(open, server);
+  await next.settle(5);
+  return next;
+}
+for (const [what, [world, act, is, to]] of Object.entries(CHANGES)) test(`the app closed before Zotero has answered: ${what} is not lost, and is there once`, async () => {
+  for (const there of [false, true]) {
+    const made = await world(), open = await closedOn(made, act, there);
+    await until(open, () => !waiting(open) && JSON.stringify(is(made.zotero)) === JSON.stringify(to), 8);
+    await open.settle(15);
+    assert.deepEqual([is(made.zotero), waiting(open), chip(open)], [to, 0, ''], there ? 'it had got there' : 'it had not');
+  }
+});
+
+/* What the Mac says at a time: so many minutes after what has just been pressed here, or before it. */
+const macsAt = minutes => ({dateModified: new Date(Date.now() + minutes * 60_000).toISOString()});
+test('what the Mac has said since then stands when the app was closed on a change, and what it had said before that does not', async () => {
+  for (const [world, act, key, macs, is, ours, theirs] of [
+    [papersPage, open => tap(open, '#detail .seg', '완료'), 'P1', {tags: [{tag: '/reading', type: 1}]}, zotero => statusTags(zotero.row('P1')), ['/done'], ['/reading']],
+    [papersPage, starred(4), 'P1', {extra: 'Rating: 1'}, zotero => zotero.row('P1').data.extra, 'Rating: 4', 'Rating: 1'],
+    // A colour is left as the Mac has it, whenever it was put there.
+    [living, async open => { await touch(open); paint(open, '파랑'); }, 'MARKAAA', {annotationColor: '#ff6666'}, zotero => zotero.row('MARKAAA').data.annotationColor, '#ff6666', '#ff6666']
+  ]) for (const [there, minutes, to] of [[true, 1, theirs], [false, -1, ours]]) {
+    const made = await world(), open = await closedOn(made, act, there, {meanwhile: zotero => zotero.mac.edit(key, {...macs, ...macsAt(minutes)})});
+    await until(open, () => !waiting(open), 8);
+    await open.settle(15);
+    assert.deepEqual([is(made.zotero), waiting(open), chip(open)], [to, 0, ''], there ? 'said after it' : 'said before it');
+    if (key === 'P1') assert.equal(say(open), there ? '다른 곳에서 나중에 바꾼 것을 그대로 두었습니다' : '다른 곳에서 바꾼 것을 여기서 고른 것으로 바꿨습니다');
+  }
+});
+
+test('words the app was closed on do not go over those the Mac has put on the mark since, and are not lost either', async () => {
+  const made = await living(), theirs = {annotationComment: 'said on the Mac'};
+  const open = await closedOn(made, memo('look again'), false, {meanwhile: zotero => zotero.mac.edit('MARKAAA', {...theirs, ...macsAt(1)})});
+  await until(open, () => /못 보낸/.test(chip(open)), 8);
+  assert.deepEqual([made.mark().annotationComment, chip(open), queued(open).map(row => row.value.comment)], ['said on the Mac', '못 보낸 변경 1건', ['look again']]);
+  await listOf(open);
+  await choose(open, menuSays(open).find(row => /^주석 메모/.test(row)));
+  assert.match(menuSays(open)[0], /다른 곳에서 먼저 바뀌었습니다/);
+  // Sent again it is said by somebody who has been told, and goes below that.
+  await choose(open, '다시 보내기');
+  await until(open, () => !waiting(open));
+  assert.deepEqual([made.mark().annotationComment, waiting(open), chip(open)], ['said on the Mac\n\nlook again', 0, '']);
+});
+
+test('several changes made before the first of them is heard of are all there, and once, when the app is opened again', async () => {
+  const again = async open => { await press(open, '#back', 8); await press(open, '#list .row[data-key="P1"]', 20); };
+  const note = words => open => {
+    tap(open, '#detail .note-item', '수정');
+    open.document.querySelector('.note-edit-box').value = words;
+    tap(open, '#detail .note-item', '저장');
+  };
+  for (const [what, world, act, is, to] of [
+    ['of every kind on one paper', papersPage, async open => { tap(open, '#detail .seg', '완료'); starred(4)(open); await tagged(open, 'mine'); jot('a thought')(open); },
+      zotero => [statusTags(zotero.row('P1')).sort(), zotero.row('P1').data.extra, notesIn(zotero)], [['/done', 'mine', 'phage'], 'Rating: 4', ['old words', 'a thought']]],
+    ['one after the other in the same place', papersPage, open => { tap(open, '#detail .seg', '읽는 중'); starred(4)(open); tap(open, '#detail .seg', '완료'); starred(5)(open); },
+      zotero => [statusTags(zotero.row('P1')), zotero.row('P1').data.extra], [['phage', '/done'], 'Rating: 5']],
+    ['a note changed, and changed again', papersPage, async open => { note('first words')(open); await again(open); note('second words')(open); }, notesIn, ['second words']],
+    ['a note changed, and thrown away', papersPage, async open => { note('first words')(open); await again(open); tap(open, '#detail .note-item', '삭제'); tap(open, '#detail .note-item', '정말 삭제'); }, notesIn, []],
+    ['a mark in one colour, and in another', living, async open => { for (const name of ['파랑', '빨강']) { await touch(open); paint(open, name); } }, zotero => zotero.row('MARKAAA').data.annotationColor, '#ff6666'],
+    ['a mark coloured, and rubbed out', living, async open => { await touch(open); paint(open, '파랑'); await touch(open); tap(open, '#paper-mark', '지우기'); }, zotero => zotero.under('PDFA').length, 0]
+  ]) for (const there of [false, true]) {
+    const made = await world(), open = await closedOn(made, act, there, {sets: null});
+    await until(open, () => !waiting(open) && JSON.stringify(is(made.zotero)) === JSON.stringify(to), 8);
+    await open.settle(15);
+    assert.deepEqual([is(made.zotero), waiting(open), chip(open)], [to, 0, ''], `${what}: ${there ? 'the first had got there' : 'nothing had'}`);
+  }
+});
+
+/* These papers picked in the list, and one thing done to all of them. */
+async function picked(open, keys, act) {
+  const row = key => open.document.querySelector(`#list .row[data-key="${key}"]`), touching = new open.window.Event('touchstart', {bubbles: true});
+  touching.touches = [{clientX: 40, clientY: 200}];
+  row(keys[0]).dispatchEvent(touching);
+  await new Promise(done => setTimeout(done, 560));
+  row(keys[0]).dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  await choose(open, '여러 개 선택');
+  for (const key of keys.slice(1)) row(key).dispatchEvent(new open.window.Event('click', {bubbles: true}));
+  on(open, 'pick-mark').dispatchEvent(new open.window.Event('click'));
+  [...open.document.querySelectorAll('.menu.float .menu-row')].find(node => node.textContent === act).dispatchEvent(new open.window.Event('click'));
+}
+test('many papers marked at once are all marked although the app is closed at the first of them, and so when that is undone', async () => {
+  const all = ['P1', 'P2', 'P3'], server = badDay(livingServer(3)), never = onWrites(() => new Promise(() => {}));
+  const says = () => all.map(key => statusTags(server.row(key)).join());
+  server.mac.edit('P2', {tags: [{tag: '/reading', type: 1}]});
+  let open = await boot({server});
+  await open.settle();
+  server.how = never;
+  await picked(open, all, '완료');
+  await until(open, () => server.tried.length);
+  assert.deepEqual([waiting(open), chip(open), says()], [3, '', ['', '/reading', '']]);
+  server.how = null;
+  open = await reopened(open, server);
+  await until(open, () => !waiting(open), 8);
+  assert.deepEqual([says(), chip(open)], [['/done', '/done', '/done'], '']);
+
+  await open.settle(20);
+  await picked(open, all, '표시 없음');
+  await until(open, () => wayBack(open));
+  assert.deepEqual(says(), ['', '', '']);
+  server.tried.length = 0;
+  server.how = never;
+  wayBack(open).dispatchEvent(new open.window.Event('click'));
+  await until(open, () => server.tried.length);
+  server.how = null;
+  open = await reopened(open, server);
+  await until(open, () => !waiting(open), 8);
+  assert.deepEqual([says(), chip(open)], [['/done', '/done', '/done'], ''], 'each is what it was');
+});
+
+test('what waited goes once, and none of it is lost, when the app is closed while it is being sent', async () => {
+  for (const there of [false, true]) {
+    const made = await papersPage(), {server, zotero} = made, never = () => new Promise(() => {});
+    zotero.how = noSignal;
+    for (const act of [jot('a thought'), open => tap(open, '#detail .seg', '완료'), jot('another')]) {
+      const before = waits(made.open);
+      act(made.open);
+      await until(made.open, () => waits(made.open) > before);
+    }
+    zotero.tried.length = 0;
+    if (there) { zotero.how = null; zotero.between = (url, how) => (how === 'GET' ? null : never()); } else zotero.how = onWrites(never);
+    await sendNow(made.open, 5);
+    await until(made.open, () => zotero.tried.length);
+    assert.deepEqual([zotero.tried.length, waiting(made.open)], [1, 3]);
+    zotero.how = zotero.between = null;
+    const open = await reopened(made.open, server);
+    await until(open, () => !waiting(open), 8);
+    await open.settle(10);
+    assert.deepEqual([statusTags(zotero.row('P1')), notesIn(zotero), chip(open)], [['phage', '/done'], ['old words', 'a thought', 'another'], ''], there ? 'the first had got there' : 'it had not');
+  }
+  // It had got there, and the Mac has said something else since.
+  const made = await papersPage();
+  await withoutSignal(made.zotero, async () => { tap(made.open, '#detail .seg', '완료'); await until(made.open, () => waits(made.open)); });
+  made.zotero.between = (url, how) => (how === 'GET' ? null : new Promise(() => {}));
+  await sendNow(made.open, 5);
+  await until(made.open, () => statusTags(made.zotero.row('P1')).includes('/done'), 5);
+  made.zotero.between = null;
+  made.zotero.mac.edit('P1', {tags: [{tag: '/reading', type: 1}], ...macsAt(1)});
+  const open = await reopened(made.open, made.server);
+  await until(open, () => !waiting(open), 8);
+  await open.settle(10);
+  assert.deepEqual([statusTags(made.zotero.row('P1')), chip(open)], [['/reading'], '']);
+});
+
+const noteAs = words => async open => {
+  if (!open.document.querySelector('#detail .note-item')) await press(open, '#list .row[data-key="P1"]', 20);
+  tap(open, '#detail .note-item', '수정');
+  open.document.querySelector('.note-edit-box').value = words;
+  tap(open, '#detail .note-item', '저장');
+};
+const inColour = name => async open => { await touch(open); paint(open, name); };
+/* One change, and another in the same place before the first was heard of. */
+const TWICE = {
+  'the colour of a mark': [living, inColour('파랑'), inColour('빨강'), zotero => zotero.row('MARKAAA').data.annotationColor, '#ff6666'],
+  'the memo on a mark': [living, memo('first words'), memo('second words'), zotero => zotero.row('MARKAAA').data.annotationComment, 'second words'],
+  'a note': [papersPage, noteAs('first words'), async open => { await press(open, '#back', 8); await noteAs('second words')(open); }, notesIn, ['second words']]
+};
+for (const [what, [world, first, second, is, to]] of Object.entries(TWICE)) test(`a change that did not get there does not come back over the one made after it: ${what}`, async () => {
+  for (const [there, tunnel] of [[false, false], [false, true], [true, false], [true, true]]) {
+    const {open, zotero} = await world();
+    let lost = null, on = true;
+    const late = () => (on ? new Promise((_, no) => { on = false; lost = () => no(new TypeError('Load failed')); }) : null);
+    if (there) zotero.between = (url, how) => (how === 'GET' ? null : late()); else zotero.how = onWrites(late);
+    await first(open);
+    await until(open, () => lost, 5);
+    await second(open);
+    await until(open, () => JSON.stringify(is(zotero)) === JSON.stringify(to), 6);
+    await open.settle(10);
+    if (tunnel) zotero.how = noSignal;
+    lost();
+    await new Promise(done => realAfter(done, 1200));                 // it is tried once more by itself
+    await open.settle(20);
+    assert.deepEqual([is(zotero), waiting(open), chip(open)], [to, 0, ''],
+      `the first ${there ? 'had got there' : 'had not'}, ${tunnel ? 'and then there is no signal' : 'and the signal is back'}`);
+  }
+});
+
+test('what Zotero will not have leaves nothing waiting, and what waited there before it waits still', async () => {
+  for (const [what, act, ours] of [
+    ['its status', open => tap(open, '#detail .seg', '완료'), row => row.value],
+    ['its stars', starred(4), row => row.value],
+    ['a note changed', open => { tap(open, '#detail .note-item', '수정'); open.document.querySelector('.note-edit-box').value = 'new words'; tap(open, '#detail .note-item', '저장'); }, row => row.value.text]
+  ]) for (const status of [400, 403, 413]) {
+    const {open, server} = await papersPage();
+    server.how = onWrites(() => no(status));
+    act(open);
+    await until(open, () => server.tried.length && !waiting(open), 5);
+    assert.deepEqual([waiting(open), chip(open)], [0, ''], `${what}, ${status}`);
+    // The same once more, and this time something waits there from when there was no signal.
+    server.how = noSignal;
+    if (what === 'a note changed') tap(open, '#detail .note-item', '취소');
+    act(open);
+    await until(open, () => waits(open), 5);
+    const [before] = queued(open);
+    server.how = onWrites(() => no(status));
+    server.tried.length = 0;
+    act(open);
+    await until(open, () => server.tried.length && waits(open), 5);
+    await open.settle(10);
+    assert.deepEqual([queued(open).map(row => [row.id, ours(row)]), chip(open)], [[[before.id, ours(before)]], '보낼 변경 1건'], `${what}, ${status}: the one before`);
+  }
+});
+
+for (const [what, [world, act, is, to]] of Object.entries(CHANGES)) test(`an answer that takes its time: ${what} goes once, and is not said to wait`, async () => {
+  const {open, zotero} = await world();
+  zotero.tried.length = 0;
+  zotero.between = (url, how) => (how === 'GET' ? null : new Promise(go => setTimeout(go, 2000)));
+  await act(open);
+  await until(open, () => zotero.tried.length, 5);
+  // The reader goes to another paper meanwhile, and the signal comes and goes.
+  for (const back of ['paper-back', 'back']) if (!on(open, back).closest('[hidden]')) await press(open, `#${back}`, 8);
+  open.window.dispatchEvent(new open.window.Event('online'));
+  await open.settle(60);
+  assert.deepEqual([zotero.tried.length, chip(open)], [1, ''], 'while it is out');
+  await until(open, () => !waiting(open), 6);
+  await open.settle(15);
+  assert.deepEqual([is(zotero), zotero.tried.length, waiting(open), chip(open)], [to, 1, 0, '']);
+});
+
+test('a change goes out although the phone’s storage does not answer', async () => {
+  const idb = fakeIndexedDB(), server = badDay(livingServer(2)), open = await boot({server, idb});
+  await open.settle();
+  await press(open, '#list .row[data-key="P1"]', 20);
+  idb.drop({said: false});
+  idb.deaf = 99;
+  tap(open, '#detail .seg', '완료');
+  await until(open, () => statusTags(server.row('P1')).length, 5);
+  assert.deepEqual(statusTags(server.row('P1')), ['/done']);
+});
+
+test('a note the app was closed on is not in the box as well when its paper is opened again', async () => {
+  for (const there of [false, true]) {
+    const made = await papersPage(), open = await closedOn(made, jot('a thought'), there);
+    await press(open, '#list .row[data-key="P1"]', 20);
+    assert.equal(open.document.querySelector('#detail .note-box:not(.note-edit-box)').value, '');
+    await until(open, () => !waiting(open), 8);
+    assert.deepEqual([notesIn(made.zotero), open.storage.has('np.draft.P1')], [['old words', 'a thought'], false]);
+  }
+});
+
+const strokesOn = open => open.document.querySelectorAll('#paper-view .pdf-ink-svg path').length;
+test('a stroke taken back before Zotero was heard of is not there in the end, whether the app is closed on that or not', async () => {
+  for (const closed of [false, true]) for (const there of [false, true]) {
+    const {server, zotero, ...made} = await living(), what = `${closed ? 'closed' : 'left open'}, ${there ? 'it had got there' : 'it had not'}`;
+    let come = null, {open} = made;
+    const wait = () => new Promise(resolve => { come = resolve; });
+    if (there) zotero.between = (url, how) => (how === 'GET' ? null : wait()); else zotero.how = onWrites(wait);
+    await pen(open);
+    await until(open, () => zotero.tried.length, 5);
+    tap(open, '#paper-ink-bar', '실행 취소');
+    await until(open, () => queued(open).some(row => row.kind === 'unmark') && !queued(open).some(row => row.kind === 'mark'), 5);
+    zotero.between = zotero.how = null;
+    if (closed) { open = await reopened(open, server); await open.settle(10); } else come();
+    await until(open, () => !waiting(open), 8);
+    await open.settle(15);
+    assert.deepEqual([marksIn(zotero, 'ink'), waiting(open), chip(open)], [[], 0, ''], what);
+    if (!closed) assert.equal(strokesOn(open), 0, what);
+  }
+});
+
+test('a stroke taken back and drawn again before Zotero was heard of is there once', async () => {
+  for (const closed of [false, true]) for (const there of [false, true]) {
+    const {server, zotero, ...made} = await living(), come = [], wait = () => new Promise(resolve => come.push(resolve));
+    let {open} = made;
+    if (there) zotero.between = (url, how) => (how === 'GET' ? null : wait()); else zotero.how = onWrites(wait);
+    await pen(open);
+    await until(open, () => come.length);
+    for (const label of ['실행 취소', '다시 실행']) { tap(open, '#paper-ink-bar', label); await open.settle(10); }
+    assert.equal(strokesOn(open), 1);
+    zotero.between = zotero.how = null;
+    if (closed) open = await reopened(open, server); else for (const go of come) go();
+    await until(open, () => !waiting(open), 8);
+    await open.settle(20);
+    assert.deepEqual([marksIn(zotero, 'ink'), waiting(open), chip(open)], [['a stroke'], 0, ''], `${closed ? 'closed' : 'left open'}, ${there ? 'it had got there' : 'it had not'}`);
+    if (!closed) assert.equal(strokesOn(open), 1);
+  }
+});
+
+test('a stroke taken back while it waits is not in Zotero either when it had got there, and one that never left leaves nothing behind', async () => {
+  const {open, zotero} = await living();
+  lose(zotero, 'POST');
+  await pen(open);
+  await until(open, () => waits(open));
+  assert.deepEqual(marksIn(zotero, 'ink'), ['a stroke']);
+  tap(open, '#paper-ink-bar', '실행 취소');
+  await until(open, () => !waiting(open) && !marksIn(zotero, 'ink').length, 8);
+  assert.deepEqual([marksIn(zotero, 'ink'), waiting(open), chip(open), strokesOn(open)], [[], 0, '', 0]);
+
+  zotero.how = noSignal;
+  globalThis.navigator = {userAgent: 'test', onLine: false};
+  await pen(open);
+  await until(open, () => waits(open));
+  tap(open, '#paper-ink-bar', '실행 취소');
+  await open.settle(20);
+  assert.deepEqual([waiting(open), chip(open), strokesOn(open)], [0, '', 0]);
+});
+
+test('a line can be rubbed out while it is on its way, and stays that', async () => {
+  const {open, zotero} = await living({mode: 'read'});
+  let come = null;
+  zotero.between = (url, how) => (how === 'POST' ? new Promise(resolve => { come = resolve; }) : null);
+  await holdWords(open, 'makes many copies of a short piece');
+  tap(open, '#paper-mark', '하이라이트');
+  await until(open, () => come);
+  const [[left, bottom, right, top]] = JSON.parse(zotero.tried.at(-1).body[0].annotationPosition).rects;
+  tap(open, '#paper-mode', 'PDF');
+  await open.settle(20);
+  assert.equal(marksShown(open).length, 2);
+  open.document.querySelector('#paper-view .pdf-page').getBoundingClientRect = () => ({left: 0, top: 0, right: 612, bottom: 792, width: 612, height: 792});
+  on(open, 'paper-view').dispatchEvent(Object.assign(new open.window.Event('click', {bubbles: true}), {clientX: (left + right) / 2, clientY: 792 - (bottom + top) / 2}));
+  await open.settle(5);
+  tap(open, '#paper-mark', '지우기');
+  await open.settle(10);
+  assert.deepEqual(marksShown(open), ['marked in AAA']);
+  zotero.between = null;
+  come();
+  await until(open, () => !waiting(open) && !marksIn(zotero, 'highlight').length, 8);
+  await open.settle(10);
+  assert.deepEqual([marksShown(open), marksIn(zotero, 'highlight'), waiting(open)], [['marked in AAA'], [], 0]);
+});
+
+const byMachine = i => `기계가 옮긴 ${i + 1}번째 문단이다.`;
+/* With no signal, and the phone knows it. */
+async function withoutSignal(zotero, act) {
+  zotero.how = noSignal;
+  globalThis.navigator = {userAgent: 'test', onLine: false};
+  await act();
+  zotero.how = null;
+  globalThis.navigator = {userAgent: 'test', onLine: true};
+}
+async function saveTranslation(open) {
+  await press(open, '#paper-tr-save', 2);
+  await until(open, () => !on(open, 'paper-tr-save').disabled, 10);
+  await open.settle(5);
+}
+test('a translation saved with no signal waits, and is one note when there is one', async () => {
+  const {open, zotero, inZotero} = await translatedAs([]);
+  await translateAll(open);
+  await withoutSignal(zotero, async () => {
+    await saveTranslation(open);
+    assert.equal(say(open), '신호가 없어 저장해 두었습니다. 연결되면 보냅니다');
+    await saveTranslation(open);                  // and pressed once more
+    assert.deepEqual([waiting(open), chip(open)], [1, '보낼 변경 1건']);
+    await listOf(open);
+    assert.ok(menuSays(open).some(row => /^번역 노트 취소 · Retron/.test(row)), menuSays(open).join(' / '));
+  });
+  await choose(open, '모두 지금 보내기');
+  await until(open, () => !waiting(open));
+  assert.deepEqual(Object.values(inZotero()).map(wordsOf), [PARTS.map((_, i) => byMachine(i))]);
+  assert.deepEqual([chip(open), on(open, 'paper-tr-save').hidden], ['', true], 'and its screen knows');
+});
+
+test('a translation that waited goes beside what the Mac has written in that note since, and never over it', async () => {
+  const some = KOREAN.slice(0, 3), {open, zotero, inZotero} = await translatedAs([['KO1', onTheMac('KO', some)]]);
+  await translateAll(open);
+  await withoutSignal(zotero, () => saveTranslation(open));
+  const macs = ['맥에서 고쳐 쓴 첫 문단이다.', some[1], some[2], '', '맥에서 옮긴 다섯째 문단이다.'];
+  zotero.mac.edit('KO1', {note: onTheMac('KO', macs)});
+  await sendNow(open);
+  await until(open, () => !waiting(open));
+  assert.deepEqual(Object.keys(inZotero()), ['KO1']);
+  assert.deepEqual(wordsOf(inZotero().KO1), [macs[0], some[1], some[2], byMachine(3), macs[4], byMachine(5), byMachine(6)]);
+
+  // Thrown away there meanwhile, there is none to put it in.
+  const gone = await translatedAs([['KO1', onTheMac('KO', some)]]);
+  await translateAll(gone.open);
+  await withoutSignal(gone.zotero, () => saveTranslation(gone.open));
+  gone.zotero.mac.trash('KO1');
+  await sendNow(gone.open);
+  await until(gone.open, () => !waiting(gone.open));
+  assert.deepEqual(Object.values(gone.inZotero()).map(wordsOf), [[...some, ...[3, 4, 5, 6].map(byMachine)]]);
+});
+
+test('the translations into two languages wait side by side, and are a note each', async () => {
+  const {open, zotero, inZotero} = await translatedAs([]);
+  await translateAll(open);
+  await language(open);
+  await translateAll(open);
+  await withoutSignal(zotero, async () => { await saveTranslation(open); await language(open); await saveTranslation(open); });
+  assert.deepEqual([waiting(open), chip(open)], [2, '보낼 변경 2건']);
+  await sendNow(open);
+  await until(open, () => !waiting(open));
+  const notes = Object.values(inZotero());
+  assert.deepEqual(notes.map(html => /\((KO|EN)\)<\/h1>/.exec(html)[1]).sort(), ['EN', 'KO']);
+  assert.deepEqual(notes.map(html => wordsOf(html).length), [PARTS.length, PARTS.length]);
+});
+
+/* Two accounts, each with a key and a library of its own; `asked` is all that was asked of the second. */
+const OTHERS = {user: '70000002', key: 'o'.repeat(24)};
+async function twoAccounts({write = true} = {}) {
+  const first = badDay(livingServer(2)), second = badDay(livingServer(0)), asked = [];
+  second.mac.add('Q1', 'A paper of the other');
+  first.mac.edit('NOTE', {itemType: 'note', parentItem: 'P1', note: '<p>old words</p>', tags: []});
+  let mine = {};
+  const server = {fetchImpl: async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url), its = url.pathname.startsWith(`/users/${OTHERS.user}/`);
+    if (url.pathname === '/keys/current') {
+      const {user} = init.headers['Zotero-API-Key'] === OTHERS.key ? OTHERS : mine;
+      return new Response(JSON.stringify({userID: Number(user), access: {user: {library: true, notes: true, write}}}), {status: 200});
+    }
+    if (!its) return first.fetchImpl(input, init);
+    asked.push(`${init.method || 'GET'} ${url.pathname.replace(`/users/${OTHERS.user}`, '')}`);
+    url.pathname = url.pathname.replace(OTHERS.user, mine.user);
+    return second.fetchImpl(String(url), init);
+  }};
+  const open = await boot({server});
+  mine = {user: open.storage.get('np.user'), key: open.storage.get('np.key')};
+  await open.settle(20);
+  await press(open, '#list .row[data-key="P1"]', 20);
+  /* The key of an account put in in the settings. */
+  const use = async ({user, key}) => {
+    if (on(open, 'settings').hidden) await press(open, '#btn-settings-main', 10);
+    open.document.querySelector('#settings-body input[type="password"]').value = key;
+    tap(open, '#settings-body', 'API 키 저장');
+    await until(open, () => open.storage.get('np.user') === user, 10);
+    await open.settle(30);
+  };
+  // Nothing was asked of the second that is of the first, and nothing at all was sent there.
+  const apart = () => asked.filter(line => !/^GET/.test(line) || /P1|P2|NOTE|PDFA/.test(line));
+  return {open, server, first, second, mine, use, apart};
+}
+const parked = open => [...open.window.indexedDB._stores.get('auth').values()].filter(row => /^waiting:/.test(row.key)).flatMap(row => row.rows);
+
+test('what is on its way when the key of another account is put in is never the other’s, and is not lost', async () => {
+  for (const day of ['no answer, it had not got there', 'no answer, it had', 'the answer is late', 'changed on the Mac first']) {
+    const {open, first, mine, use, apart} = await twoAccounts();
+    const never = () => new Promise(() => {});
+    if (day === 'no answer, it had not got there') first.how = onWrites(never);
+    if (day === 'no answer, it had') first.between = (url, how) => (how === 'GET' ? null : never());
+    if (day === 'the answer is late') first.between = (url, how) => (how === 'GET' ? null : new Promise(go => setTimeout(go, 900)));
+    if (day === 'changed on the Mac first') first.how = ({method, path}) => (method === 'GET' ? (/P1$|NOTE$/.test(path) ? never() : null) : method === 'PATCH' ? no(412) : never());
+    tap(open, '#detail .seg', '완료');
+    jot('a thought')(open);
+    await until(open, () => first.tried.length === 2, 5);
+    await use(OTHERS);
+    first.how = first.between = null;
+    const late = day === 'the answer is late';
+    assert.deepEqual([apart(), waiting(open), chip(open), shownTitles(open), parked(open).length], [[], 0, '', ['A paper of the other'], late ? 0 : 2], day);
+    assert.match(say(open), late ? /^API 키를 저장했습니다/ : /^앞 계정에서 보내지 못한 변경 2건은 이 폰에 두었습니다/);
+    await use(mine);
+    await until(open, () => !waiting(open) && statusTags(first.row('P1')).length, 10);
+    await open.settle(20);
+    assert.deepEqual([statusTags(first.row('P1')), notesIn(first), parked(open), waiting(open), chip(open), apart()], [['/done'], ['old words', 'a thought'], [], 0, '', []], `${day}, and back`);
+  }
+});
+
+test('what waits, and what was not taken, stays its account’s while another is here', async () => {
+  const {open, first, mine, use, apart} = await twoAccounts();
+  // One from before there was a number on them, one that Zotero did not take, and two made with no signal.
+  hold(open, {kind: 'tagAdd', key: 'P2', value: 'phage'}, {kind: 'note', key: 'P2', value: 'far too long', token: 'n'.repeat(32), refused: 413, why: ''});
+  first.how = noSignal;
+  tap(open, '#detail .seg', '완료');
+  await until(open, () => waits(open) === 2);
+  jot('a thought')(open);
+  await until(open, () => waits(open) === 3);
+  assert.equal(chip(open), '보낼 변경 3건 · 못 보낸 1건');
+  await use(OTHERS);
+  assert.deepEqual([apart(), waiting(open), chip(open), parked(open).length, open.storage.has('np.held')], [[], 0, '', 4, false]);
+  assert.match(say(open), /변경 4건/);
+  // The other account writes for itself meanwhile.
+  await press(open, '#settings-back', 8);
+  await press(open, '#list .row[data-key="Q1"]', 20);
+  first.how = null;
+  tap(open, '#detail .seg', '읽는 중');
+  await open.settle(20);
+  await use(mine);
+  await until(open, () => chip(open) === '못 보낸 변경 1건', 10);
+  assert.deepEqual([statusTags(first.row('P1')), statusTags(first.row('P2')), notesIn(first), first.under('P2'), parked(open), queued(open).map(row => row.value)],
+    [['/done'], ['phage'], ['old words', 'a thought'], [], [], ['far too long']]);
+});
+
+test('closed in the middle of a change of account, the app has everything still', async () => {
+  const {open, server, first, mine} = await twoAccounts();
+  const row = {id: 'status:P1:x', kind: 'status', key: 'P1', value: 'done', at: Date.now(), user: mine.user, name: 'Paper 1'};
+  open.window.indexedDB._stores.get('auth').set(`waiting:${mine.user}`, {key: `waiting:${mine.user}`, rows: [row]});
+  const next = await reopened(open, server);
+  await until(next, () => statusTags(first.row('P1')).length, 8);
+  await next.settle(10);
+  assert.deepEqual([statusTags(first.row('P1')), parked(next), waiting(next), chip(next)], [['/done'], [], 0, '']);
+});
+
+/* ---- the same thing changed here and on the Mac ---- */
+/* Asked for with a signal; with none, and there is one again when the Mac has had its turn; or so, and the app was closed meanwhile. */
+const WAYS = ['at once', 'when there is a signal', 'when the app is opened again'];
+async function bothAt(way, {open, server, zotero}, here, macs, over = () => true) {
+  if (way === WAYS[0]) { macs(zotero.mac); await here(open); await open.settle(30); return open; }
+  await withoutSignal(zotero, async () => { await here(open); await until(open, () => waits(open)); });
+  macs(zotero.mac);
+  if (way === WAYS[1]) await sendNow(open); else open = await reopened(open, server);
+  await until(open, () => over(open) && (!waiting(open) || /못 보낸/.test(chip(open))), 8);
+  await open.settle(10);
+  return open;
+}
+const everyNote = zotero => ['NOTE', ...zotero.under('P1').map(row => row.key).filter(key => /^MADE/.test(key))].map(key => zotero.row(key))
+  .map(({data}) => `${data.note.replace(/<[^>]*>|\n/g, '')}${data.deleted ? ' (in the trash)' : ''}`);
+const notesShown = open => [...open.document.querySelectorAll('#detail .note')].map(node => node.textContent);
+
+test('what is written into a note that is in the trash by now is a note of its own, and that is said', async () => {
+  for (const way of WAYS) {
+    const made = await papersPage();
+    const open = await bothAt(way, made, noteAs('new words'), mac => mac.trash('NOTE'));
+    assert.deepEqual([everyNote(made.zotero), waiting(open), chip(open)], [['old words (in the trash)', 'new words'], 0, ''], way);
+    assert.equal(say(open), '다른 곳에서 지운 메모라, 여기서 쓴 글은 새 메모로 넣었습니다', way);
+  }
+});
+
+test('a note changed here and on the Mac is two notes, and that is said', async () => {
+  for (const way of WAYS) {
+    const made = await papersPage();
+    const open = await bothAt(way, made, noteAs('new words'), mac => mac.edit('NOTE', {note: '<p>said on the Mac</p>'}));
+    assert.deepEqual([everyNote(made.zotero), waiting(open), chip(open)], [['said on the Mac', 'new words'], 0, ''], way);
+    assert.equal(say(open), '다른 곳에서도 고친 메모라, 여기서 쓴 글은 새 메모로 따로 두었습니다', way);
+  }
+});
+
+test('a note is not thrown away with words in it that were not on this screen, and that is said', async () => {
+  const away = open => { tap(open, '#detail .note-item', '삭제'); tap(open, '#detail .note-item', '정말 삭제'); };
+  for (const way of WAYS) {
+    const made = await papersPage();
+    let open = await bothAt(way, made, away, mac => mac.edit('NOTE', {note: '<p>said on the Mac</p>'}));
+    assert.deepEqual([everyNote(made.zotero), waiting(open), chip(open)], [['said on the Mac'], 0, ''], way);
+    assert.equal(say(open), '다른 곳에서 고친 메모라 지우지 않았습니다', way);
+    if (way === WAYS[2]) await press(open, '#list .row[data-key="P1"]', 20);
+    assert.deepEqual(notesShown(open), ['said on the Mac'], `${way}: and it is on its page`);
+    // Now that it has been seen it goes.
+    away(open);
+    await until(open, () => !notesIn(made.zotero).length, 5);
+    assert.deepEqual([everyNote(made.zotero), say(open)], [['said on the Mac (in the trash)'], '메모를 지웠습니다'], way);
+
+    // Something else about it is no hindrance; nor are words that were written here, heard of or not.
+    const other = await papersPage();
+    open = await bothAt(way, other, away, mac => mac.edit('NOTE', {tags: [{tag: 'read'}]}));
+    assert.deepEqual([everyNote(other.zotero), waiting(open)], [['old words (in the trash)'], 0], way);
+  }
+  const slow = await papersPage();
+  slow.zotero.between = (url, how) => (how === 'GET' && /children/.test(url.pathname) ? new Promise(() => {}) : null);
+  await noteAs('new words')(slow.open);
+  await until(slow.open, () => say(slow.open) === '메모를 수정했습니다', 5);
+  away(slow.open);                                    // while the notes are being asked for again
+  await until(slow.open, () => !notesIn(slow.zotero).length, 5);
+  assert.deepEqual([everyNote(slow.zotero), say(slow.open)], [['new words (in the trash)'], '메모를 지웠습니다']);
+  for (const there of [false, true]) for (const closed of [false, true]) {
+    let {open, server, zotero} = await papersPage();
+    if (there) lose(zotero, 'PATCH', 2); else zotero.how = noSignal;
+    await noteAs('new words')(open);
+    await until(open, () => waits(open));
+    zotero.how = noSignal;
+    away(open);
+    await until(open, () => waits(open) && queued(open)[0].kind === 'noteDelete', 5);
+    zotero.how = null;
+    if (closed) open = await reopened(open, server); else await sendNow(open);
+    await until(open, () => !waiting(open), 8);
+    assert.deepEqual([everyNote(zotero), waiting(open)], [[`${there ? 'new' : 'old'} words (in the trash)`], 0]);
+  }
+});
+
+test('the memo of a mark that the Mac has changed first stays, and what was written here is set aside', async () => {
+  for (const way of WAYS) for (const minutes of [-5, 5]) {
+    const made = await living(), theirs = {annotationComment: 'said on the Mac', ...macsAt(minutes)};
+    const open = await bothAt(way, made, memo('look again'), mac => mac.edit('MARKAAA', theirs), next => /못 보낸/.test(chip(next)));
+    assert.deepEqual([made.mark().annotationComment, chip(open), queued(open).map(row => [row.value.comment, row.refused])],
+      ['said on the Mac', '못 보낸 변경 1건', [['look again', 412]]], way);
+    assert.match(say(open), way === WAYS[0] ? /^다른 곳에서 먼저 바뀌었습니다\. 여기서 쓴 글은/ : /^다른 곳에서 먼저 바뀐 메모 1건은 덮지 않고/);
+    if (way !== WAYS[2]) assert.equal((await touch(open)).memo, 'said on the Mac', `${way}: and that is on the page`);
+    // Sent again by somebody who has been told, it goes below that: nothing of either is lost.
+    await listOf(open);
+    await choose(open, menuSays(open).find(row => /^주석 메모/.test(row)));
+    assert.match(menuSays(open)[0], /다른 곳에서 먼저 바뀌었습니다/);
+    let times = 0;                                     // the first is told that it is out of date; the one after that goes in
+    if (minutes > 0) made.zotero.between = (url, how) => { if (how === 'PATCH' && [2, 3].includes(++times)) throw new TypeError('Load failed'); };
+    await choose(open, '다시 보내기');
+    if (minutes > 0) { await until(open, () => /보낼 변경/.test(chip(open)), 5); await sendNow(open); }        // in once, though it was not heard of
+    await until(open, () => !waiting(open), 5);
+    assert.deepEqual([made.mark().annotationComment, chip(open)], ['said on the Mac\n\nlook again', ''], way);
+    if (minutes < 0) assert.equal(say(open), '다른 곳에서 쓴 메모 아래에 이어 적었습니다');
+  }
+});
+
+test('the colour of a mark that the Mac has changed first stays, and that is said', async () => {
+  for (const way of WAYS.slice(1)) for (const minutes of [-5, 5]) {
+    const made = await living(), blue = async open => { await touch(open); paint(open, '파랑'); };
+    const open = await bothAt(way, made, blue, mac => mac.edit('MARKAAA', {annotationColor: '#ff6666', ...macsAt(minutes)}));
+    assert.deepEqual([made.mark().annotationColor, waiting(open), chip(open)], ['#ff6666', 0, ''], way);
+    assert.equal(say(open), '다른 곳에서 먼저 바꾼 색을 그대로 두었습니다', way);
+    if (way === WAYS[1]) assert.equal((await touch(open)).colour, '빨강', 'and it is the one on the page');
+  }
+});
+
+test('what the Mac has done to the rest of a mark is no hindrance to what waits for it', async () => {
+  for (const way of WAYS.slice(1)) {
+    const made = await living(), blue = async open => { await touch(open); paint(open, '파랑'); };
+    let open = await bothAt(way, made, blue, mac => mac.edit('MARKAAA', {annotationComment: 'said on the Mac', ...macsAt(5)}));
+    assert.deepEqual([made.mark().annotationColor, made.mark().annotationComment, waiting(open), chip(open)], ['#2ea8e5', 'said on the Mac', 0, ''], way);
+    const other = await living();
+    open = await bothAt(way, other, memo('look again'), mac => mac.edit('MARKAAA', {annotationColor: '#ff6666', ...macsAt(5)}));
+    assert.deepEqual([other.mark().annotationColor, other.mark().annotationComment, waiting(open), chip(open)], ['#ff6666', 'look again', 0, ''], way);
+  }
+  // The same words on both sides are one thing; and a memo that was taken off there is no words to be written over.
+  for (const way of WAYS) for (const [macs, words] of [['look again', 'look again'], ['', 'look here']]) {
+    const made = await living({before: zotero => zotero.mac.edit('MARKAAA', {annotationComment: 'before'})});
+    const open = await bothAt(way, made, memo(words), mac => mac.edit('MARKAAA', {annotationComment: macs, ...macsAt(5)}));
+    assert.deepEqual([made.mark().annotationComment, waiting(open), chip(open)], [words, 0, ''], `${way}, ${macs || 'taken off'}`);
+  }
+});
+
+test('what went in from here is not the Mac\'s doing when it is changed again, the app having been closed and with no signal', async () => {
+  for (const [world, first, second, is, to] of [TWICE['the memo on a mark'], TWICE['the colour of a mark'], [papersPage, noteAs('first words'), noteAs('second words'), notesIn, ['second words']]]) {
+    const {open, server, zotero} = await world(), was = JSON.stringify(is(zotero));
+    await first(open);
+    await until(open, () => JSON.stringify(is(zotero)) !== was, 5);
+    await open.settle(15);
+    zotero.how = noSignal;
+    const next = await boot({server, idb: open.window.indexedDB, pdfjs: pdfjsOf(LEAVES, () => {}), stored: Object.fromEntries(open.storage)});
+    await until(next, () => next.document.querySelector('#list .row'), 5);
+    if (world === living) {
+      await take(next, 'AAA');
+      next.document.querySelector('#paper-view .pdf-page').getBoundingClientRect = () => ({left: 0, top: 0, right: 612, bottom: 792, width: 612, height: 792});
+    } else { await press(next, '#list .row[data-key="P1"]', 20); await until(next, () => next.document.querySelector('#detail .note-item'), 15); }
+    await second(next);
+    await until(next, () => waits(next));
+    zotero.how = null;
+    await sendNow(next);
+    await until(next, () => !waiting(next), 5);
+    assert.deepEqual([is(zotero), waiting(next), chip(next)], [to, 0, '']);
+  }
+});
+
+test('a mark on which something was written on the Mac since is not rubbed out, and that is said', async () => {
+  const off = async open => { await touch(open); tap(open, '#paper-mark', '지우기'); };
+  for (const way of WAYS.slice(1)) {
+    const made = await living();
+    const open = await bothAt(way, made, off, mac => mac.edit('MARKAAA', {annotationComment: 'said on the Mac'}));
+    assert.deepEqual([made.zotero.row('MARKAAA')?.data.annotationComment, waiting(open), chip(open)], ['said on the Mac', 0, ''], way);
+    assert.equal(say(open), '다른 곳에서 메모를 적은 표시라 지우지 않았습니다', way);
+    if (way === WAYS[1]) assert.deepEqual(marksShown(open), ['marked in AAA'], 'and it is on the page again');
+    // The memo that was on this screen is no hindrance.
+    const other = await living({before: zotero => zotero.mac.edit('MARKAAA', {annotationComment: 'before'})});
+    const next = await bothAt(way, other, off, mac => mac.edit('MARKAAA', {annotationColor: '#ff6666'}));
+    assert.deepEqual([other.zotero.row('MARKAAA'), waiting(next)], [undefined, 0], way);
+  }
+  // Nor is what was written on it here, whether it was heard of or not, and whether this waits as well or is still being tried.
+  for (const there of [false, true]) for (const waits2 of [false, true]) {
+    const {open, zotero} = await living();
+    if (there) lose(zotero, 'PATCH', 2); else zotero.how = noSignal;
+    await memo('look again')(open);
+    await until(open, () => waits(open));
+    zotero.how = noSignal;
+    await off(open);
+    if (waits2) await until(open, () => /2건/.test(chip(open)), 5); else await open.settle(10);
+    zotero.how = null;
+    await sendNow(open);
+    await until(open, () => !waiting(open), 5);
+    assert.deepEqual([zotero.row('MARKAAA'), waiting(open), chip(open)], [undefined, 0, '']);
+  }
+});
+
+test('two changes in the same place are the last of them, though the first is heard of in the middle of the second', async () => {
+  for (const [what, [world, first, second, is, to]] of Object.entries(TWICE)) {
+    const {open, zotero} = await world();
+    let come = null, heard = false;
+    zotero.between = (url, how) => {
+      if (how === 'PATCH' && !come) return new Promise(resolve => { come = () => { heard = true; resolve(); }; });
+      // The second has been told that it is out of date, and asks: the answer to the first comes before the one to that.
+      if (how === 'GET' && come && !heard && /\/items\/(NOTE|MARKAAA)$/.test(url.pathname)) { come(); return new Promise(done => realAfter(done, 40)); }
+      return null;
+    };
+    await first(open);
+    await until(open, () => come, 5);
+    await second(open);
+    await until(open, () => heard, 5);
+    await open.settle(40);
+    assert.deepEqual([heard, is(zotero), waiting(open), chip(open)], [true, to, 0, ''], what);
+  }
+});
+
+test('a translation is not saved into a note that is in the trash, and that is said', async () => {
+  const some = KOREAN.slice(0, 3), all = [...some, ...[3, 4, 5, 6].map(byMachine)];
+  for (const waited of [false, true]) {
+    const {open, zotero, inZotero} = await translatedAs([['KO1', onTheMac('KO', some)]]);
+    await translateAll(open);
+    if (waited) await withoutSignal(zotero, () => saveTranslation(open));
+    zotero.mac.trash('KO1');
+    if (waited) { await sendNow(open); await until(open, () => !waiting(open), 5); } else await saveTranslation(open);
+    assert.deepEqual([wordsOf(zotero.row('KO1').data.note), Object.values(inZotero()).map(wordsOf)], [some, [all]]);
+    assert.equal(say(open), '다른 곳에서 지운 번역 노트라 새 노트로 저장했습니다');
+    assert.equal(on(open, 'paper-tr-save').hidden, true);
+    // From here on it is that one.
+    await saveTranslation(open);
+    assert.equal(Object.keys(inZotero()).length, 1);
+  }
+  // Another was made there in its place: that is the one, and it is put on the screen before anything goes into it.
+  const {open, zotero, inZotero} = await translatedAs([['KO1', onTheMac('KO', some)]]);
+  await translateAll(open);
+  zotero.mac.trash('KO1');
+  zotero.mac.edit('KO2', {itemType: 'note', parentItem: 'AAA', tags: [], note: onTheMac('KO', KOREAN.slice(0, 5)), dateModified: '2026-12-03T00:00:00Z'});
+  await saveTranslation(open);
+  assert.match(say(open), /덮어쓰지 않고 불러왔습니다/);
+  assert.deepEqual(cards(open).slice(0, 5), KOREAN.slice(0, 5));
+  await saveTranslation(open);
+  assert.deepEqual([Object.keys(inZotero()), wordsOf(inZotero().KO2)], [['KO2'], [...KOREAN.slice(0, 5), byMachine(5), byMachine(6)]]);
+});
+
+test('a paragraph the note keeps another translation of is not said to have been saved', async () => {
+  // Korean, but nearly all of it names: by its letters the note could be English, and it is not shown.
+  const names = i => `Microsoft Excel 365, GraphPad Prism 9.0, Zoom Workplace, Notion Calendar 로 하였다 (${i})`;
+  for (const [there, line] of [[2, /^Zotero 번역 노트로 저장했습니다\. 노트에 다른 번역이 있던 문단 2개는 그대로 두었습니다$/], [PARTS.length, /^노트에 이미 다른 번역이 있어 그대로 두었습니다$/]]) {
+    const had = PARTS.slice(0, there).map((_, i) => names(i)), {open, zotero, inZotero} = await translatedAs([['KO1', onTheMac('KO', had)]]);
+    await translateAll(open);
+    await saveTranslation(open);
+    if (there < PARTS.length) {
+      assert.match(say(open), /한 번 더 누르면/, 'there is one, and that is said first');
+      await saveTranslation(open);
+    }
+    assert.deepEqual(wordsOf(inZotero().KO1), PARTS.map((_, i) => (i < there ? names(i) : byMachine(i))));
+    assert.match(say(open), line);
+    if (there === PARTS.length) assert.deepEqual(zotero.tried, [], 'and nothing was written');
+    assert.equal(on(open, 'paper-tr-save').hidden, true, 'there is no more to be saved');
+  }
+});
+
+test('words that wait for a paper that is in the trash by now are set aside', async () => {
+  for (const way of WAYS.slice(1)) {
+    const made = await papersPage();
+    const open = await bothAt(way, made, jot('a thought'), mac => mac.trash('P1'), next => /못 보낸/.test(chip(next)));
+    assert.deepEqual([notesIn(made.zotero), queued(open).map(row => [row.value, row.refused]), chip(open)], [['old words'], [['a thought', 404]], '못 보낸 변경 1건'], way);
+    // Taken out of there again, it has a place.
+    made.zotero.mac.restore('P1');
+    await syncNow(open);
+    await listOf(open);
+    await choose(open, menuSays(open).find(row => /^메모 추가/.test(row)));
+    await choose(open, '다시 보내기');
+    await until(open, () => !waiting(open), 5);
+    assert.deepEqual([notesIn(made.zotero), chip(open)], [['old words', 'a thought'], ''], way);
+  }
+});
+
+test('a status or stars that waited go over what the Mac has made of them, and that is said', async () => {
+  for (const [act, macs, is, to] of [
+    [open => tap(open, '#detail .seg', '완료'), {tags: [{tag: '/reading', type: 1}]}, zotero => statusTags(zotero.row('P1')), ['/done']],
+    [starred(4), {extra: 'Rating: 1'}, zotero => zotero.row('P1').data.extra, 'Rating: 4']
+  ]) for (const way of WAYS.slice(1)) {
+    const made = await papersPage();
+    const open = await bothAt(way, made, act, mac => mac.edit('P1', macs));
+    assert.deepEqual([is(made.zotero), waiting(open)], [to, 0], way);
+    assert.equal(say(open), '다른 곳에서 바꾼 것을 여기서 고른 것으로 바꿨습니다', way);
+    // Where nobody else has touched it there is nothing to be said.
+    const quiet = await papersPage(), next = await bothAt(way, quiet, act, mac => mac.edit('P1', {title: 'Paper one'}));
+    assert.equal(waiting(next), 0);
+    assert.doesNotMatch(say(next), /다른 곳에서/, way);
+  }
+});
+
+/* ---- the Mac's voice that is there, though nobody could say so for a moment ---- */
+/* The cloud with the Mac's voices in it, and with what the Mac knows of the papers (`facts`). What `wrong` names — the list,
+   the times, the link — is refused, dies on its way, is not there, or is never answered (`how`), until the test says otherwise. */
+function voicesIn({has = [VOICE], marks = LONG_MARKS, facts = null, wrong = null, how = 'refused'} = {}) {
+  const files = [...has], inner = bakedDropbox({has: files, marks}), knows = made => { facts = made; files.push('/논문 음성/library.json'); };
+  if (facts) knows(facts);
+  const cloud = {wrong, how, asked: [], knows, handle: async (url, init = {}) => {
+    const arg = init.headers && init.headers['Dropbox-API-Arg'], what = arg ? JSON.parse(arg).path : url;
+    cloud.asked.push(what);
+    if (cloud.wrong && cloud.wrong.test(what)) {
+      if (cloud.how === 'never') await new Promise(() => {});
+      if (cloud.how === 'late') await new Promise(come => { cloud.come = come; });
+      else if (cloud.how === 'dies') throw new TypeError('Load failed');
+      else return new Response(JSON.stringify({error_summary: 'path/not_found/'}), {status: cloud.how === 'none' ? 409 : 503});
+    }
+    return facts && what.endsWith('library.json') ? new Response(JSON.stringify(facts)) : inner.handle(url, init);
+  }};
+  return cloud;
+}
+/* On the phone that is open, the pauses of five seconds and more go by as the test says, and by no clock. `quick`: and the shorter ones in
+   a tenth of their time. */
+function skipping({quick = false} = {}) {
+  const {setTimeout: after, clearTimeout: stop} = globalThis, held = new Map();
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const id = after(ms >= 5000 ? () => {} : fn, quick && ms > 600 && ms < 5000 ? ms / 10 : ms, ...rest);
+    if (ms >= 5000) held.set(id, {fn, left: ms / 1000});
+    return id;
+  };
+  globalThis.clearTimeout = id => { held.delete(id); stop(id); };
+  const pass = seconds => { for (const [id, one] of [...held]) if ((one.left -= seconds) <= 0) { held.delete(id); one.fn(); } };
+  return {pass, next: () => Math.min(...[...held.values()].map(one => one.left))};
+}
+const voiced = open => [...open.document.querySelectorAll('#list .row.paper .voiced')].map(node => node.closest('.row').dataset.key);
+const shown = open => [...open.document.querySelectorAll('#list .row.paper')].map(row => row.dataset.key);
+const warned = open => (on(open, 'listen-warn').hidden ? '' : on(open, 'listen-warn').textContent);
+const NOT_BAKED = /굽지 않았습니다/, LOOKING = /맥 음성이 있는지 아직 알아보는 중/, NOT_YET = /맥 음성을 아직 받지 못해 계속 다시 받아/;
+
+test('a list of voices that cannot be had again leaves what was known: on the papers, in the filter and on the page of one', async () => {
+  const cloud = voicesIn({facts: FACTS}), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+  await until(open, () => voiced(open).length && open.document.querySelector('#list .jif'));
+  assert.deepEqual(voiced(open), ['AAA']);
+  await press(open, '#btn-baked', 10);
+  assert.deepEqual(shown(open), ['AAA']);
+  cloud.wrong = /list_folder/;
+  for (const how of ['refused', 'dies']) {
+    cloud.how = how;
+    const asked = cloud.asked.length;
+    await syncNow(open);
+    assert.ok(cloud.asked.length > asked, 'the folder was asked again');
+    assert.deepEqual([voiced(open), shown(open)], [['AAA'], ['AAA']], how);
+    assert.ok(open.document.querySelector('#list .jif'), how);
+  }
+  await press(open, '#btn-baked', 10);
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  assert.match(open.document.querySelector('#detail .listen-start').textContent, /맥 음성/);
+});
+
+test('what could not be had of the Mac’s folder is asked for again by itself, and at once when there may be a signal again', async () => {
+  for (const how of ['waits', 'online', 'visibilitychange']) {
+    const cloud = voicesIn({facts: FACTS, wrong: /dropbox/}), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+    await open.settle(30);
+    assert.deepEqual(voiced(open), []);
+    cloud.wrong = null;
+    if (how !== 'waits') (how === 'online' ? open.window : open.document).dispatchEvent(new open.window.Event(how));
+    await until(open, () => voiced(open).length && open.document.querySelector('#list .jif'), how === 'waits' ? 12 : 3);
+    assert.deepEqual(voiced(open), ['AAA'], how);
+    assert.ok(open.document.querySelector('#list .jif'), `${how}: and what it knows of the papers`);
+  }
+});
+
+test('it is asked for less and less often while it cannot be had, and the filter does not go blank for it each time', async () => {
+  const cloud = voicesIn(), open = await boot({server: train({dropbox: cloud}), stored: {...CONNECTED, 'np.baked.only': 'on'}});
+  await until(open, () => voiced(open).length);
+  const clock = skipping(), lists = () => cloud.asked.filter(what => /list_folder/.test(what)).length;
+  cloud.wrong = /list_folder/;
+  await syncNow(open);
+  const pauses = [];
+  for (let i = 0; i < 6; i++) {
+    const was = lists(), pause = clock.next();
+    pauses.push(pause);
+    clock.pass(pause);
+    await open.settle(15);
+    assert.equal(lists(), was + 1, 'one question at a time');
+    assert.deepEqual(shown(open), ['AAA']);
+  }
+  assert.deepEqual(pauses, [5, 15, 45, 120, 300, 300]);
+  // Put away, the app asks nothing, and does so at once when it is back.
+  const eye = to => { Object.defineProperty(open.document, 'visibilityState', {value: to, configurable: true}); open.document.dispatchEvent(new open.window.Event('visibilitychange')); };
+  eye('hidden');
+  const before = lists();
+  clock.pass(300);
+  await open.settle(15);
+  assert.equal(lists(), before);
+  cloud.wrong = null;
+  eye('visible');
+  await open.settle(15);
+  assert.equal(lists(), before + 1);
+  assert.equal(clock.next(), Infinity, 'had, it is left alone');
+  cloud.wrong = /list_folder/;
+  await syncNow(open);
+  assert.equal(clock.next(), 5, 'and the next time it is asked for soon again');
+  // Never had at all, the papers are shown for the while, and stay shown while it is asked for.
+  const none = voicesIn({wrong: /list_folder/}), next = await boot({server: train({dropbox: none}), stored: {...CONNECTED, 'np.baked.only': 'on'}});
+  skipping();
+  await next.settle(30);
+  const all = shown(next);
+  assert.ok(all.length > 1);
+  none.how = 'late';
+  next.window.dispatchEvent(new next.window.Event('online'));
+  await next.settle(10);
+  assert.deepEqual(shown(next), all);
+  none.come();
+  await until(next, () => shown(next).length === 1);
+  assert.deepEqual(shown(next), ['AAA']);
+});
+
+/* The paper of the Mac's voice, listened to on a phone whose cloud has something wrong with it from the start. */
+async function heardWith(cloud, {stored = {}, nav = {}, idb = fakeIndexedDB(), played = false, quick = false, ...options} = {}) {
+  const open = await boot({server: train({hung: HUNG.slice(0, 1), dropbox: cloud, ...options}), stored: {...CONNECTED, ...stored}, nav, idb});
+  const clock = skipping({quick});
+  await open.settle(20);
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .listen-start', 40);
+  if (played) await press(open, '#listen-play', 10);
+  return {open, clock};
+}
+const PLACE = {'np.baked.at.AAA': JSON.stringify({i: 1, t: 40, n: 3}), 'np.at.AAA': '1', 'np.pct.AAA': '50'};
+
+test('while nobody can say whether the Mac has read a paper the phone’s voice does not say that it has not, and gives way when it can', async () => {
+  for (const how of ['refused', 'dies', 'never', 'late']) for (const played of [false, true]) {
+    const say = `${how}, ${played ? 'playing' : 'not started'}`, cloud = voicesIn({wrong: /list_folder/, how});
+    const {open, clock} = await heardWith(cloud, {stored: PLACE, played});
+    assert.ok(said(open).some(line => /Microbial decomposers can degrade newly/.test(line)), `${say}: its words are here`);
+    assert.equal(open.speech.queue.length > 0, played);
+    assert.match(warned(open), LOOKING, say);
+    cloud.wrong = null;
+    if (how === 'late') cloud.come();
+    if (how === 'never') { clock.pass(20); await open.settle(5); assert.match(warned(open), LOOKING); }
+    if (how !== 'late') clock.pass(5);
+    await until(open, () => voices(open).length, 5);
+    assert.deepEqual(voices(open), ['맥 음성*', '폰 음성'], say);
+    assert.equal(warned(open), '');
+    // Not started, it is at the very sentence it was left at; being read, it goes on from there.
+    assert.equal(open.document.querySelector('#listen .sent[aria-current="true"]').textContent, LONG_MARKS.marks[1].text, say);
+    assert.equal(Boolean(open.audios.at(-1) && !open.audios.at(-1).paused), played, say);
+    assert.equal(open.speech.queue.length, 0, say);
+  }
+});
+
+test('a voice whose times or whose sound cannot be had yet is said to be on its way, and takes over when it can be followed', async () => {
+  for (const [wrong, how] of [[/\.json$/, 'refused'], [/\.json$/, 'dies'], [/\.json$/, 'none'], [/\.json$/, 'never'], [/\.json$/, 'late'], [/link|m4b$/, 'dies']]) {
+    const say = `${wrong} ${how}`, cloud = voicesIn({wrong, how});
+    const {open, clock} = await heardWith(cloud, {played: true});
+    assert.match(warned(open), how === 'never' || how === 'late' ? LOOKING : NOT_YET, say);
+    // It is not dropped at the first pause either.
+    if (how === 'refused') {
+      clock.pass(5); await open.settle(15);
+      assert.match(warned(open), NOT_YET);
+      cloud.how = 'never';               // nor is it less certain to be there for an answer that does not come
+      clock.pass(15); await open.settle(15); clock.pass(20); await open.settle(5);
+      assert.match(warned(open), NOT_YET);
+      assert.equal(voices(open).length, 0);
+    }
+    cloud.wrong = null;
+    if (how === 'late') cloud.come();
+    else if (how === 'never') { clock.pass(20); await open.settle(5); assert.match(warned(open), LOOKING); }
+    if (how !== 'late') clock.pass(clock.next());
+    await until(open, () => voices(open).length, 5);
+    assert.deepEqual(voices(open), ['맥 음성*', '폰 음성'], say);
+    assert.equal(open.audios.at(-1).paused, false, 'and goes on reading');
+    assert.equal(open.speech.queue.length, 0);
+    // Asked for once more, it is said when it comes; one that was only slow is there without a word, as any other.
+    if (how !== 'late') assert.match(on(open, 'toast').textContent, /맥에서 구운 음성으로 읽습니다/, say);
+  }
+});
+
+test('a paper the Mac has not read is said to be that once the list is here, and is not asked about over and over', async () => {
+  const cloud = voicesIn({has: []}), {open, clock} = await heardWith(cloud);
+  assert.match(warned(open), NOT_BAKED);
+  assert.equal(clock.next(), Infinity);
+});
+
+test('a voice looked for again keeps off the paper gone on to meanwhile, and off a screen that was closed', async () => {
+  // Closed before it was looked for again, it is not looked for.
+  {
+    const cloud = voicesIn({wrong: /\.json$/}), {open, clock} = await heardWith(cloud);
+    assert.match(warned(open), NOT_YET);
+    await putBack(open, 'listen');
+    const asked = cloud.asked.length;
+    for (let i = 0; i < 3; i++) { clock.pass(300); await open.settle(10); }
+    assert.ok(!cloud.asked.slice(asked).some(what => /Septu/.test(what)));
+  }
+  // That there is none for the paper before says nothing about this one.
+  {
+    const cloud = voicesIn({has: ['/논문 음성/PET depolymerase landscape.m4b'], wrong: /list_folder/, how: 'late'});
+    const {open} = await heardWith(cloud, {papers: ITEMS, hung: [HUNG[0], {...HUNG[0], key: 'PDF9', data: {...HUNG[0].data, key: 'PDF9', parentItem: 'BBB'}}]});
+    const list = cloud.come;
+    await putBack(open, 'listen');
+    await press(open, '#list .row[data-key="BBB"]', 10);
+    await press(open, '#detail .listen-start', 30);
+    assert.deepEqual([on(open, 'listen-bar').hidden, said(open).length > 1], [false, true], 'this one has words');
+    assert.match(warned(open), LOOKING);
+    cloud.wrong = /\.json$/;
+    list();
+    await open.settle(20);
+    assert.match(warned(open), LOOKING);
+    cloud.come();
+    await until(open, () => voices(open).length, 5);
+    assert.deepEqual(voices(open), ['맥 음성*', '폰 음성']);
+  }
+  for (const next of [true, false]) {
+    const cloud = voicesIn({wrong: /\.json$/}), {open, clock} = await heardWith(cloud, {papers: ITEMS, played: true});
+    assert.match(warned(open), NOT_YET);
+    cloud.how = 'late';
+    clock.pass(5);
+    await open.settle(5);
+    await putBack(open, 'listen');
+    if (next) {
+      await press(open, '#list .row[data-key="BBB"]', 10);
+      await press(open, '#detail .listen-start', 30);
+    }
+    const asked = cloud.asked.length;
+    cloud.wrong = null;
+    cloud.come();
+    await open.settle(20);
+    clock.pass(300);
+    await open.settle(20);
+    assert.equal(voices(open).length, 0);
+    assert.equal(open.audios.filter(audio => !audio.paused).length, 0);
+    assert.equal(open.speech.queue.length, 0);
+    assert.ok(!cloud.asked.slice(asked).some(what => /Septu/.test(what)), 'nor is it asked for any more');
+    if (next) assert.doesNotMatch(on(open, 'listen-title').textContent, /Septu/);
+  }
+});
+
+test('with no words to read either, the voice that is there is waited for, and reads when it comes', async () => {
+  const cloud = voicesIn({wrong: /\.json$/}), {open, clock} = await heardWith(cloud, {fulltext: null});
+  await until(open, () => open.document.querySelector('#listen .card'));
+  assert.match(open.document.querySelector('#listen .card').textContent, /맥 음성은 있지만 아직 받지 못했습니다/);
+  cloud.wrong = null;
+  clock.pass(5);
+  await until(open, () => voices(open).length, 5);
+  assert.deepEqual(voices(open), ['맥 음성*']);
+  assert.deepEqual(said(open), LONG_MARKS.marks.map(mark => mark.text));
+  assert.equal(on(open, 'listen-bar').hidden, false);
+});
+
+test('a voice that comes after the words were chosen by hand is offered, and does not take over', async () => {
+  for (const choice of ['번역', '원문']) {
+    const cloud = voicesIn({wrong: /\.json$/}), {open, clock} = await heardWith(cloud, {hung: HUNG, stored: {'np.said': 'tr'}});
+    const pick = label => { [...on(open, 'listen-saying').querySelectorAll('button')].find(button => button.textContent === label).dispatchEvent(new open.window.Event('click', {bubbles: true})); };
+    await until(open, () => voices(open).length, 5);
+    assert.deepEqual(voices(open), ['원문', '번역*']);
+    if (choice === '원문') pick('원문');
+    await press(open, '#listen-play', 10);
+    const words = said(open);
+    cloud.wrong = null;
+    clock.pass(5);
+    await until(open, () => voices(open).length === 3, 5);
+    assert.deepEqual(voices(open), choice === '원문' ? ['맥 음성', '폰 음성*', '번역'] : ['맥 음성', '폰 음성', '번역*']);
+    assert.deepEqual(said(open), words);
+    assert.equal(open.audios.filter(audio => !audio.paused).length, 0);
+    assert.ok(open.speech.queue.length > 0, 'it reads on as it was');
+    assert.match(warned(open), /맥 음성은 안 멈춥니다/);
+    pick('맥 음성');
+    await open.settle(10);
+    assert.equal(open.audios.at(-1).paused, false);
+  }
+});
+
+test('beside the pages of a paper too, the Mac’s voice takes over when it can be had', async () => {
+  const cloud = voicesIn({wrong: /list_folder/}), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED}), clock = skipping();
+  await open.settle(20);
+  await take(open, 'AAA', {rounds: 40});
+  await until(open, () => !on(open, 'paper-bar').hidden);
+  await press(open, '#paper-play', 10);
+  assert.ok(open.speech.queue.length > 0);
+  cloud.wrong = null;
+  clock.pass(5);
+  await until(open, () => open.audios.some(audio => !audio.paused), 5);
+  assert.equal(open.audios.at(-1).paused, false);
+  assert.equal(open.speech.queue.length, 0);
+  assert.match(on(open, 'toast').textContent, /맥에서 구운 음성으로 읽습니다/);
+});
+
+const setting = (open, label) => [...open.document.querySelectorAll('#settings-body .set-go')].find(button => button.textContent === label);
+const typed = (open, name, value) => {
+  const box = [...open.document.querySelectorAll('#settings-body .set-field')].find(row => row.textContent.trim().startsWith(name)).querySelector('input');
+  box.value = value;
+  return box;
+};
+
+test('a folder is saved without a word about the keys that stand beside it', async () => {
+  const drive = {'np.gd.client': 'CLIENT', 'np.gd.secret': 'SECRET', 'np.gd.refresh': 'GRT'};
+  const open = await boot({server: train(), stored: {...CONNECTED, ...drive}});
+  await open.settle(20);
+  await press(open, '#btn-settings-main', 20);
+  typed(open, '앱 키', '');
+  [...open.document.querySelectorAll('#settings-body .set-field')].filter(row => /^폴더/.test(row.textContent.trim())).forEach((row, i) => { row.querySelector('input').value = i ? '/Drive papers' : '/Papers'; });
+  typed(open, 'Client ID', 'mistyped');
+  typed(open, 'Client Secret', '');
+  for (const label of ['폴더만 저장', 'Google Drive 폴더 저장']) { setting(open, label).dispatchEvent(new open.window.Event('click')); await open.settle(10); }
+  assert.deepEqual([open.storage.get('np.db.base'), open.storage.get('np.gd.base')], ['/Papers', '/Drive papers']);
+  assert.equal(open.storage.get('np.db.app'), 'APPKEY');
+  assert.deepEqual([open.storage.get('np.gd.client'), open.storage.get('np.gd.secret')], ['CLIENT', 'SECRET']);
+});
+
+test('a test of the connection that fails says so, and takes nothing away', async () => {
+  const cloud = voicesIn({facts: FACTS}), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+  await until(open, () => voiced(open).length && open.document.querySelector('#list .jif'));
+  await press(open, '#btn-settings-main', 20);
+  const row = name => [...open.document.querySelectorAll('#settings-body .set-row')].find(node => node.querySelector('.what')?.textContent === name).querySelector('.val').textContent;
+  assert.equal(row('맥 음성'), '1편');
+  for (const [how, says] of [['dies', '오프라인'], ['refused', '목록 오류']]) {
+    Object.assign(cloud, {wrong: /./, how});
+    setting(open, '클라우드 연결 테스트').dispatchEvent(new open.window.Event('click'));
+    await open.settle(20);
+    assert.deepEqual([row('맥 음성'), row('메타 정보')], [says, says], how);
+  }
+  await press(open, '#settings-back', 10);
+  for (const drawn of [['AAA'], shown(open)]) {
+    await press(open, '#btn-baked', 10);         // the papers are drawn anew: those with a voice, and then all of them
+    assert.deepEqual([voiced(open), shown(open)], [['AAA'], drawn]);
+    assert.ok(open.document.querySelector('#list .jif'));
+  }
+  // Looked at again, they are asked for again.
+  cloud.wrong = null;
+  await press(open, '#btn-settings-main', 20);
+  assert.deepEqual([row('맥 음성'), row('메타 정보')], ['1편', '3편 반영']);
+  /* An answer that never comes: while the list is asked for the papers with a voice can still be picked out, and what the Mac
+     knows of the papers is not waited for for ever either. */
+  const clock = skipping(), test = () => setting(open, '클라우드 연결 테스트').dispatchEvent(new open.window.Event('click'));
+  Object.assign(cloud, {wrong: /./, how: 'never'});
+  test();
+  await open.settle(10);
+  await press(open, '#settings-back', 10);
+  await press(open, '#btn-baked', 10);
+  assert.deepEqual(shown(open), ['AAA']);
+  assert.match(on(open, 'sync-state').textContent, /클라우드 확인 중/);
+  clock.pass(20);
+  await open.settle(10);
+  assert.doesNotMatch(on(open, 'sync-state').textContent, /클라우드 확인 중/);
+  assert.equal(on(open, 'btn-baked').getAttribute('title'), null, 'no signal is not an error of the cloud');
+  cloud.wrong = null;
+  clock.pass(5);
+  await open.settle(20);
+  await press(open, '#btn-settings-main', 20);
+  assert.deepEqual([row('맥 음성'), row('메타 정보')], ['1편', '3편 반영']);
+});
+
+test('what the Mac has put there since is found when the connection is tested, and not only when the list is old', async () => {
+  const cloud = voicesIn(), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+  await until(open, () => voiced(open).length);
+  await press(open, '#btn-settings-main', 20);
+  const row = name => [...open.document.querySelectorAll('#settings-body .set-row')].find(node => node.querySelector('.what')?.textContent === name).querySelector('.val').textContent;
+  assert.equal(row('메타 정보'), 'library.json 없음');
+  cloud.knows(FACTS);
+  setting(open, '클라우드 연결 테스트').dispatchEvent(new open.window.Event('click'));
+  await open.settle(20);
+  assert.equal(row('메타 정보'), '3편 반영');
+});
+
+test('the list of a folder that is no longer the one is not taken for the list of the next', async () => {
+  for (const next of ['none', 'never']) {         // there is nothing of that name, or nobody has said yet
+    const cloud = voicesIn({facts: FACTS, wrong: /list_folder/, how: 'late'}), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+    await open.settle(20);
+    const first = cloud.come;
+    await press(open, '#btn-settings-main', 20);
+    [...open.document.querySelectorAll('#settings-body .set-row')].find(node => node.querySelector('.what')?.textContent === '음성 폴더').dispatchEvent(new open.window.Event('click'));
+    const box = open.document.querySelector('#settings-body .set-edit input');
+    box.value = '/다른 폴더';
+    Object.assign(cloud, {wrong: /dropbox/, how: next});
+    box.dispatchEvent(Object.assign(new open.window.Event('keydown', {bubbles: true}), {key: 'Enter'}));
+    await open.settle(20);
+    cloud.wrong = null;
+    first();
+    await open.settle(20);
+    await press(open, '#settings-back', 10);
+    assert.deepEqual(voiced(open), [], next);
+    assert.ok(!open.document.querySelector('#list .jif'), next);
+  }
+});
+
+test('two files of one name are said to be that, where the paper would be', async () => {
+  const cloud = bakedDropbox({has: []}), copies = ['/Zotero/B/seo.pdf', '/Zotero/C/seo.pdf'];
+  const inner = train({dropbox: {handle: async (url, init) => (/search_v2/.test(url)
+    ? new Response(JSON.stringify({matches: copies.map(path => ({metadata: {metadata: {name: 'seo.pdf', path_display: path}}}))})) : cloud.handle(url, init))}});
+  const open = await boot({server: {...inner, fetchImpl: (input, init = {}) => {
+    const arg = init.headers && init.headers['Dropbox-API-Arg'];
+    return arg && JSON.parse(arg).path.endsWith('.pdf') ? Promise.resolve(new Response('{"error_summary":"path/not_found/"}', {status: 409})) : inner.fetchImpl(input, init);
+  }}, stored: CONNECTED});
+  await open.settle(20);
+  await take(open, 'AAA', {rounds: 30});
+  await until(open, () => /PDF를 열지 못했습니다/.test(on(open, 'paper-msg').textContent), 5);
+  assert.match(on(open, 'paper-msg').textContent, /이름이 같은 파일이 여러 개/);
+  assert.deepEqual(keptFiles(open), []);
+});
+
+/* ---- what is read out does not fall silent, and stops when it is to ---- */
+const plays = open => open.audios.some(audio => !audio.paused), speaks = open => open.speech.queue.length > 0;
+const readAt = open => open.document.querySelector('#listen .sent[aria-current="true"]')?.textContent;
+const goingOn = open => on(open, 'listen-play').getAttribute('aria-label') === '일시정지';
+
+test('on a drive the way back to the voice is only that, and not a press on the page as well', async () => {
+  const {open} = await openListening({stored: {'np.drive': '1'}});
+  for (const was of [false, true]) {
+    if (was) { await press(open, '#listen-play', 5); open.speech.start(); await open.settle(5); }
+    assert.equal(goingOn(open), was);
+    await press(open, '#listen-here', 10);
+    assert.equal(goingOn(open), was, was ? 'it reads on' : 'nor is it put on');
+  }
+  // Anywhere else the page is the pause button, on a sentence as well.
+  await press(open, '#listen .sent', 10);
+  assert.equal(goingOn(open), false);
+});
+
+test('when the Mac’s voice breaks off the phone’s own reads on from there, and gives way again once all of the Mac’s is here', async () => {
+  for (const how of ['dies', 'refused', 'never', 'late']) for (const played of [true, false]) {
+    const say = `${how}, ${played ? 'playing' : 'paused'}`, cloud = voicesIn(), {open, clock} = await heardWith(cloud, {played: true, quick: true});
+    const audio = open.audios.at(-1);
+    audio.to(41);
+    await open.settle(5);
+    if (!played) await press(open, '#listen-play', 5);
+    Object.assign(cloud, {wrong: /./, how});
+    audio.fire('error');
+    await until(open, () => NOT_YET.test(warned(open)), 5);
+    assert.match(warned(open), NOT_YET, say);
+    assert.deepEqual([speaks(open), plays(open), goingOn(open)], [played, false, played], say);
+    assert.ok(said(open).some(line => /Microbial decomposers can degrade newly/.test(line)), `${say}: the phone has its own words`);
+    assert.notEqual(readAt(open), said(open)[0], `${say}: and has not begun again`);
+    assert.deepEqual(voices(open), [], `${say}: what cannot be had is not offered`);
+    cloud.wrong = null;
+    if (how === 'late') cloud.come();
+    clock.pass(5);
+    await until(open, () => voices(open).length, 5);
+    const now = open.audios.at(-1);
+    assert.deepEqual([voices(open), now.src, now.paused, speaks(open)], [['맥 음성*', '폰 음성'], 'blob:baked', !played, false], say);
+    assert.deepEqual(keptFiles(open), [TIMES, VOICE].sort(), `${say}: it has broken off on its way here once`);
+    assert.equal(readAt(open), LONG_MARKS.marks[1].text, say);
+  }
+});
+
+test('a voice whose address is no longer good goes on from another one, from the same sentence, and nobody else is heard', async () => {
+  for (const played of [true, false]) {
+    const {open} = await heardWith(voicesIn(), {played: true}), audio = open.audios.at(-1);
+    audio.to(41);
+    await open.settle(5);
+    if (!played) await press(open, '#listen-play', 5);
+    audio.fire('error');
+    await open.settle(20);
+    const now = open.audios.at(-1);
+    assert.notEqual(now, audio);
+    assert.match(now.src, /^https:/);
+    assert.deepEqual([now.paused, goingOn(open), speaks(open), readAt(open)], [!played, played, false, LONG_MARKS.marks[1].text]);
+    assert.doesNotMatch(say(open), /폰 목소리/);
+    if (!played) await press(open, '#listen-play', 10);
+    assert.deepEqual([now.paused, now.currentTime], [false, 40]);
+  }
+});
+
+test('the phone’s own voice is not silent either when the address of the Mac’s had run out and no other can be had', async () => {
+  const cloud = voicesIn(), {open} = await heardWith(cloud, {played: true, quick: true}), audio = open.audios.at(-1), real = Date.now;
+  audio.to(41);
+  await open.settle(5);
+  Object.assign(cloud, {wrong: /./, how: 'dies'});
+  try {
+    Date.now = () => real() + 4 * 3600e3;
+    audio.fire('error');
+    await until(open, () => speaks(open), 5);
+  } finally { Date.now = real; }
+  assert.deepEqual([speaks(open), goingOn(open)], [true, true]);
+  assert.match(say(open), /맥 음성을 받지 못해 폰 목소리로 읽습니다/);
+});
+
+test('a voice this phone will not play, or that stops of itself, does not leave silence behind it', async () => {
+  for (const how of ['not allowed', 'said to be at its end']) {
+    const {open} = await heardWith(voicesIn(), {quick: true}), {play} = Audio.prototype;
+    if (how === 'not allowed') Audio.prototype.play = function () { return Promise.reject(Object.assign(new Error('The request is not allowed'), {name: 'NotAllowedError'})); };
+    await press(open, '#listen-play', 5);
+    if (how !== 'not allowed') {
+      const audio = open.audios.at(-1);
+      Audio.prototype.play = function () { this.paused = false; queueMicrotask(() => { this.duration = 120; this.currentTime = 50; this.fire('ended'); }); return Promise.resolve(); };
+      audio.to(41); audio.duration = 120;
+      for (let i = 0; i < 3; i++) { audio.currentTime = 50; audio.fire('ended'); }
+    }
+    await until(open, () => speaks(open), 5);
+    assert.deepEqual([speaks(open), goingOn(open)], [true, true], how);
+    if (how !== 'not allowed') { assert.match(say(open), /맥 음성을 받지 못해 폰 목소리로 읽습니다/); continue; }
+    // There is nothing wrong with the voice, only it may not begin by itself. A finger on its name is what it takes.
+    assert.match(say(open), /‘맥 음성’을 누르면 그것으로 읽습니다/);
+    assert.deepEqual([voices(open), open.audios.length], [['맥 음성', '폰 음성*'], 1], 'nor is it tried again and again');
+    Audio.prototype.play = play;
+    [...open.document.querySelectorAll('#listen-saying button')][0].dispatchEvent(new open.window.Event('click'));
+    await open.settle(10);
+    assert.deepEqual([voices(open), plays(open), speaks(open)], [['맥 음성*', '폰 음성'], true, false]);
+  }
+});
+
+test('a voice paused before it has begun to sound is paused, and nothing has gone wrong with it', async () => {
+  const {open} = await heardWith(voicesIn(), {quick: true}), begun = [];
+  const {play, pause} = Audio.prototype;
+  Audio.prototype.play = function () { this.paused = false; return new Promise((_, no) => begun.push(no)); };
+  Audio.prototype.pause = function () { pause.call(this); for (const no of begun.splice(0)) no(Object.assign(new Error('The play() request was interrupted by a call to pause()'), {name: 'AbortError'})); };
+  await press(open, '#listen-play', 5);
+  await press(open, '#listen-play', 30);
+  assert.deepEqual([goingOn(open), speaks(open), plays(open), voices(open)], [false, false, false, ['맥 음성*', '폰 음성']]);
+  assert.match(on(open, 'listen-where').textContent, /^1 \/ 3/);
+  assert.doesNotMatch(say(open), /폰 목소리/);
+  Audio.prototype.play = play;
+  await press(open, '#listen-play', 10);
+  assert.deepEqual([goingOn(open), plays(open)], [true, true]);
+});
+
+/* For the reading, and for the watch over it, a second is fifty from here on: until it is told to be one again. */
+function fifty() {
+  const every = globalThis.setInterval, real = Date.now, began = real();
+  globalThis.setInterval = (fn, ms) => every(fn, ms / 50);
+  Date.now = () => began + (real() - began) * 50;
+  return () => { globalThis.setInterval = every; Date.now = real; };
+}
+const moment = ms => new Promise(go => setTimeout(go, ms));
+
+test('a voice that has run dry on its way here does not leave the car in silence, and in a pocket it is left to come back by itself', async () => {
+  let one = () => {};
+  try {
+    for (const hidden of [false, true]) {
+      one();
+      const cloud = voicesIn(), {open} = await heardWith(cloud, {quick: true}), seen = state => {
+        Object.defineProperty(open.document, 'visibilityState', {value: state, configurable: true});
+        open.document.dispatchEvent(new open.window.Event('visibilitychange'));
+      };
+      one = fifty();
+      await press(open, '#listen-play', 10);
+      const audio = open.audios.at(-1);
+      audio.to(41);
+      if (hidden) seen('hidden');
+      Object.assign(cloud, {wrong: /./, how: 'never', asked: []});
+      await moment(60);
+      assert.deepEqual([plays(open), speaks(open)], [true, false], 'a moment is nothing');
+      if (hidden) {
+        await moment(600);
+        assert.deepEqual([plays(open), speaks(open)], [true, false], 'the phone’s own could not be heard there');
+        seen('visible');
+      }
+      await until(open, () => speaks(open), 3);
+      assert.deepEqual([plays(open), speaks(open), goingOn(open)], [false, true, true], hidden ? 'come back to' : 'read on for');
+      assert.deepEqual(cloud.asked, [], 'and nothing more is waited for before that');
+      // Nor does what it was waiting for start anything any more.
+      audio.to(42); audio.fire('playing');
+      await open.settle(5);
+      assert.deepEqual([plays(open), speaks(open)], [false, true]);
+    }
+  } finally { one(); }
+});
+
+test('while a voice that has broken off is being had again, what is pressed is what becomes of it', async () => {
+  for (const by of ['the screen', 'the car', 'the page on a drive']) for (const presses of [1, 2]) {
+    const car = dashboard(), cloud = voicesIn(), how = `${by}, ${presses}`;
+    const {open} = await heardWith(cloud, {played: true, nav: car.nav, stored: {'np.drive': by === 'the page on a drive' ? '1' : '0'}}), audio = open.audios.at(-1);
+    audio.to(41);
+    await open.settle(5);
+    Object.assign(cloud, {wrong: /./, how: 'late'});
+    audio.fire('error');
+    await open.settle(5);
+    assert.match(on(open, 'listen-where').textContent, /맥 음성이 끊겨 다시 받는 중/, how);
+    assert.deepEqual([goingOn(open), car.says()[0]], [true, 'playing'], how);
+    for (let i = 0; i < presses; i++) {
+      if (by === 'the car') car.works[i ? 'play' : 'pause'](); else await press(open, by === 'the screen' ? '#listen-play' : '#listen .sent', 0);
+      await open.settle(3);
+      assert.deepEqual([goingOn(open), car.says()[0]], i ? [true, 'playing'] : [false, 'paused'], how);
+    }
+    cloud.wrong = null;
+    cloud.come();
+    await open.settle(30);
+    const now = open.audios.at(-1);
+    assert.notEqual(now, audio, how);
+    assert.deepEqual([now.paused, goingOn(open), speaks(open)], [presses === 1, presses === 2, false], how);
+  }
+  // The time to sleep comes just then: it sleeps.
+  {
+    const cloud = voicesIn(), {open, clock} = await heardWith(cloud, {played: true}), audio = open.audios.at(-1);
+    await sleepFor(open, '10');
+    audio.to(41);
+    Object.assign(cloud, {wrong: /./, how: 'late'});
+    audio.fire('error');
+    await open.settle(5);
+    clock.pass(600);
+    cloud.wrong = null;
+    cloud.come();
+    await until(open, () => open.audios.at(-1) !== audio, 5);
+    await open.settle(10);
+    assert.deepEqual([plays(open), speaks(open), goingOn(open)], [false, false, false]);
+  }
+  // Or the phone's own voice is chosen, and does not wait for the other to be here or not.
+  {
+    const cloud = voicesIn(), {open} = await heardWith(cloud, {played: true}), audio = open.audios.at(-1);
+    audio.to(41);
+    Object.assign(cloud, {wrong: /./, how: 'late'});
+    audio.fire('error');
+    await open.settle(5);
+    [...open.document.querySelectorAll('#listen-saying button')][1].dispatchEvent(new open.window.Event('click'));
+    await open.settle(5);
+    assert.deepEqual([plays(open), speaks(open), goingOn(open)], [false, true, true]);
+    cloud.wrong = null;
+    cloud.come();
+    await open.settle(30);
+    assert.deepEqual([plays(open), speaks(open), goingOn(open)], [false, true, true], 'it was asked for by hand');
+  }
+  // As when it ran dry, and what this phone had kept of it has been cleared away since.
+  const cloud = voicesIn(), idb = fakeIndexedDB(), {open} = await heardWith(cloud, {quick: true, idb}), one = fifty();
+  try {
+    await press(open, '#listen-play', 10);
+    const audio = open.audios.at(-1);
+    audio.to(41); audio.to(61);
+    await until(open, () => idb._stores.get('file_meta').has(VOICE), 3);
+    for (const name of ['files', 'file_meta']) idb._stores.get(name).clear();
+    Object.assign(cloud, {wrong: /./, how: 'never'});
+    await until(open, () => /다시 받는 중/.test(on(open, 'listen-where').textContent), 5);
+    await press(open, '#listen-play', 0);
+    await until(open, () => said(open).some(line => /Microbial decomposers/.test(line)), 5);
+    await open.settle(20);
+    assert.deepEqual([speaks(open), plays(open), goingOn(open)], [false, false, false]);
+  } finally { one(); }
+});
+
+test('the phone’s voices may come after the paper is open, and the place in the Mac’s is not moved by that', async () => {
+  const cloud = voicesIn(), own = [], told = [];
+  const open = await boot({server: train({hung: HUNG.slice(0, 1), dropbox: cloud}), stored: {...CONNECTED, ...PLACE}, voices: own});
+  open.speech.synth.addEventListener = (name, fn) => { if (name === 'voiceschanged') told.push(fn); };
+  await open.settle(20);
+  Object.assign(cloud, {wrong: /./, how: 'late'});
+  await take(open, 'AAA', {button: '.listen-start', rounds: 40});
+  assert.deepEqual([said(open).length > 1, voices(open), told.length], [true, [], 1], 'the phone’s own stands in for it');
+  own.push(...ONE_VOICE);
+  for (const fn of told) fn();
+  await open.settle(5);
+  assert.deepEqual(Object.keys(PLACE).map(key => open.storage.get(key)), Object.values(PLACE));
+  cloud.wrong = null;
+  cloud.come();
+  await until(open, () => voices(open).length, 5);
+  await press(open, '#listen-play', 10);
+  assert.deepEqual([plays(open), open.audios.at(-1).currentTime], [true, 40]);
+});
+
+test('for a paper whose words nobody has, the phone reads on in the words the Mac has read', async () => {
+  const cloud = voicesIn(), {open, clock} = await heardWith(cloud, {fulltext: null, played: true, quick: true});
+  assert.deepEqual(voices(open), ['맥 음성*'], 'there is nothing else to choose');
+  const audio = open.audios.at(-1);
+  audio.to(41);
+  await open.settle(5);
+  Object.assign(cloud, {wrong: /./, how: 'dies'});
+  audio.fire('error');
+  await until(open, () => speaks(open), 5);
+  assert.deepEqual(said(open), LONG_MARKS.marks.map(mark => mark.text));
+  assert.equal(readAt(open), LONG_MARKS.marks[1].text);
+  assert.equal(open.speech.queue[0].text, LONG_MARKS.marks[1].text);
+  cloud.wrong = null;
+  clock.pass(5);
+  await until(open, () => plays(open), 5);
+  assert.deepEqual([open.audios.at(-1).currentTime, speaks(open)], [40, false]);
+});
+
+test('a voice that cannot be played however often it is had is tried less and less often and not without end, and the phone’s own reads on', async () => {
+  const {open, clock} = await heardWith(voicesIn(), {played: true, quick: true});
+  Audio.prototype.play = function () { this.paused = false; queueMicrotask(() => this.fire('error')); return Promise.resolve(); };
+  open.audios.at(-1).fire('error');
+  const pauses = [];
+  for (let i = 0; i < 5; i++) {
+    await until(open, () => speaks(open) && Number.isFinite(clock.next()), 5);
+    assert.deepEqual([speaks(open), goingOn(open)], [true, true]);
+    pauses.push(clock.next());
+    const tried = open.audios.length;
+    clock.pass(clock.next());
+    await until(open, () => open.audios.length > tried, 5);
+  }
+  assert.deepEqual(pauses, [5, 15, 45, 120, 300]);
+  // It breaks into what is read no more after that. It is there for whoever wants to try it.
+  await until(open, () => speaks(open) && Number.isFinite(clock.next()), 5);
+  clock.pass(clock.next());
+  await until(open, () => voices(open).length, 5);
+  await open.settle(30);
+  assert.deepEqual([voices(open), speaks(open), clock.next()], [['맥 음성', '폰 음성*'], true, Infinity]);
+});
+
+/* Every voice made from here on, and what each says of itself until it is told otherwise: how much of it there is to play, and
+   whether it is still being loaded. */
+function voicesThat(signs) {
+  const made = [], Plain = globalThis.Audio;
+  globalThis.Audio = class extends Plain {
+    constructor(src) { super(src); Object.assign(this, signs, {begun: 0}); made.push(this); }
+    play() { this.begun++; return super.play(); }
+  };
+  return made;
+}
+const LOADS = {readyState: 0, networkState: 2}, IDLES = {readyState: 0, networkState: 1};
+/* The Mac's voice has broken off, the phone's own reads, and the Mac's can be had again from now on. */
+async function brokenOffAt(seconds, {has = [VOICE], ...options} = {}) {
+  const cloud = voicesIn({has}), {open, clock} = await heardWith(cloud, {played: true, quick: true, ...options}), audio = open.audios.at(-1);
+  audio.to(seconds);
+  Object.assign(cloud, {wrong: /./, how: 'dies'});
+  audio.fire('error');
+  await until(open, () => speaks(open) && Number.isFinite(clock.next()), 5);
+  cloud.wrong = null;
+  return {open, clock};
+}
+
+test('a voice that is here again but cannot be played does not break into what the phone’s own reads, and one that never says so does it once', async () => {
+  for (const how of ['says that it cannot', 'says nothing']) {
+    const {open, clock} = await brokenOffAt(41), had = voicesThat(LOADS), pauses = [], one = fifty(), silent = how === 'says nothing';
+    const {createObjectURL, revokeObjectURL} = URL, held = {now: 0};
+    Object.assign(URL, {createObjectURL: blob => { held.now++; return createObjectURL(blob); }, revokeObjectURL: url => { held.now--; revokeObjectURL(url); }});
+    try {
+      for (let i = 0; i < 5; i++) {
+        pauses.push(clock.next());
+        clock.pass(clock.next());
+        await until(open, () => had.length > i, 5);
+        await open.settle(5);
+        assert.deepEqual([had.length, had[i].begun, speaks(open), goingOn(open), voices(open)], [i + 1, 0, true, true, []], how);
+        if (silent) clock.pass(clock.next());                                       // which is as long as it is given
+        else Object.assign(had[i], {error: {code: 4}, networkState: 3}).fire('error');
+        if (silent && !i) {
+          await until(open, () => had[0].begun, 5);
+          assert.deepEqual([plays(open), speaks(open)], [true, false], 'it may be one that loads when it is played');
+          await until(open, () => speaks(open), 5);                                  // it is not: it has run dry
+        }
+        await open.settle(5);
+        await until(open, () => Number.isFinite(clock.next()), 5);
+        assert.deepEqual([had[i].begun > 0, plays(open), speaks(open), goingOn(open), held.now], [silent && !i, false, true, true, 0], how);
+        assert.match(warned(open), NOT_YET);
+      }
+      assert.deepEqual(pauses, [5, 15, 45, 120, 300], how);
+      // After that it is there for whoever wants to try it.
+      clock.pass(clock.next());
+      await until(open, () => voices(open).length, 5);
+      assert.deepEqual([voices(open), speaks(open), had.at(-1).begun, clock.next()], [['맥 음성', '폰 음성*'], true, 0, Infinity], how);
+    } finally { one(); }
+  }
+});
+
+test('a voice that is here again takes over as soon as it can be played, however long that takes, and at once where it loads only when it is', async () => {
+  for (const how of ['slow', 'loads when played', 'left', 'the phone’s own is paused']) {
+    const {open, clock} = await brokenOffAt(41, {papers: ITEMS, has: [VOICE, '/논문 음성/PET depolymerase landscape.m4b']});
+    const had = voicesThat(how === 'loads when played' ? IDLES : LOADS), paused = /paused/.test(how);
+    if (paused) await press(open, '#listen-play', 5);
+    clock.pass(5);
+    await until(open, () => had.length, 5);
+    await open.settle(5);
+    const [voice] = had, comes = async () => { voice.readyState = 1; voice.fire('loadedmetadata'); await open.settle(10); };
+    if (how !== 'loads when played') {
+      assert.deepEqual([speaks(open), goingOn(open), voice.begun, voices(open)], [true, !paused, 0, []], how);      // paused, it keeps what it was to say
+      // Nor is another one begun beside it when there may be a signal again.
+      open.window.dispatchEvent(new open.window.Event('online'));
+      await open.settle(10);
+      assert.equal(had.length, 1, how);
+    }
+    if (how === 'left') {
+      await putBack(open, 'listen');
+      await press(open, '#list .row[data-key="BBB"]', 10);
+      await press(open, '#detail .listen-start', 10);
+      await until(open, () => voices(open).length, 5);
+      await press(open, '#listen-play', 5);
+      await comes();
+      assert.deepEqual([had.length, voice.begun, had[1].paused, speaks(open)], [2, 0, false, false], 'the other paper is read, in its own voice');
+      assert.match(on(open, 'listen-title').textContent, /PET depolymerase/);
+      continue;
+    }
+    if (how !== 'loads when played') await comes();
+    assert.deepEqual([speaks(open), voice.begun > 0, voices(open), had.length], [false, !paused, ['맥 음성*', '폰 음성'], 1], how);
+    if (!paused) assert.equal(readAt(open), LONG_MARKS.marks[1].text, how);
+  }
+});
+
+test('a voice that broke off starts nothing on the paper gone on to meanwhile, and does not take the place of its own', async () => {
+  for (const its of [[], ['/논문 음성/PET depolymerase landscape.m4b']]) {
+    const cloud = voicesIn({has: [VOICE, ...its]}), {open} = await heardWith(cloud, {papers: ITEMS, played: true, quick: true}), audio = open.audios.at(-1);
+    audio.to(41);
+    await open.settle(5);
+    Object.assign(cloud, {wrong: /./, how: 'late'});
+    audio.fire('error');
+    await open.settle(5);
+    cloud.wrong = null;
+    await putBack(open, 'listen');
+    await press(open, '#list .row[data-key="BBB"]', 10);
+    await press(open, '#detail .listen-start', 10);
+    await until(open, () => (its.length ? voices(open).length : on(open, 'listen').querySelector('.card') || said(open).length), 5);
+    if (its.length) await press(open, '#listen-play', 5);
+    const mine = open.audios.at(-1);
+    cloud.come();
+    await open.settle(30);
+    assert.deepEqual([plays(open), speaks(open), open.audios.at(-1) === mine], [!!its.length, false, true]);
+    if (its.length) assert.deepEqual(voices(open), ['맥 음성*']);
+    assert.match(on(open, 'listen-title').textContent, /PET depolymerase/);
+    assert.doesNotMatch(say(open), /폰 목소리/);
+  }
+});
+
+
+/* What keeps the screen on, and what of it has not been let go of. `slow`: it is had only when the test says so. `low`: the phone takes it
+   back as soon as it is had. */
+function screenLock({slow = false} = {}) {
+  const lock = {asked: 0, low: false, out: new Set(), wait: [], come: () => { for (const go of lock.wait.splice(0)) go(); }};
+  lock.nav = {wakeLock: {request: async () => {
+    if (++lock.asked > 999) throw new Error('asked for without end');
+    if (slow) await new Promise(go => lock.wait.push(go));
+    if (lock.low) return {released: true, release: async () => {}};
+    const one = {released: false, release: async () => { one.released = true; lock.out.delete(one); }};
+    lock.out.add(one);
+    return one;
+  }}};
+  return lock;
+}
+
+test('the screen is kept on while a paper is read, in either voice, and may go off again after', async () => {
+  for (const mac of [true, false]) for (const slow of [false, true]) {
+    const lock = screenLock({slow}), cloud = voicesIn({has: mac ? [VOICE] : []});
+    const open = await boot({server: train({hung: HUNG.slice(0, 1), dropbox: cloud}), stored: CONNECTED, nav: lock.nav});
+    await open.settle(20);
+    await press(open, '#list .row[data-key="AAA"]', 20);
+    await press(open, '#detail .listen-start', 40);
+    await press(open, '#listen-play', 5);
+    if (mac) open.audios.at(-1).to(41); else open.speech.start();
+    await open.settle(5);
+    const say = `${mac ? 'the Mac’s' : 'the phone’s'}, ${slow ? 'had late' : 'had at once'}`;
+    if (slow) lock.come();
+    await open.settle(5);
+    assert.equal(lock.out.size, 1, `${say}: one is enough`);
+    await press(open, '#listen-play', 5);
+    assert.equal(lock.out.size, 0, `${say}: paused`);
+    await press(open, '#listen-play', 5);
+    if (!mac) open.speech.start();
+    // Stopped before it was had: then it is not wanted any more.
+    await press(open, '#listen-play', 5);
+    lock.come();
+    await open.settle(5);
+    assert.equal(lock.out.size, 0, `${say}: paused at once`);
+    await press(open, '#listen-play', 5);
+    lock.come();
+    await open.settle(5);
+    assert.equal(lock.out.size, 1, say);
+    // The phone takes it back when the app is put away, and it is asked for again.
+    for (const one of lock.out) { one.released = true; lock.out.delete(one); }
+    open.document.dispatchEvent(new open.window.Event('visibilitychange'));
+    await open.settle(5);
+    lock.come();
+    await open.settle(5);
+    assert.equal(lock.out.size, 1, `${say}: come back to`);
+    await putBack(open, 'listen');
+    assert.equal(lock.out.size, 0, `${say}: closed`);
+  }
+  // A phone that is low lets nobody have it: it is asked for now and then, and had when it can be.
+  const lock = screenLock(), open = await boot({server: train({hung: HUNG.slice(0, 1), dropbox: voicesIn({has: []})}), stored: CONNECTED, nav: lock.nav});
+  lock.low = true;
+  await open.settle(20);
+  await take(open, 'AAA', {button: '.listen-start'});
+  await press(open, '#listen-play', 5);
+  open.speech.start();
+  await open.settle(20);
+  assert.ok(lock.asked && lock.asked < 10, `${lock.asked} times`);
+  lock.low = false;
+  open.speech.step();
+  open.speech.start();
+  await open.settle(5);
+  assert.equal(lock.out.size, 1);
+});
+
+/* A drive through a library of these, in the order of the list: 'words' has some to be read, 'bare' has no file at all, 'unread' one that
+   Zotero has not indexed, 'stamped' a scan of which it has only the line that is on every page, and the words of 'far' cannot be had until the
+   road is `near` them (`how`: they die on their way, are late, or are refused). On a drive it is `driving`; without it there is somebody there.
+   `cloud` is where the Mac's voices are. */
+async function onTheRoad(kinds, {how = 'dies', driving = true, stored = {}, nav = {}, cloud = null} = {}) {
+  const papers = kinds.map((_, i) => ({key: `R${i}`, version: i + 1, data: {key: `R${i}`, version: i + 1, itemType: 'journalArticle', title: `Paper number ${i}`,
+    date: '2026', creators: [], publicationTitle: 'Nature', tags: [], collections: [], extra: '', dateModified: new Date(Date.UTC(2026, 9, 28) - i * 864e5).toISOString()}}));
+  const kindOf = key => kinds[Number(key.slice(1))], signal = {on: true};
+  const filesOf = key => (kindOf(key) === 'bare' ? [] : [{...STORED_CHILD[0], key: `PDF${key}`, data: {...STORED_CHILD[0].data, key: `PDF${key}`, parentItem: key}}]);
+  const zotero = fakeServer({items: papers.flatMap(paper => [paper, ...filesOf(paper.key)]), signal, children: filesOf});
+  const road = {signal, near: false, asked: [], waits: [], come() { road.near = true; for (const go of road.waits.splice(0)) go(); }};
+  const server = {sent: zotero.sent, fetchImpl: async (input, init = {}) => {
+    const url = String(typeof input === 'string' ? input : input.url), [, key] = /\/items\/PDF(R\d+)\/fulltext/.exec(url) || [];
+    if (cloud && /dropboxapi\.com/.test(url)) return cloud.handle(url, init);
+    if (!key || !signal.on) return zotero.fetchImpl(input, init);
+    road.asked.push(key);
+    if (kindOf(key) === 'unread') return lost();
+    if (kindOf(key) === 'stamped') return new Response(JSON.stringify({content: Array(9).fill('Downloaded from https://example.org by guest on 1 January 2020').join('\n\f')}));
+    if (kindOf(key) === 'far' && !road.near) {
+      if (how === 'dies') throw new TypeError('Load failed');
+      if (how === 'refused') return new Response('', {status: 403});
+      await new Promise(go => road.waits.push(go));
+    }
+    return new Response(JSON.stringify({content: `Introduction\n\nThe words of ${key} begin here, and there are some of them.\n\nResults\n\nWhat came of ${key} is told at the end of it.`}));
+  }};
+  const open = await boot({server, nav, stored: {'np.user': CONNECTED['np.user'], 'np.key': CONNECTED['np.key'], ...(cloud ? CONNECTED : {}), 'np.chain': '1', 'np.drive': driving ? '1' : '0', ...stored}});
+  const clock = skipping({quick: true});
+  await open.settle(20);
+  await take(open, 'R0', {button: '.listen-start'});
+  await press(open, '#listen-play', 5);
+  open.speech.start();
+  await open.settle(5);
+  /* To the last word of the paper that is read, and past it. */
+  const ends = async () => {
+    const now = on(open, 'listen-title').textContent;
+    for (let i = 0; i < 20 && speaks(open) && on(open, 'listen-title').textContent === now; i++) { open.speech.step(); await open.settle(3); }
+  };
+  return {open, road, clock, ends, reads: () => (speaks(open) ? on(open, 'listen-title').textContent : ''), sees: () => on(open, 'listen').querySelector('.card')?.textContent || ''};
+}
+
+const onCard = open => [...open.document.querySelectorAll('#listen .card button')].map(button => button.textContent);
+
+test('on a drive a paper with nothing to read is passed over, and how many were is said', async () => {
+  for (const by of ['the end of the paper', 'a press']) {
+    const {open, ends, reads} = await onTheRoad(['words', 'bare', 'unread', 'words', 'words']);
+    if (by === 'a press') await press(open, '#listen-skip-paper', 10); else await ends();
+    await until(open, reads, 5);
+    assert.equal(reads(), 'Paper number 3', by);
+    assert.equal(say(open), '읽을 본문이 없는 논문 2편을 건너뛰었습니다');
+    assert.match(open.speech.queue[0].text, /^읽을 본문이 없는 논문 2편을 건너뛰었습니다\. 다음 논문\. Paper number 3\. Introduction\. The words of R3/, 'and to whoever has no eyes for it');
+    // Counted anew from there.
+    open.speech.start(); await open.settle(3);
+    await ends();
+    await until(open, reads, 5);
+    assert.equal(reads(), 'Paper number 4');
+    assert.match(open.speech.queue[0].text, /^다음 논문\. Paper number 4\. /);
+    assert.doesNotMatch(say(open), /건너뛰/);
+  }
+});
+
+test('a scan of which there is only the line on every page has nothing to read either', async () => {
+  const {open, ends, reads} = await onTheRoad(['words', 'stamped', 'words']);
+  await ends();
+  await until(open, reads, 5);
+  assert.equal(reads(), 'Paper number 2');
+  assert.equal(say(open), '읽을 본문이 없는 논문 1편을 건너뛰었습니다');
+  // Opened by hand, that is what is said of it, and not a screen with nothing on it.
+  await putBack(open, 'listen');
+  await take(open, 'R1', {button: '.listen-start'});
+  assert.match(on(open, 'listen').querySelector('.card').textContent, /읽을 본문이 없습니다/);
+});
+
+test('where somebody is there, and at the end of the list, a paper with nothing to read is where it stops', async () => {
+  {
+    const {open, ends, sees} = await onTheRoad(['words', 'bare', 'words'], {driving: false});
+    await ends();
+    await until(open, sees, 5);
+    await open.settle(30);
+    assert.deepEqual([speaks(open), on(open, 'listen-title').textContent], [false, 'Paper number 1']);
+    assert.match(sees(), /읽을 본문이 없습니다/);
+    assert.doesNotMatch(sees(), /받는 대로/);
+    // It can be gone on from. Opened by hand it is one paper like any other, with nothing to go on from.
+    assert.deepEqual(onCard(open), ['다시 시도', '다음 논문']);
+    await press(open, '#listen .card button:last-child', 10);
+    await until(open, () => on(open, 'listen-title').textContent === 'Paper number 2' && speaks(open), 5);
+    assert.equal(speaks(open), true);
+    await putBack(open, 'listen');
+    await take(open, 'R1', {button: '.listen-start'});
+    assert.deepEqual(onCard(open), ['다시 시도']);
+  }
+  const {open, ends, sees} = await onTheRoad(['words', 'bare', 'unread']);
+  await ends();
+  await until(open, () => /목록이 끝났습니다/.test(say(open)), 5);
+  assert.equal(say(open), '읽을 본문이 없는 논문 2편을 건너뛰고 목록이 끝났습니다');
+  assert.equal(speaks(open), false);
+  assert.match(sees(), /읽을 본문이 없습니다/);
+  assert.deepEqual(onCard(open), ['다시 시도'], 'there is none after it');
+});
+
+test('papers with nothing to read are not passed over without end', async () => {
+  for (const looked of [false, true]) {
+    const {open, road, ends, sees} = await onTheRoad(['words', ...Array(14).fill('unread'), 'words']);
+    if (looked) {
+      open.speech.step(); await open.settle(5); open.speech.start();
+      await until(open, () => road.asked.includes('R9'), 5);
+      await open.settle(20);
+    }
+    await ends();
+    await until(open, () => /이어져 멈췄습니다/.test(say(open)), 8);
+    assert.equal(say(open), '읽을 본문이 없는 논문이 10편 이어져 멈췄습니다');
+    assert.equal(on(open, 'listen-title').textContent, 'Paper number 10');
+    await open.settle(60);
+    assert.ok(!road.asked.includes('R11'), 'nor is it gone on with behind it');
+    assert.equal(speaks(open), false);
+    assert.match(sees(), /읽을 본문이 없습니다/);
+  }
+});
+
+test('a paper whose words cannot be had for the moment is not passed over: it is read as soon as they are here, though nobody presses anything', async () => {
+  for (const how of ['dies', 'late', 'refused']) for (const back of ['by itself', 'online']) for (const driving of [true, false]) {
+    if (how === 'refused' && back === 'online') continue;       // that is not for want of a signal
+    const lock = screenLock(), say = `${how}, ${back}, ${driving ? 'driving' : 'not driving'}`;
+    const {open, road, clock, ends, reads, sees} = await onTheRoad(['words', 'far', 'words'], {how, driving, nav: lock.nav});
+    await ends();
+    if (how === 'late') { await open.settle(20); clock.pass(20); }
+    await until(open, sees, 5);
+    assert.match(sees(), /받는 대로 이어서 읽습니다/, say);
+    assert.deepEqual([speaks(open), on(open, 'listen-title').textContent], [false, 'Paper number 1'], say);
+    assert.equal(lock.out.size, driving ? 1 : 0, `${say}: a phone asleep asks nothing`);
+    // Asked again and again without an answer, it is still that one.
+    clock.pass(5);
+    await until(open, sees, 5);
+    await open.settle(10);
+    assert.equal(on(open, 'listen-title').textContent, 'Paper number 1', say);
+    if (how === 'late') { road.near = true; } else road.come();
+    if (back === 'online') open.window.dispatchEvent(new open.window.Event('online'));
+    else clock.pass(20);
+    await until(open, reads, 5);
+    assert.equal(reads(), 'Paper number 1', say);
+    assert.match(open.speech.queue[0].text, /^다음 논문\. Paper number 1\. /, say);
+  }
+});
+
+test('the time to sleep, and leaving, end a drive that is waiting for its next paper', async () => {
+  for (const what of ['asleep', 'left', 'another by hand', 'another on top of it']) {
+    const {open, road, clock, ends, reads, sees} = await onTheRoad(['words', 'far', 'words']);
+    if (what === 'asleep' || what === 'another on top of it') await sleepFor(open, '10');
+    await ends();
+    await until(open, sees, 5);
+    if (what === 'asleep') { clock.pass(600); await open.settle(5); assert.match(say(open), /잠들기 시간이 되어 멈췄습니다/); }
+    else if (what !== 'another on top of it') await putBack(open, 'listen');
+    road.come();
+    const asked = road.asked.length;
+    if (/^another/.test(what)) {
+      await take(open, 'R2', {button: '.listen-start'});
+      assert.deepEqual([on(open, 'listen-title').textContent, sleepShown(open)], ['Paper number 2', ['0']], 'and it was not for this one that the time was set');
+    }
+    clock.pass(300);
+    open.window.dispatchEvent(new open.window.Event('online'));
+    await open.settle(40);
+    assert.equal(reads(), '', what);
+    if (/^another/.test(what)) assert.equal(on(open, 'listen-title').textContent, 'Paper number 2', what);
+    if (what === 'left') assert.equal(road.asked.length, asked, 'nor is it asked for any more');
+    if (what === 'asleep') assert.ok(said(open).length, 'it is there, and not put on');
+  }
+});
+
+test('what is ahead of a drive is looked at past the papers with nothing to read, so that a tunnel at the end of this one is none', async () => {
+  const {open, road, ends, reads} = await onTheRoad(['words', 'bare', 'unread', 'words', 'words']);
+  open.speech.step(); await open.settle(5); open.speech.start();         // the last sentence of the first has begun
+  await until(open, () => road.asked.includes('R3'), 5);
+  assert.ok(road.asked.includes('R3') && !road.asked.includes('R4'), 'as far as the next that can be read');
+  await open.settle(20);
+  road.signal.on = false;
+  await ends();
+  await until(open, reads, 5);
+  assert.equal(reads(), 'Paper number 3');
+  assert.match(say(open), /2편을 건너뛰었습니다/);
+});
+
+test('while the next paper is on its way a press does not go past it, and one that cannot be had is gone past by a press', async () => {
+  {
+    const {open, road, reads} = await onTheRoad(['words', 'far', 'words'], {how: 'late'});
+    await press(open, '#listen-skip-paper', 3);
+    await press(open, '#listen-skip-paper', 3);
+    await press(open, '#listen-body', 3);
+    assert.equal(on(open, 'listen-title').textContent, 'Paper number 1');
+    road.come();
+    await until(open, reads, 5);
+    assert.equal(reads(), 'Paper number 1');
+  }
+  const {open, sees, reads, clock} = await onTheRoad(['words', 'far', 'words']);
+  await press(open, '#listen-skip-paper', 10);
+  await until(open, sees, 5);
+  assert.deepEqual(onCard(open), ['다시 시도', '다음 논문']);
+  await press(open, '#listen .card button:last-child', 10);
+  await until(open, reads, 5);
+  assert.equal(reads(), 'Paper number 2');
+  clock.pass(300);
+  await open.settle(20);
+  assert.equal(reads(), 'Paper number 2', 'and that is where it stays');
+});
+
+test('an opening that fails by some fault of its own does not bar the way to the next press', async () => {
+  const {open, reads} = await onTheRoad(['words', 'words', 'words']), {setItem} = localStorage;
+  localStorage.setItem = (key, value) => { if (key === 'np.last' && value === 'R1') throw new Error('full'); return setItem(key, value); };
+  await press(open, '#listen-skip-paper', 10);
+  localStorage.setItem = setItem;
+  await press(open, '#listen-skip-paper', 10);
+  await until(open, reads, 5);
+  assert.notEqual(reads(), '');
+  assert.notEqual(on(open, 'listen-title').textContent, 'Paper number 0');
+});
+
+test('on a drive a paper that only the Mac has read is no paper with nothing to read', async () => {
+  for (const looked of [false, true]) {
+    const cloud = voicesIn({has: ['/논문 음성/Paper number 2.m4b']}), {open, road, ends} = await onTheRoad(['words', 'bare', 'unread', 'words'], {cloud});
+    if (looked) {
+      open.speech.step(); await open.settle(5); open.speech.start();
+      await until(open, () => road.asked.includes('R2'), 5);
+      await open.settle(20);
+      assert.ok(!road.asked.includes('R3'), 'nor is anything beyond it had before its time');
+    }
+    await ends();
+    await until(open, () => plays(open), 5);
+    assert.deepEqual([on(open, 'listen-title').textContent, plays(open), speaks(open), voices(open)], ['Paper number 2', true, false, ['맥 음성*']], looked ? 'looked at before' : '');
+    assert.match(say(open), /1편을 건너뛰었습니다/);
+  }
+  // Its voice is on the list and cannot be had for the moment: it is waited for as words are.
+  const cloud = voicesIn({has: ['/논문 음성/Paper number 1.m4b'], wrong: /temporary_link|Paper number 1/}), {open, clock, ends, sees} = await onTheRoad(['words', 'unread', 'words'], {cloud});
+  await ends();
+  await until(open, sees, 5);
+  assert.match(sees(), /맥 음성은 있지만 아직 받지 못했습니다.*받는 대로 이어서 읽습니다/);
+  assert.deepEqual([on(open, 'listen-title').textContent, speaks(open)], ['Paper number 1', false]);
+  clock.pass(5);
+  await open.settle(40);
+  assert.equal(on(open, 'listen-title').textContent, 'Paper number 1');
+  cloud.wrong = null;
+  clock.pass(20);
+  await until(open, () => plays(open), 5);
+  assert.deepEqual([on(open, 'listen-title').textContent, plays(open), speaks(open)], ['Paper number 1', true, false]);
+});
+
+const sleepFor = async (open, value) => {
+  const sleep = on(open, 'listen-sleep');
+  Object.defineProperty(sleep, 'value', {value, configurable: true});
+  for (const option of sleep.querySelectorAll('option')) option.selected = option.value === value;
+  sleep.dispatchEvent(new open.window.Event('change'));
+  await open.settle(5);
+};
+const sleepShown = open => [...on(open, 'listen-sleep').querySelectorAll('option')].filter(option => option.selected).map(option => option.value);
+
+test('the time to sleep goes with the listener from one paper to the next, and is over when it has come', async () => {
+  for (const when of ['on the next paper', 'on the way to it']) {
+    const {open, road, clock, ends, reads} = await onTheRoad(['words', when === 'on the way to it' ? 'far' : 'words', 'words'], {how: 'late', driving: false});
+    await sleepFor(open, '20');
+    await ends();
+    if (when === 'on the next paper') {
+      await until(open, reads, 5);
+      assert.equal(reads(), 'Paper number 1');
+      open.speech.start(); await open.settle(3);
+      assert.match(on(open, 'listen-left').textContent, /^잠들기 \d+분$/);
+      assert.deepEqual(sleepShown(open), ['20']);
+    }
+    clock.pass(1200);
+    await open.settle(5);
+    assert.match(say(open), /잠들기 시간이 되어 멈췄습니다/, when);
+    if (when === 'on the way to it') { road.come(); await until(open, () => said(open).length, 5); await open.settle(10); }
+    assert.equal(goingOn(open), false, when);
+    assert.deepEqual(sleepShown(open), ['0'], 'and it can be set again');
+    assert.doesNotMatch(on(open, 'listen-left').textContent, /잠들기/);
+  }
+  // Closed, it is over as well: the next paper that is put on by hand has none.
+  const {open, clock} = await onTheRoad(['words', 'words']);
+  await sleepFor(open, '20');
+  await putBack(open, 'listen');
+  await take(open, 'R1', {button: '.listen-start'});
+  await press(open, '#listen-play', 5);
+  clock.pass(1200);
+  await open.settle(5);
+  assert.deepEqual([goingOn(open), sleepShown(open)], [true, ['0']]);
+});
+
+test('“to the end of this part” is not read past at the end of a paper either', async () => {
+  const {open, ends} = await onTheRoad(['words', 'words'], {driving: false});
+  open.speech.step(); await open.settle(5); open.speech.start(); await open.settle(5);
+  assert.equal(readAt(open), 'What came of R0 is told at the end of it.');
+  await sleepFor(open, 'section');
+  assert.match(say(open), /Results이\(가\) 끝나면 멈춥니다/);
+  await ends();
+  await open.settle(30);
+  assert.deepEqual([speaks(open), on(open, 'listen-title').textContent, sleepShown(open)], [false, 'Paper number 0', ['0']]);
+  assert.equal(say(open), '구간이 끝나 멈췄습니다');
+  // Gone on to the next by hand, it is the part that is read there.
+  const next = await onTheRoad(['words', 'words'], {driving: true});
+  await sleepFor(next.open, 'section');
+  await press(next.open, '#listen-skip-paper', 10);
+  await until(next.open, next.reads, 5);
+  next.open.speech.start(); await next.open.settle(5);
+  assert.equal(next.reads(), 'Paper number 1');
+  assert.deepEqual([on(next.open, 'listen-left').textContent, sleepShown(next.open)], ['Introduction까지', ['section']]);
+  next.open.speech.finish(); next.open.speech.start(); await next.open.settle(5);
+  assert.equal(goingOn(next.open), false);
+  assert.equal(say(next.open), '구간이 끝나 멈췄습니다');
+});
+
+const MB = 1024 * 1024;
+/* A voice of so many megabytes in the cloud, handed over one at a time as the phone takes them: its first megabyte is all ones, the next all
+   twos. `most` is how much of it the phone has had in its hands at once, given to it and not put away. After so many it `stops`: it dies, or
+   hangs until it may go on (`go`). */
+function bigVoice(size, idb, options = {}) {
+  const inner = bakedDropbox({marks: LONG_MARKS, ...options}), here = () => piecesOf(idb).reduce((sum, row) => sum + row.bytes.byteLength, 0);
+  const big = {paths: inner.paths, most: 0, asked: 0, handed: 0, stops: Infinity, how: 'dies', go: () => {}, handle: async (url, init = {}) => {
+    const arg = init.headers && init.headers['Dropbox-API-Arg'];
+    if (!arg || JSON.parse(arg).path !== VOICE) return inner.handle(url, init);
+    let given = 0;
+    big.asked++;
+    const before = here();
+    return new Response(new ReadableStream({pull: async to => {
+      big.most = Math.max(big.most, given * MB - (here() - before));
+      if (given === big.stops && big.how === 'dies') { to.error(new TypeError('Load failed')); return; }
+      if (given === big.stops) await new Promise(go => { big.go = go; });
+      if (given === size) to.close(); else { big.handed++; to.enqueue(new Uint8Array(MB).fill(++given)); }
+    }}, {highWaterMark: 0}));
+  }};
+  return big;
+}
+const piecesOf = idb => [...(idb._stores.get('files') || new Map()).values()].filter(row => row.bytes && row.key.startsWith(VOICE));
+const isKept = (idb, key = VOICE) => idb._stores.get('file_meta').has(key);
+/* That voice listened to for so long that it is put away. */
+async function longVoice(size, {idb = fakeIndexedDB(), seconds = 61, links = true, ...how} = {}) {
+  const big = Object.assign(bigVoice(size, idb, {links}), how), server = train({hung: HUNG.slice(0, 1), dropbox: big});
+  const open = await boot({server, stored: CONNECTED, idb});
+  await open.settle(20);
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  await press(open, '#detail .listen-start', 40);
+  if (!links) await until(open, () => voices(open).length, 8);
+  await press(open, '#listen-play', 10);
+  const audio = open.audios.at(-1);
+  audio.to(41); audio.to(seconds);
+  return {open, idb, big, server, audio};
+}
+/* What the audio element was given to play, down to the first byte of every megabyte. */
+const watchBlobs = () => { const made = []; URL.createObjectURL = blob => { made.push(blob); return 'blob:baked'; }; return made; };
+const flat = part => (part.parts ? part.parts.flatMap(flat) : [new Uint8Array(part.buffer || part)]);
+const inside = blob => { const bytes = flat(blob); return [bytes.reduce((sum, one) => sum + one.byteLength, 0) / MB, bytes.flatMap(one => [...one].filter((_, i) => i % MB === 0))]; };
+const upTo = n => Array.from({length: n}, (_, i) => i + 1);
+
+test('a long voice is put away as it comes, and no more than a piece of it is ever in hand', async () => {
+  const {open, idb, big, server} = await longVoice(11);
+  await until(open, () => isKept(idb), 10);
+  assert.ok(isKept(idb));
+  assert.ok(big.most <= 4 * MB, `${big.most / MB} MB at once`);
+  assert.ok(piecesOf(idb).every(row => row.bytes.byteLength <= 4 * MB));
+  assert.equal(idb._stores.get('file_meta').get(VOICE).size, 11 * MB, 'it takes the room that it takes');
+  // It is the whole voice, from its beginning to its end, with no signal.
+  server.signal.on = false;
+  const next = await again(open, server), made = watchBlobs();
+  await press(next, '#detail .listen-start', 30);
+  assert.deepEqual(voices(next), ['맥 음성*', '폰 음성']);
+  await press(next, '#listen-play', 10);
+  assert.equal(next.audios.at(-1).src, 'blob:baked');
+  assert.equal(next.audios.at(-1).paused, false);
+  assert.deepEqual(inside(made.at(-1)), [11, upTo(11)]);
+});
+
+test('a voice that comes no further than half way is not taken for one, and leaves nothing behind it', async () => {
+  const whole = async (open, idb, big) => {
+    big.stops = Infinity;
+    open.audios.at(-1).to(41); open.audios.at(-1).to(61);
+    await until(open, () => isKept(idb), 10);
+    assert.deepEqual([isKept(idb), piecesOf(idb).reduce((sum, row) => sum + row.bytes.byteLength, 0) / MB], [true, 11], 'and that is all there is of it');
+  };
+  // The signal dies on the way.
+  {
+    const {open, idb, big, server, audio} = await longVoice(11, {stops: 9});
+    await until(open, () => big.asked && !piecesOf(idb).length, 10);
+    await open.settle(20);
+    assert.deepEqual([isKept(idb), piecesOf(idb).length, audio.paused], [false, 0, false], 'the voice is played on as it was');
+    const next = await again(open, server);
+    await press(next, '#detail .listen-start', 40);
+    await press(next, '#listen-play', 10);
+    assert.match(next.audios.at(-1).src, /^https:/);
+    await whole(next, idb, big);
+  }
+  // The app is closed on it.
+  {
+    const {open, idb, big, server} = await longVoice(11, {stops: 9, how: 'hangs'});
+    await until(open, () => piecesOf(idb).length === 2, 10);
+    const next = await again(open, server);
+    await press(next, '#detail .listen-start', 40);
+    assert.deepEqual([voices(next), isKept(idb)], [['맥 음성*', '폰 음성'], false]);
+    await press(next, '#listen-play', 10);
+    await whole(next, idb, big);
+  }
+});
+
+test('a voice that hangs on its way is given up after a while, and brought here the next time', async () => {
+  const {open, idb, big} = await longVoice(11, {stops: 6, how: 'hangs', seconds: 45}), every = globalThis.setInterval;
+  // What is looked at every ten seconds is looked at a hundred times as often.
+  globalThis.setInterval = (fn, ms) => every(fn, ms >= 10_000 ? ms / 100 : ms);
+  const hear = () => { open.audios.at(-1).to(41); open.audios.at(-1).to(61); };
+  hear();
+  await until(open, () => piecesOf(idb).length, 5);
+  assert.equal(piecesOf(idb).length, 1);
+  await until(open, () => !piecesOf(idb).length, 5);
+  assert.deepEqual([piecesOf(idb).length, isKept(idb), open.audios.at(-1).paused], [0, false, false], 'half of it takes no room, and it is played on');
+  big.stops = Infinity;
+  const old = big.go;
+  await putBack(open, 'listen');
+  await take(open, 'AAA', {button: '.listen-start', rounds: 40});
+  await press(open, '#listen-play', 10);
+  hear();
+  old();                                       // the one that was given up comes to life again: it is wanted no more
+  await until(open, () => isKept(idb), 5);
+  await open.settle(20);
+  assert.deepEqual([isKept(idb), piecesOf(idb).reduce((sum, row) => sum + row.bytes.byteLength, 0) / MB, big.asked], [true, 11, 2]);
+  assert.equal(big.handed, 6 + 1 + 11);
+});
+
+test('a phone that has no more room does not keep half a voice, and plays it on', async () => {
+  const {open, idb, big, audio} = await longVoice(11, {stops: 6, how: 'hangs'});
+  await until(open, () => piecesOf(idb).length === 1, 10);
+  idb.full = true;
+  big.go();
+  await until(open, () => !piecesOf(idb).length, 10);
+  await open.settle(10);
+  assert.deepEqual([isKept(idb), piecesOf(idb).length, audio.paused, big.asked], [false, 0, false, 1]);
+});
+
+test('a voice whose beginning is cleared away while the rest of it comes in is not said to be here', async () => {
+  const {open, idb, big, audio} = await longVoice(11, {stops: 6, how: 'hangs'});
+  await until(open, () => piecesOf(idb).length === 1, 10);
+  for (const name of ['files', 'file_meta']) idb._stores.get(name).clear();
+  big.go();
+  await until(open, () => big.handed === 11, 10);
+  await open.settle(20);
+  assert.deepEqual([isKept(idb), piecesOf(idb).length, audio.paused], [false, 0, false]);
+});
+
+test('a voice that is put away is asked for once, however often its paper is opened meanwhile', async () => {
+  const {open, idb, big} = await longVoice(11, {stops: 6, how: 'hangs'});
+  await until(open, () => piecesOf(idb).length === 1, 10);
+  await putBack(open, 'listen');
+  await take(open, 'AAA', {button: '.listen-start', rounds: 40});
+  await press(open, '#listen-play', 10);
+  open.audios.at(-1).to(41); open.audios.at(-1).to(61);
+  await open.settle(30);
+  assert.equal(big.asked, 1);
+});
+
+test('when room has to be made a long voice goes as a whole, and when a part of it is gone it is not here', async () => {
+  const {open, idb, server} = await longVoice(11), store = name => idb._stores.get(name);
+  await until(open, () => isKept(idb), 10);
+  {
+    const held = [new Map(store('files')), new Map(store('file_meta'))];
+    store('file_meta').set(VOICE, {...store('file_meta').get(VOICE), at: 1});
+    store('files').set('OLDPDF', {key: 'OLDPDF', bytes: new Uint8Array(8), size: 245 * MB, at: 5});
+    store('file_meta').set('OLDPDF', {key: 'OLDPDF', size: 245 * MB, at: 5});
+    await putBack(open, 'listen');
+    await take(open, 'AAA', {rounds: 40});
+    assert.deepEqual(keptFiles(open), ['OLDPDF', 'PDF1']);
+    ['files', 'file_meta'].forEach((name, i) => { store(name).clear(); for (const [key, row] of held[i]) store(name).set(key, row); });
+  }
+  store('files').delete(piecesOf(idb).at(-1).key);
+  const next = await again(open, server);
+  await press(next, '#detail .listen-start', 40);
+  await press(next, '#listen-play', 10);
+  assert.match(next.audios.at(-1).src, /^https:/, 'it comes over the air again');
+  next.audios.at(-1).to(41); next.audios.at(-1).to(61);
+  await until(next, () => isKept(idb) && piecesOf(idb).length === 3, 10);
+  assert.equal(piecesOf(idb).reduce((sum, row) => sum + row.bytes.byteLength, 0), 11 * MB, 'and is put away again');
+});
+
+test('a cloud that gives no address to play from is not held in hand whole either', async () => {
+  const idb = fakeIndexedDB(), {open, big} = await longVoice(11, {idb, links: false}), made = watchBlobs();
+  assert.deepEqual(voices(open), ['맥 음성*', '폰 음성']);
+  assert.ok(big.most <= 4 * MB, `${big.most / MB} MB at once`);
+  assert.equal(open.audios.at(-1).paused, false);
+  assert.ok(isKept(idb));
+  void made;
+  // With no room here for it, it is still played.
+  const full = fakeIndexedDB(), next = await boot({server: train({hung: HUNG.slice(0, 1), dropbox: bigVoice(11, full, {links: false})}), stored: CONNECTED, idb: full});
+  await next.settle(20);
+  await press(next, '#list .row[data-key="AAA"]', 20);
+  full.full = true;
+  await press(next, '#detail .listen-start', 40);
+  await until(next, () => voices(next).length, 8);
+  await press(next, '#listen-play', 10);
+  assert.deepEqual([voices(next), next.audios.at(-1).paused, isKept(full)], [['맥 음성*', '폰 음성'], false, false]);
+});
+
+/* ---- a paper opens where it was left, and what is drawn in it meanwhile moves nothing ---- */
+/* Ten pages of a made-up paper: a paragraph to a page, two pages that are a figure and no words, spoken of on the page before the last one,
+   and no two lines alike. */
+const ATLAS = (() => {
+  const bag = 'cells carried small operon outlived every phage given assay while others lost within hour nobody could say what growing slowly under light warm water glass plate colony river stone early winter table paper signal letter window garden silver copper simple narrow quiet distant common between around before during without against toward'.split(' ');
+  let seed = 11;
+  const word = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return bag[Math.floor(seed / 65536) % bag.length]; };
+  const some = n => Array.from({length: n}, word).join(' ');
+  const prose = (n, seen = '') => Array.from({length: 18}, (_, i) => `${i % 3 === 0 ? 'On' : 'and'} leaf ${'abcdefghij'[n - 1]}${'klmnopqrstuvwxyzab'[i]} ${some(7)}${i % 3 === 2 ? (i === 8 && seen ? ` (${seen}).` : '.') : ''}`);
+  return [['Introduction', ...prose(1)], prose(2, 'Figure 1'), ['Figure 1. A plain legend of the first picture.'], prose(4, 'Figure 2'), prose(5), prose(6),
+    ['Figure 2. A plain legend of the second picture.'], ['Results', ...prose(8)], prose(9), ['Discussion', ...prose(10)]];
+})();
+/* The article as a phone lays it out: 44 letters to a line of 28 px, a figure as high as its picture, and a window of 600. What changes its
+   height over the top edge pushes what is under it, as in Safari: nobody holds the line still but the app. A page of the PDF is 800. */
+function typeset(open, {wide = 44} = {}) {
+  const host = on(open, 'paper-article'), sheet = on(open, 'paper-view'), size = {wide}, make = open.document.createElement.bind(open.document), inked = new Map(), gliding = new Map();
+  const away = node => { for (let up = node; up && up !== host; up = up.parentElement) if (up.hidden) return true; return host.hidden || on(open, 'paper').hidden || on(open, 'paper-stage').hidden; };
+  const shape = node => { const [w, h] = String((node && node.style.aspectRatio) || '').split('/').map(Number); return node ? 350 * (w > 0 && h > 0 ? h / w : 0.5) : 0; };
+  const tall = node => (away(node) ? 0 : node.classList.contains('art-p') ? Math.ceil(node.textContent.length / size.wide) * 28 : node.classList.contains('art-fig') ? 90 + shape(node.querySelector('canvas')) : 40);
+  const lay = () => { const at = new Map(); let y = 20; for (const node of host.querySelectorAll('.art-head, .art-abs-label, .art-sec-head, .art-p, .art-fig')) { const high = tall(node); at.set(node, [y, y + high]); y += high ? high + 15 : 0; } return {at, end: y + 100}; };
+  const scrolling = (node, most) => {
+    let top = 0, told = false;
+    const held = () => (top = Math.max(0, Math.min(top, most())));
+    const go = to => {
+      const was = held();
+      top = to;
+      if (held() === was || told) return;
+      told = true;
+      setTimeout(() => { told = false; node.dispatchEvent(new open.window.Event('scroll')); }, 0);
+    };
+    /* Smoothly: to where it stood when it was asked for, a step at a time, and given up as soon as the page is put somewhere else. */
+    let glide = 0;
+    gliding.set(node, to => { const mine = ++glide, from = held(); for (let i = 1; i <= 6; i++) setTimeout(() => { if (mine === glide) go(from + (to - from) * i / 6); }, i * 12); });
+    return {configurable: true, get: () => (node.hidden ? 0 : held()), set(value) { glide++; go(Number(value) || 0); }};
+  };
+  const box = node => {
+    if (away(node)) return {left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0};
+    const {at} = lay(), parts = at.has(node) ? [at.get(node)] : [...at].filter(([part]) => node.contains(part)).map(([, part]) => part).filter(([a, b]) => b > a);
+    if (!parts.length) return {left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0};
+    const from = 100 - host.scrollTop, top = from + Math.min(...parts.map(p => p[0])), bottom = from + Math.max(...parts.map(p => p[1]));
+    return {left: 20, right: 370, top, bottom, width: 350, height: bottom - top};
+  };
+  const pages = () => [...sheet.querySelectorAll('.pdf-page')];
+  open.document.createElement = (tag, ...rest) => {
+    const node = make(tag, ...rest);
+    node.getBoundingClientRect = () => (host.contains(node) ? box(node) : {left: 0, right: 390, top: 0, bottom: 800, width: 390, height: 800});
+    node.scrollIntoView = ({behavior} = {}) => {
+      const pane = [host, sheet].find(one => one.contains(node));
+      if (!pane) return;
+      const to = pane === host ? host.scrollTop + box(node).top - 100 : node.offsetTop;
+      if (behavior === 'smooth') gliding.get(pane)(to); else pane.scrollTop = to;
+    };
+    Object.defineProperty(node, 'offsetTop', {configurable: true, get: () => Math.max(0, pages().indexOf(node)) * 800});
+    // Of every page that is drawn the upper two fifths have ink on them, which is what a figure is cut down to.
+    if (tag === 'canvas') node.getContext = () => ({drawImage() {}, clearRect() {}, fillRect() {}, getImageData: (x, y, w, h) => {
+      if (!inked.has(`${w} ${h}`)) inked.set(`${w} ${h}`, new Uint8ClampedArray(w * h * 4).fill(255).fill(0, w * 4 * 12, w * 4 * Math.floor(h * 0.4)).map((v, i) => (i % 4 === 3 ? 255 : v)));
+      return {data: inked.get(`${w} ${h}`)};
+    }});
+    return node;
+  };
+  Object.defineProperties(host, {getBoundingClientRect: {configurable: true, value: () => ({left: 0, right: 390, top: 100, bottom: 700, width: 390, height: 600})},
+    clientHeight: {configurable: true, get: () => (host.hidden ? 0 : 600)}, scrollHeight: {configurable: true, get: () => lay().end}, scrollTop: scrolling(host, () => lay().end - 600)});
+  Object.defineProperties(sheet, {clientHeight: {configurable: true, get: () => (sheet.hidden ? 0 : 600)}, clientWidth: {configurable: true, get: () => (sheet.hidden ? 0 : 390)}, scrollTop: scrolling(sheet, () => pages().length * 800 - 600)});
+  const edge = () => [...host.querySelectorAll('.art-p')].find(p => box(p).bottom > 101);
+  return {
+    size, host, sheet, box,
+    // What is at the top of the window: which paragraph, and how far under or over the edge it begins.
+    line: () => { const p = edge(); return p ? [p.textContent.slice(0, 14), Math.round(box(p).top - 100)] : null; },
+    // And the words there, in whatever other paragraphs or letters they stand now.
+    words: () => { const p = edge(), r = box(p); return p.textContent.slice(Math.floor(p.textContent.length * Math.max(0, 100 - r.top) / r.height)).slice(0, 26); },
+    to: share => { host.scrollTop = Math.round((lay().end - 600) * share); },
+    by: px => { host.scrollTop += px; },
+    figures: () => [...host.querySelectorAll('.art-fig-canvas')], drawn: () => host.querySelectorAll('.art-fig-ready').length
+  };
+}
+/* The library with that paper in it, its words read out of the PDF once `reads` lets them be and its figures drawn once `draws` does. The words
+   Zotero has of it are broken into other paragraphs; without the `legends` there are no figures in them either. */
+async function atlas({mode = 'read', reads, draws, slow, legends = true, stored = {}, answer = () => null, ...more} = {}) {
+  const leaves = {...LEAVES, PDFA: ATLAS};
+  const both = await shelf({mode, reads, draws, slow, leaves, stored: {'np.said': 'raw', ...stored}, ...more,
+    answer: (url, init) => answer(url, init) || (/\/items\/PDFA\/fulltext/.test(url) ? new Response(JSON.stringify({content: ATLAS.map(lines => (legends || !/^Figure/.test(lines[0]) ? lines.join('\n') : '')).join('\f')})) : null)});
+  return {...both, art: typeset(both.open), kept: () => JSON.parse(both.open.storage.get('np.art.at.AAA') || 'null'), page: () => both.open.storage.get('np.page.AAA')};
+}
+const settled = async (open, art, figures = 2) => { await until(open, () => art.drawn() >= figures, 8); await moment(420); await open.settle(6); };
+const opened = async (open, art) => { await take(open, 'AAA', {rounds: 12}); await settled(open, art); };
+/* Moved, and at rest for as long as it takes to be written down. */
+async function rested(open, art, move) {
+  move();
+  await open.settle(8);
+  const share = () => art.host.scrollTop / (art.host.scrollHeight - 600);
+  await until(open, () => Math.abs(Number(open.storage.get('np.art.scroll.AAA')) - share()) < 0.0001, 4);
+  await open.settle(2);
+}
+const inTheMiddle = async (open, art) => { await rested(open, art, () => art.to(0.62)); await rested(open, art, () => art.by(33)); };
+
+test('a paper with figures opens at the very line it was left at, however often it is opened', async () => {
+  // Its words are on the phone, and they are on the screen before the PDF has given up its own and its figures; or they are not.
+  for (const late of [60, 0]) {
+    const {open, art, page} = await atlas({reads: () => moment(late)});
+    await opened(open, art);
+    assert.equal(art.figures().length, 2, 'there are figures in it, or this shows nothing');
+    await inTheMiddle(open, art);
+    const line = art.line(), on = page();
+    assert.ok(line[1] < -40, `in the middle of a paragraph: ${line}`);
+    for (const time of [1, 2, 3]) {
+      await putBack(open);
+      await opened(open, art);
+      assert.deepEqual([art.line(), page()], [line, on], `opened again ${time}, late ${late}`);
+    }
+  }
+});
+
+/* How many letters of the paper there are between two places in it, however it is broken into lines and paragraphs. */
+const PRINT = ATLAS.flat().join('').replace(/[^a-z]/gi, '');
+const lettersApart = (one, other) => Math.abs(PRINT.indexOf(one.replace(/[^a-z]/gi, '').slice(0, 14)) - PRINT.indexOf(other.replace(/[^a-z]/gi, '').slice(0, 14)));
+
+test('the words come first and the figures after them: the reader stays at the line they are at, moved or not', async () => {
+  for (const moved of [false, true]) {
+    let go = null, held = null;
+    const {open, art} = await atlas({reads: () => held, legends: false});
+    await opened(open, art);
+    await inTheMiddle(open, art);
+    const words = art.words(), blocks = art.host.querySelectorAll('.art-p').length;
+    await putBack(open);
+    held = new Promise(so => { go = so; });
+    await take(open, 'AAA', {rounds: 12});
+    await until(open, () => art.host.querySelector('.art-p'), 8); await moment(420);
+    assert.equal(art.figures().length, 0, 'its words alone');
+    assert.notEqual(art.host.querySelectorAll('.art-p').length, blocks, 'and broken into other paragraphs');
+    assert.ok(lettersApart(art.words(), words) <= 44, `there already: ${art.words()} / ${words}`);
+    if (moved) await rested(open, art, () => art.by(-900));
+    const now = art.words();
+    held = null; go();
+    await settled(open, art);
+    assert.equal(art.figures().length, 2);
+    assert.ok(lettersApart(art.words(), now) <= 44, `${moved ? 'moved' : 'not moved'}: ${art.words()} / ${now}`);
+    if (!moved) assert.equal(art.words(), words, 'and to the letter, as nobody has moved');
+  }
+});
+
+test('a figure that is drawn above the reader moves nothing under their eyes', async () => {
+  let draw = null;
+  const {open, art} = await atlas({draws: () => new Promise(so => { const was = draw; draw = () => { was?.(); so(); }; })});
+  await take(open, 'AAA', {rounds: 12});
+  await until(open, () => art.figures().length === 2 && draw, 8);
+  await rested(open, art, () => art.to(0.7));
+  const line = art.line(), high = art.host.scrollHeight;
+  await until(open, () => { draw(); return art.drawn() === 2; }, 8); await moment(420);
+  assert.ok(art.host.scrollHeight < high - 200, 'they were cut down to what is on them');
+  assert.deepEqual(art.line(), line);
+});
+/* The article turned to the PDF and back, by the two buttons over it. */
+const turnTo = async (open, mode) => { open.document.querySelectorAll('#paper-mode button')[mode === 'pdf' ? 1 : 0].dispatchEvent(new open.window.Event('click', {bubbles: true})); await open.settle(12); };
+/* The paper open and its reader somewhere in the middle of it, at rest. */
+async function midway(options) {
+  const all = await atlas(options), {open, art} = all;
+  await opened(open, art);
+  await inTheMiddle(open, art);
+  return {...all, line: art.line(), words: art.words()};
+}
+
+test('a paper closed while it is still opening is left where it was', async () => {
+  let held = null;
+  const {open, art, line, page, kept} = await midway({reads: () => held}), on = page(), was = kept();
+  assert.ok(Number(on) > 1 && was.words.length === 60, `${on} ${JSON.stringify(was)}`);
+  await putBack(open);
+  held = new Promise(() => {});        // the PDF is open on its first page, and its words are not out of it yet
+  for (const rounds of [1, 6, 40]) {
+    await take(open, 'AAA', {rounds});
+    await putBack(open);
+    assert.deepEqual([page(), kept()], [on, was], `closed after ${rounds}`);
+  }
+  held = null;
+  await opened(open, art);
+  assert.deepEqual(art.line(), line);
+});
+
+test('from the article to the PDF and back is the same line, and a page the PDF was turned to is where that page begins', async () => {
+  const {open, art, line, page} = await midway(), on = page();
+  for (const time of [1, 2]) {
+    await turnTo(open, 'pdf');
+    assert.equal(page(), on, 'the PDF is on the page of the article');
+    await turnTo(open, 'read'); await settled(open, art);
+    assert.deepEqual([art.line(), page()], [line, on], `back ${time}`);
+  }
+  // Looked up in the PDF from its card, a figure of another page: that is no page anybody turned to.
+  art.host.querySelectorAll('.art-fig')[1].querySelectorAll('.pill')[2].dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  assert.deepEqual([on !== '7', page(), art.host.hidden], [true, '7', true]);
+  await turnTo(open, 'read'); await settled(open, art);
+  assert.deepEqual(art.line(), line);
+  // Turned on to the fifth: there, and not at the figure of the seventh that stands over it in the text.
+  for (const [n, first] of [[5, 'On leaf ek'], [1, 'On leaf ak'], [9, 'On leaf ik']]) {
+    await turnTo(open, 'pdf');
+    art.sheet.scrollTop = (n - 1) * 800;
+    await open.settle(12);
+    assert.equal(page(), String(n));
+    await turnTo(open, 'read'); await settled(open, art);
+    assert.equal(art.line()[0].slice(0, 10), first, `page ${n}`);
+    assert.ok(art.line()[1] >= 0 && art.line()[1] < 130, `at the beginning of it: ${art.line()}`);
+  }
+});
+
+test('opened at a page, a paper is at the beginning of it and stays there while its figures are drawn', async () => {
+  const marks = [...SHELVED, {key: 'MARKFIVE', version: 5, data: {...MARKED[2].data, key: 'MARKFIVE', parentItem: 'PDFA', annotationText: 'on the fifth', annotationSortIndex: '00004|000100|00050',
+    annotationPosition: JSON.stringify({pageIndex: 4, rects: [[60, 100, 300, 140]]})}}];
+  const {open, art, page} = await atlas({reads: () => moment(60), zotero: fakeServer({items: [...ITEMS, ...marks], children: under(marks)})});
+  await press(open, '#list .row[data-key="AAA"]', 20);
+  const row = [...open.document.querySelectorAll('#detail .mark-row')].find(line => /on the fifth/.test(line.textContent));
+  row.dispatchEvent(new open.window.Event('click'));
+  await settled(open, art);
+  assert.deepEqual([art.line()[0].slice(0, 10), art.line()[1]], ['On leaf ek', 0]);
+  assert.equal(page(), '5');
+});
+
+test('what the versions before this one wrote down is where the paper opens; and what was read last, whoever wrote it', async () => {
+  // Their page and how far down the article was, which belong together.
+  const first = await midway(), {line} = first, held = ['np.page.AAA', 'np.of.AAA', 'np.art.scroll.AAA'].map(key => [key, first.open.storage.get(key)]);
+  assert.equal(Number(first.open.storage.get('np.art.scroll.AAA')), first.kept().pct, 'and they find what they know in what this one writes');
+  const theirs = await atlas({reads: () => moment(60), stored: Object.fromEntries(held)});
+  await opened(theirs.open, theirs.art);
+  assert.equal(theirs.art.line()[0], line[0]);
+  assert.ok(Math.abs(theirs.art.line()[1] - line[1]) <= 2, `${theirs.art.line()} / ${line}`);
+  // A page that does not go with them was read in the PDF since: with the words of this version there as well, or without.
+  for (const more of [{}, {'np.art.at.AAA': first.open.storage.get('np.art.at.AAA')}]) {
+    const later = await atlas({reads: () => moment(60), stored: {...Object.fromEntries(held), ...more, 'np.page.AAA': '9'}});
+    await opened(later.open, later.art);
+    assert.deepEqual([later.art.line()[0].slice(0, 10), later.art.line()[1], later.page()], ['On leaf ik', 0, '9']);
+  }
+  // An older version that read on in the same page and wrote only its own.
+  const on = {...Object.fromEntries(held), 'np.art.at.AAA': first.open.storage.get('np.art.at.AAA'), 'np.art.scroll.AAA': (Number(first.open.storage.get('np.art.scroll.AAA')) + 0.02).toFixed(4)};
+  const since = await atlas({stored: on});
+  await opened(since.open, since.art);
+  assert.equal(since.page(), first.page());
+  assert.ok(since.art.line()[1] < line[1] - 40, `${since.art.line()} / ${line}`);
+});
+
+test('in letters of another size it opens at the same words', async () => {
+  const {open, art, words} = await midway();
+  await putBack(open);
+  art.size.wide = 31;
+  await opened(open, art);
+  assert.ok(lettersApart(art.words(), words) <= 31, `${art.words()} / ${words}`);
+});
+
+/* What is put off for a moment (a third of a second and more) does not come until the test lets it: a slow machine is no slow reader. */
+async function atOnce(run) {
+  const after = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => after(ms >= 300 && ms <= 1000 ? () => {} : fn, ms, ...rest);
+  try { return await run(); } finally { globalThis.setTimeout = after; }
+}
+test('left a moment after it was moved, or gone from the screen with the app, the paper is where it was moved to', async () => {
+  const {open, art, kept, page} = await midway(), on = page();
+  await atOnce(async () => { art.by(40); await open.settle(8); });
+  const moved = art.line();
+  assert.equal(page(), on, 'on the same page, so that nothing is written of it yet');
+  await putBack(open);
+  // Another paper meanwhile: what was put by is the one's own.
+  await take(open, 'BBB', {rounds: 40});
+  assert.equal(open.storage.get('np.art.at.BBB'), undefined);
+  await putBack(open);
+  await opened(open, art);
+  assert.deepEqual(art.line(), moved, 'closed at once');
+  await rested(open, art, () => art.by(-20));
+  const before = kept();
+  await atOnce(async () => { art.by(-20); await open.settle(8); });
+  const again = art.line();
+  assert.deepEqual(kept(), before, 'nothing is written while it may be moving on');
+  Object.defineProperty(open.document, 'visibilityState', {configurable: true, value: 'hidden'});
+  open.document.dispatchEvent(new open.window.Event('visibilitychange'));
+  assert.notDeepEqual(kept(), before, 'written as it goes');
+  const stored = Object.fromEntries(open.storage);
+  // And on to another page, where the phone stops dead: the page is written at once, and it is not written alone.
+  await atOnce(async () => { art.by(700); await open.settle(8); });
+  const far = art.line(), dead = Object.fromEntries(open.storage);
+  assert.notEqual(page(), on);
+  for (const [held, line, why] of [[stored, again, 'the app closed on it'], [dead, far, 'and stopped dead']]) {
+    const next = await atlas({stored: held});
+    await opened(next.open, next.art);
+    assert.deepEqual(next.art.line(), line, why);
+  }
+});
+
+test('a figure drawn over the reader waits while the page is moving, and a way they are being taken is not cut short', async () => {
+  let draw = null;
+  const {open, art} = await atlas({draws: () => new Promise(so => { const was = draw; draw = () => { was?.(); so(); }; })});
+  await take(open, 'AAA', {rounds: 12});
+  await until(open, () => art.figures().length === 2 && draw, 8);
+  await rested(open, art, () => art.to(0.55));
+  // Moving all the time: figures are drawn, and nothing over the reader is another height for it.
+  const high = art.host.scrollHeight, clock = Date.now, at = clock();
+  Date.now = () => at;                   // from one move to the next is no time at all, however slow the machine
+  try {
+    for (let i = 0; i < 10; i++) { art.by(2); await open.settle(1); }
+    await until(open, () => { art.by(2); draw(); return art.drawn() === 2; }, 8);
+    for (let i = 0; i < 40; i++) { art.by(1); await open.settle(1); }
+    assert.equal(art.host.scrollHeight, high, 'not under a moving page');
+  } finally { Date.now = clock; }
+  await open.settle(3);
+  const line = art.line();
+  await until(open, () => art.host.scrollHeight < high - 200, 8); await moment(420);
+  assert.ok(art.host.scrollHeight < high - 200, 'when it has come to rest');
+  assert.deepEqual(art.line(), line);
+  // On the way to where a button takes them: they get there.
+  await turnTo(open, 'pdf'); await turnTo(open, 'read');
+  await until(open, () => art.figures().length === 2 && art.drawn() === 0, 8);
+  const there = () => art.line()[0].startsWith('On leaf jk'), then = clock();
+  Date.now = () => then;
+  try {
+    open.document.querySelector('#paper-strip .strip-jump[data-jump-page="10"]').dispatchEvent(new open.window.Event('click'));
+    await open.settle(1);
+    await until(open, () => { draw(); return art.drawn() === 2 && there(); }, 20);
+  } finally { Date.now = clock; }
+  await moment(420);
+  assert.ok(there(), art.line()[0]);
+});
+
+test('a paper with no words in its PDF opens on the page it was left on', async () => {
+  const {open, art, page} = await atlas({answer: url => (/\/fulltext/.test(url) ? new Response('not found', {status: 404}) : null),
+    stored: {'np.page.AAA': '4'}, leaves: {...LEAVES, PDFA: Array.from({length: 6}, () => [])}});
+  await take(open, 'AAA', {rounds: 60});
+  await until(open, () => art.host.hidden && !art.sheet.hidden, 8); await open.settle(12);
+  assert.deepEqual([art.host.hidden, page(), art.sheet.scrollTop], [true, '4', 2400]);
+});
+
+test('its words read on while the file would not come: the PDF opens where they have been read to', async () => {
+  const off = {on: false};
+  const {open, art, page} = await atlas({legends: false, answer: url => { if (off.on && /\/items\/PDFA\/file/.test(url)) throw new TypeError('Failed to fetch'); return null; }});
+  off.on = true;
+  await take(open, 'AAA', {rounds: 12});
+  await until(open, () => open.document.querySelector('#paper-msg [data-open-article]'), 30);
+  open.document.querySelector('#paper-msg [data-open-article]').dispatchEvent(new open.window.Event('click'));
+  await open.settle(12);
+  await rested(open, art, () => art.to(0.7));
+  const on = page(), words = art.words();
+  assert.ok(Number(on) > 4, on);
+  off.on = false;
+  await turnTo(open, 'pdf');
+  await until(open, () => !art.sheet.hidden && art.sheet.scrollTop > 0, 30);
+  assert.deepEqual([page(), art.sheet.scrollTop], [on, (Number(on) - 1) * 800]);
+  // And back in the article, now with its figures, it is the line they were at.
+  await turnTo(open, 'read'); await settled(open, art);
+  assert.ok(lettersApart(art.words(), words) <= 44, `${art.words()} / ${words}`);
+});
+
+test('words that came without their pages are not gone to the end of for a page they do not know', async () => {
+  let held = new Promise(() => {});
+  const {open, art} = await atlas({reads: () => held, stored: {'np.page.AAA': '6'},
+    answer: url => (/\/items\/PDFA\/fulltext/.test(url) ? new Response(JSON.stringify({content: ATLAS.flat().filter(line => !/^Figure/.test(line)).join('\n')})) : null)});
+  await take(open, 'AAA', {rounds: 12});
+  await until(open, () => art.host.querySelectorAll('.art-p').length > 4, 8); await moment(300);
+  assert.equal(art.host.scrollTop, 0);
+});
+
+test('with sections folded further on, the place is where the reader is and not after them', async () => {
+  const {open, art} = await atlas({leaves: {...LEAVES, PDFA: ATLAS.map((lines, i) => (i === 4 ? ['Methods', ...lines] : lines))}});
+  await opened(open, art);
+  const [, methods, results, discussion] = art.host.querySelectorAll('.art-sec');
+  assert.deepEqual([methods, results, discussion].map(sec => sec.dataset.secTitle), ['Methods', 'Results', 'Discussion']);
+  results.dataset.secLevel = '2';        // the results are a part of the methods in this one, and are folded up with them
+  methods.querySelector('.art-sec-toggle').dispatchEvent(new open.window.Event('click'));
+  assert.deepEqual([methods.classList.contains('art-collapsed'), results.hidden, discussion.hidden], [true, true, false]);
+  const card = () => art.host.querySelectorAll('.art-fig')[1], top = () => Math.round(art.box(card()).top - 100);
+  await rested(open, art, () => art.by(top() + 60));
+  assert.equal(top(), -60);
+  await putBack(open);
+  await opened(open, art);
+  assert.equal(top(), -60);
+});
+
+test('the one of the two that is chosen, pressed again, and the PDF gone back to before there is an article: nobody is moved', async () => {
+  const {open, art, line, page} = await midway();
+  await turnTo(open, 'read'); await settled(open, art);
+  assert.deepEqual(art.line(), line, 'the article');
+  await turnTo(open, 'pdf');
+  art.sheet.scrollTop = 800 * 2 + 300; await open.settle(12);
+  await turnTo(open, 'pdf');
+  assert.deepEqual([art.sheet.scrollTop, page()], [1900, '3'], 'the PDF');
+  // Its words are not out of it yet, and there is nothing to read when it is asked for.
+  let held = new Promise(() => {});
+  const early = await atlas({mode: 'pdf', reads: () => held, answer: url => (/\/fulltext/.test(url) ? new Response('not found', {status: 404}) : null)});
+  await take(early.open, 'AAA', {rounds: 40});
+  early.art.sheet.scrollTop = 800 * 3 + 200; await early.open.settle(12);
+  await turnTo(early.open, 'read');
+  assert.equal(early.art.host.querySelectorAll('.art-p').length, 0);
+  await turnTo(early.open, 'pdf');
+  assert.deepEqual([early.art.sheet.scrollTop, early.page()], [2600, '4']);
+});
+
+test('where its words are not the ones it was left at, the page is shown and the words are kept for when they are', async () => {
+  let held = null;
+  const on = 6, {open, art, line, kept, page} = await midway({reads: () => held, answer: url => (/\/items\/PDFA\/fulltext/.test(url)
+    ? new Response(JSON.stringify({content: ATLAS.map((lines, i) => (i === Number(on) - 1 ? '' : `Page ${i + 1} of another edition of it. ${'Nothing in here is said in the words of the other one, or at that length. '.repeat(3)}`)).join('\f')})) : null)});
+  const was = kept();
+  assert.equal(page(), String(on));
+  await putBack(open);
+  held = new Promise(() => {});
+  await take(open, 'AAA', {rounds: 12});
+  await until(open, () => art.host.querySelector('.art-p'), 8); await moment(420);
+  assert.match(art.line()[0], /^Page |^Nothing /, 'the other edition');
+  assert.notEqual(page(), String(on), 'which has no words on that page');
+  await putBack(open);
+  assert.equal(kept().words, was.words);
+  held = null;
+  await opened(open, art);
+  assert.deepEqual(art.line(), line);
+});
+
+test('a figure at the top of the window is there again, as high as it was before it is drawn and after', async () => {
+  let go = null, held = null;
+  const {open, art, page} = await atlas({reads: () => moment(40), draws: () => held});
+  await opened(open, art);
+  const card = () => art.host.querySelectorAll('.art-fig')[1], top = () => Math.round(art.box(card()).top - 100);
+  for (const over of [30, 170]) {        // a little of it gone over the edge, and most of the picture
+    await rested(open, art, () => art.by(top() + over));
+    assert.equal(top(), -over);
+    const on = page();
+    await putBack(open);
+    held = new Promise(so => { go = so; });
+    await take(open, 'AAA', {rounds: 12});
+    await until(open, () => art.figures().length === 2 && top() === -over, 8); await moment(300);
+    assert.deepEqual([top(), art.drawn()], [-over, 0], 'before it is drawn');
+    held = null; go();
+    await settled(open, art);
+    assert.deepEqual([top(), page()], [-over, on]);
+  }
+});
+/* ---- a line asked for while the PDF is still opening ---- */
+const PIECE = 'makes many copies of a short piece';
+/* Its words can be read as soon as the file is here, and the PDF is open only when the test says so: `come`, or `fail`. */
+async function opening({before = () => {}, zotero = badDay(livingServer(0)), start = shelf, ...more} = {}) {
+  const asked = [], over = how => asked.splice(0).forEach(one => one[how](new Error('Invalid PDF structure.')));
+  for (const row of [...ITEMS, ...SHELVED]) zotero.mac.edit(row.key, row.data);
+  before(zotero);
+  const {open, server} = await start({zotero, mode: 'read', opens: () => new Promise((come, fail) => asked.push({come, fail})), ...more});
+  await take(open, 'AAA');
+  await until(open, () => asked.length && open.document.querySelector('#paper-article .art-p'), 8);
+  return {open, server, zotero, come: () => over('come'), fail: () => over('fail')};
+}
+const inked = open => [...open.document.querySelectorAll('#paper-article .art-mark')].map(bit => bit.textContent).join('');
+/* These words held, and marked; or with a memo on them. */
+async function asksFor(open, words = PIECE, note = '') {
+  await holdWords(open, words);
+  tap(open, '#paper-mark', note ? '메모' : '하이라이트');
+  if (note) { open.document.querySelector('#paper-mark .mark-note-input').value = note; tap(open, '#paper-mark', '메모 저장'); }
+  await open.settle(10);
+}
+const lineIn = zotero => zotero.under('PDFA').filter(row => row.data.annotationText === PIECE).map(({data}) => [data.annotationType, data.annotationComment, JSON.parse(data.annotationPosition).pageIndex, JSON.parse(data.annotationPosition).rects.length]);
+const LATER = '저장해 두었습니다. PDF가 열리면 보냅니다';
+
+test('a line asked for while the PDF is still opening is on the page at once, and is sent when that is open, wherever the reader is by then', async () => {
+  for (const by of ['still at it', 'in the next paper', 'in the library', 'back in it']) {
+    const {open, zotero, come} = await opening();
+    await asksFor(open);
+    assert.deepEqual([inked(open), lineIn(zotero), waiting(open), chip(open)], [PIECE, [], 1, ''], `${by}: it is there, and written down`);
+    assert.ok(on(open, 'toast').hidden, say(open));
+    if (by !== 'still at it') await putBack(open);
+    if (by === 'in the next paper') { await take(open, 'BBB'); assert.equal(inked(open), '', 'and not in that one'); }
+    if (by === 'back in it') { await take(open, 'AAA'); assert.equal(inked(open), PIECE, 'and there again'); }
+    come();
+    await until(open, () => lineIn(zotero).length, 8);
+    await open.settle(20);
+    assert.deepEqual([lineIn(zotero), waiting(open), chip(open)], [[['highlight', '', 0, 1]], 0, ''], by);
+    assert.equal(inked(open), /it$/.test(by) ? PIECE : '', by);
+    assert.ok(on(open, 'toast').hidden, say(open));
+  }
+});
+
+test('a line is looked for in the PDF from the moment it is asked for: the paper can be left at once', async () => {
+  for (const by of ['while it opens', 'when it is open']) {
+    const {open, zotero, come} = await opening();
+    if (by === 'when it is open') { come(); await open.settle(30); }
+    await holdWords(open, PIECE);
+    tap(open, '#paper-mark', '하이라이트');
+    on(open, 'paper-back').dispatchEvent(new open.window.Event('click'));
+    await open.settle(10);
+    come();
+    await until(open, () => lineIn(zotero).length, 8);
+    await open.settle(20);
+    assert.deepEqual([lineIn(zotero), waiting(open), on(open, 'toast').hidden], [[['highlight', '', 0, 1]], 0, true], by);
+  }
+});
+
+test('where the same words stand twice on a page, the line is on the ones that were held', async () => {
+  const said = 'cells grew in the light', page = ['Introduction', `The first ${said} of the window.`, 'Nobody had asked them to.', 'It was a cold winter.', 'The room was empty.',
+    'Then came the evening.', `The other ${said} of a lamp.`, 'They were counted twice.', 'No more was said of it.'];
+  const {open} = await opening({leaves: {...LEAVES, PDFA: [page]}});
+  const blocks = [...open.document.querySelectorAll('#paper-article .art-p')].filter(p => p.textContent.includes(said));
+  assert.equal(blocks.length, 2);
+  const [, held] = blocks, range = {commonAncestorContainer: held, startContainer: held, startOffset: 0, endContainer: held, endOffset: 0,
+    getBoundingClientRect: () => ({left: 20, right: 300, top: 200, bottom: 220, width: 280, height: 20})};
+  open.window.getSelection = () => ({isCollapsed: false, rangeCount: 1, getRangeAt: () => range, removeAllRanges() {}, toString: () => said});
+  open.document.dispatchEvent(new open.window.Event('selectionchange'));
+  await open.settle(50);
+  open.window.getSelection = () => null;
+  tap(open, '#paper-mark', '하이라이트');
+  await open.settle(5);
+  assert.deepEqual(blocks.map(p => p.querySelectorAll('.art-mark').length), [0, 1]);
+});
+
+test('several lines asked for before the PDF is open are all sent, each once and with what was written on it', async () => {
+  const {open, zotero, come} = await opening();
+  await asksFor(open);
+  await asksFor(open, 'ending the infection early', 'look again');
+  await asksFor(open, 'outlived every phage');
+  assert.deepEqual([waiting(open), zotero.tried.filter(r => r.method !== 'GET').length], [3, 0]);
+  come();
+  await until(open, () => marksIn(zotero, 'highlight').length === 3, 8);
+  await open.settle(20);
+  assert.deepEqual(marksIn(zotero, 'highlight').sort(), ['ending the infection early', PIECE, 'outlived every phage']);
+  assert.deepEqual(zotero.under('PDFA').map(row => row.data.annotationComment).filter(Boolean), ['look again']);
+  assert.deepEqual([waiting(open), chip(open)], [0, '']);
+});
+
+/* The app opened again on what it had kept, by a phone that can open a PDF. */
+const anew = open => ({mode, zotero, opens, ...more}) => {
+  const server = slowly({sent: zotero.sent, fetchImpl: async (input, init = {}) => {
+    const [, file, what] = /\/items\/(PDF[AB])\/(file|fulltext)/.exec(String(typeof input === 'string' ? input : input.url)) || [];
+    if (what === 'file') return new Response(new Uint8Array(900).fill(file.charCodeAt(3)));
+    if (what) return new Response(JSON.stringify({content: LEAVES[file].map(lines => lines.join('\n\n')).join('\f')}));
+    return zotero.fetchImpl(input, init);
+  }}, () => false);
+  return boot({server, idb: open.window.indexedDB, stored: Object.fromEntries(open.storage), pdfjs: pdfjsOf(LEAVES, () => {}, undefined, undefined, opens), ...more})
+    .then(async next => { await next.settle(20); return {open: next, server}; });
+};
+test('the app closed on a line before the PDF was open: it waits, says for what, and is sent when the paper is opened again', async () => {
+  const first = await opening(), {zotero} = first;
+  await asksFor(first.open, PIECE, 'look again');
+  let next = null;
+  const {open, come} = await opening({zotero, start: async options => {
+    next = await anew(first.open)(options);
+    // Before the paper is opened: nothing can be done about it, nor is anything thrown away for that.
+    await until(next.open, () => chip(next.open), 8);
+    assert.equal(chip(next.open), '보낼 변경 1건');
+    hold(next.open, {kind: 'status', key: 'BBB', value: 'done'});
+    await sendNow(next.open);
+    await until(next.open, () => waiting(next.open) === 1, 8);
+    assert.deepEqual([chip(next.open), statusTags(zotero.row('BBB')).includes('/done'), zotero.tried.filter(r => r.method === 'POST')], ['보낼 변경 1건', true, []], 'what can go has gone');
+    await sendNow(next.open);
+    const [why, line, ...others] = menuSays(next.open);
+    assert.equal(why, LATER);
+    assert.match(line, /^주석 추가 취소 · Retron/);
+    assert.deepEqual(others, []);
+    next.open.document.body.dispatchEvent(new next.open.window.Event('pointerdown', {bubbles: true}));
+    await next.open.settle(10);
+    return next;
+  }});
+  assert.equal(inked(open), PIECE, 'it is on the page before the PDF is open');
+  assert.deepEqual(lineIn(zotero), []);
+  come();
+  await until(open, () => lineIn(zotero).length, 8);
+  await open.settle(20);
+  assert.deepEqual([lineIn(zotero), waiting(open), chip(open), inked(open)], [[['highlight', 'look again', 0, 1]], 0, '', PIECE]);
+});
+
+test('a PDF that does not open, or not for a long time, does not lose the line: that is said, and it goes once it is open after all', async () => {
+  for (const how of ['it could not be opened', 'it could not be opened when it was asked for', 'nothing is heard of it', 'it was asked for with no signal']) {
+    const {open, zotero, come, fail} = await opening(), pass = twenty(), failed = /could not/.test(how);
+    if (/when/.test(how)) {
+      // The words were held before that was known, and what is to be written on them has been begun.
+      await holdWords(open, PIECE);
+      tap(open, '#paper-mark', '메모');
+      fail();
+      await open.settle(10);
+      open.document.querySelector('#paper-mark .mark-note-input').value = 'look again';
+      tap(open, '#paper-mark', '메모 저장');
+    } else await asksFor(open, PIECE, 'look again');
+    if (failed) fail(); else if (how === 'nothing is heard of it') pass(); else { zotero.how = noSignal; come(); }
+    await until(open, () => chip(open), 8);
+    await open.settle(10);
+    assert.deepEqual([chip(open), waiting(open), lineIn(zotero)], ['보낼 변경 1건', 1, []], how);
+    assert.equal(say(open), how === 'it was asked for with no signal' ? '신호가 없어 저장해 두었습니다. 연결되면 보냅니다' : LATER, how);
+    if (failed) {
+      // Its words are read on without the PDF, and the line is in them. The PDF turned to, it is asked for once more.
+      await press(open, '#paper-msg [data-open-article]', 10);
+      assert.equal(inked(open), PIECE);
+      await turnTo(open, 'pdf');
+      await turnTo(open, 'read');
+    }
+    zotero.how = null;
+    if (how === 'it was asked for with no signal') await sendNow(open); else come();
+    await until(open, () => lineIn(zotero).length, 8);
+    await open.settle(20);
+    assert.deepEqual([lineIn(zotero), waiting(open), chip(open), inked(open)], [[['highlight', 'look again', 0, 1]], 0, '', PIECE], how);
+  }
+});
+
+test('a line rubbed out before the PDF is open is over, and one like it can be drawn again', async () => {
+  const {open, zotero, come} = await opening(), sets = () => zotero.tried.filter(r => r.method !== 'GET').length;
+  const rub = async () => {
+    open.document.querySelector('#paper-article .art-mark').dispatchEvent(new open.window.Event('click', {bubbles: true}));
+    await open.settle(5);
+    tap(open, '#paper-mark', '지우기');
+    await open.settle(10);
+  };
+  await asksFor(open);
+  await rub();
+  assert.deepEqual([inked(open), waiting(open), chip(open)], ['', 0, '']);
+  come();
+  await open.settle(40);
+  assert.deepEqual([inked(open), waiting(open), sets(), lineIn(zotero)], ['', 0, 0, []], 'nothing of it was sent');
+  assert.equal(say(open), '표시를 지웠습니다');
+  await asksFor(open);
+  await until(open, () => lineIn(zotero).length, 8);
+  await open.settle(10);
+  assert.deepEqual([inked(open), waiting(open), lineIn(zotero).length], [PIECE, 0, 1]);
+
+  // One that waited from an earlier time, too.
+  const later = await opening();
+  await asksFor(later.open);
+  const back = await opening({zotero: later.zotero, start: anew(later.open)});
+  assert.equal(inked(back.open), PIECE);
+  back.open.document.querySelector('#paper-article .art-mark').dispatchEvent(new back.open.window.Event('click', {bubbles: true}));
+  await back.open.settle(5);
+  tap(back.open, '#paper-mark', '지우기');
+  await back.open.settle(10);
+  back.come();
+  await back.open.settle(40);
+  assert.deepEqual([inked(back.open), waiting(back.open), chip(back.open), lineIn(back.zotero)], ['', 0, '', []]);
+});
+
+test('words the PDF does not have cannot be marked in it: that is said, and what was written on them is kept', async () => {
+  const only = 'A sentence that nothing but the index has.';
+  const index = {...LEAVES, PDFA: [[...LEAVES.PDFA[0], only], ...LEAVES.PDFA.slice(1)]};
+  for (const note of ['', 'look again']) for (const at of ['while it opens', 'when it is open']) {
+    // Once the words of the PDF itself are read, there are no others on the page: that is held back.
+    let held = at === 'when it is open' ? [] : null;
+    const {open, zotero, come} = await opening({reads: () => held && new Promise(go => held.push(go)), answer: url => (/PDFA\/fulltext/.test(url) ? new Response(JSON.stringify({content: index.PDFA.map(lines => lines.join('\n\n')).join('\f')})) : null)});
+    if (held) { come(); await until(open, () => held.length, 8); }
+    await asksFor(open, only, note);
+    if (held) { const go = held; held = null; go.forEach(one => one()); } else come();
+    await until(open, () => !on(open, 'toast').hidden, 8);
+    await open.settle(10);
+    assert.equal(say(open), `원본 PDF에서 선택한 위치를 찾지 못했습니다${note ? '. 여기서 쓴 글은 ‘못 보낸 변경’에 두었습니다' : ''}`);
+    assert.deepEqual([inked(open), waiting(open), chip(open), marksIn(zotero, 'highlight')], ['', note ? 1 : 0, note ? '못 보낸 변경 1건' : '', []]);
+    if (!note) continue;
+    const copied = [];
+    globalThis.navigator.clipboard = {writeText: async text => { copied.push(text); }};
+    await sendNow(open);
+    await choose(open, menuSays(open).find(row => /^주석 추가/.test(row)));
+    assert.equal(menuSays(open)[0], '원본 PDF에서 선택한 위치를 찾지 못했습니다');
+    await choose(open, '내용 복사');
+    assert.deepEqual(copied, [`${only}\n\n${note}`]);
+    // Asked for once more it is looked for once more, the PDF being open, and no more found than before.
+    on(open, 'toast').textContent = '';
+    await sendNow(open);
+    await choose(open, menuSays(open).find(row => /^주석 추가/.test(row)));
+    await choose(open, '다시 보내기');
+    await until(open, () => /못 보낸/.test(chip(open)) && say(open), 8);
+    assert.match(say(open), /찾지 못했습니다. 여기서 쓴 글은/);
+    assert.deepEqual([waiting(open), chip(open), marksIn(zotero, 'highlight')], [1, '못 보낸 변경 1건', []]);
+  }
+});
+
+test('a line that waits for its PDF when the key of another account is put in is never the other’s, and is not lost', async () => {
+  const second = badDay(livingServer(0)), asked = [], mine = {user: CONNECTED['np.user'], key: CONNECTED['np.key']};
+  second.mac.add('Q1', 'A paper of the other');
+  const {open, zotero, come} = await opening({stored: {'np.user': mine.user, 'np.key': mine.key}, answer: (url, init = {}) => {
+    const to = new URL(url);
+    if (to.pathname === '/keys/current') {
+      const {user} = init.headers['Zotero-API-Key'] === OTHERS.key ? OTHERS : mine;
+      return new Response(JSON.stringify({userID: Number(user), access: {user: {library: true, notes: true, write: true}}}), {status: 200});
+    }
+    if (!to.pathname.startsWith(`/users/${OTHERS.user}/`)) return null;
+    asked.push(`${init.method || 'GET'} ${to.pathname}`);
+    return second.fetchImpl(url.replace(OTHERS.user, mine.user), init);
+  }});
+  const use = async ({user, key}) => {
+    if (on(open, 'settings').hidden) await press(open, '#btn-settings-main', 10);
+    open.document.querySelector('#settings-body input[type="password"]').value = key;
+    tap(open, '#settings-body', 'API 키 저장');
+    await until(open, () => open.storage.get('np.user') === user, 12);
+    await open.settle(30);
+  };
+  await asksFor(open, PIECE, 'look again');
+  await use(OTHERS);
+  come();
+  await open.settle(40);
+  assert.deepEqual([asked.filter(line => !/^GET/.test(line)), lineIn(zotero), waiting(open), parked(open).length], [[], [], 0, 1]);
+  await use(mine);
+  await until(open, () => chip(open), 8);
+  assert.deepEqual([chip(open), parked(open).length], ['보낼 변경 1건', 0]);
+  await press(open, '#settings-back', 8);
+  await take(open, 'AAA');
+  come();
+  await until(open, () => lineIn(zotero).length, 8);
+  await open.settle(20);
+  assert.deepEqual([lineIn(zotero), waiting(open), asked.filter(line => !/^GET/.test(line))], [[['highlight', 'look again', 0, 1]], 0, []]);
+});
+
+
+/* ---- a memo on the words that are held ---- */
+/* The words of a page as the PDF view lays them over the picture of it, and a finger on some of them. */
+const lettered = () => { globalThis.fakePdfjs.TextLayer = class { constructor({container}) { this.at = container; this.textContentItemsStr = []; } async render() { this.at.textContent = PIECE; } cancel() {} }; };
+async function holdOnPage(open, words) {
+  const frame = open.document.querySelector('#paper-view .pdf-page.ready');
+  frame.getBoundingClientRect = () => ({left: 0, top: 0, right: 612, bottom: 792, width: 612, height: 792});
+  const range = {commonAncestorContainer: frame.querySelector('.pdf-text'), getClientRects: () => [{left: 72, right: 240, top: 90, bottom: 102, width: 168, height: 12}]};
+  open.document.getSelection = () => ({isCollapsed: false, rangeCount: 1, getRangeAt: () => range, toString: () => words});
+  open.document.dispatchEvent(new open.window.Event('selectionchange'));
+  await open.settle(40);
+}
+
+test('the field for a memo stays while it is written in, though its focus takes the held words away', async () => {
+  for (const view of ['read', 'pdf']) {
+    const {open, zotero, come} = await opening();
+    lettered();
+    come();
+    await open.settle(30);
+    if (view === 'pdf') await turnTo(open, 'pdf');
+    const hold = () => (view === 'pdf' ? holdOnPage : holdWords)(open, PIECE), bar = on(open, 'paper-mark'), field = () => bar.querySelector('.mark-note-input');
+    /* The page has no selection any more: the finger is elsewhere, or the caret is in a field, where every letter moves it. */
+    const caret = async () => { open.document.getSelection = () => null; open.document.dispatchEvent(new open.window.Event('selectionchange')); await open.settle(50); };
+    await hold();
+    assert.ok(!bar.hidden, view);
+    await caret();
+    assert.ok(bar.hidden, `${view}: with no words held the bar goes`);
+
+    await hold();
+    tap(open, '#paper-mark', '메모');
+    const [there] = [field()];
+    await hold();
+    assert.equal(field() === there, true, `${view}: the same words told of once more change nothing`);
+    await caret();
+    assert.ok(!bar.hidden && field(), `${view}: the field stays`);
+    field().value = 'look again';
+    await caret();
+    assert.equal(field()?.value, 'look again', `${view}: and what is written in it`);
+    tap(open, '#paper-mark', '메모 저장');
+    const mine = () => zotero.under('PDFA').filter(row => row.data.annotationComment === 'look again').map(row => row.data.annotationText);
+    await until(open, () => mine().length, 8);
+    assert.deepEqual([mine(), bar.hidden], [[PIECE], true], view);
+  }
+});
+
+/* ---- the first page ---- */
+test('in the article a number after the name of an author is no button, and one in the text of the same page is', async () => {
+  const refs = Array.from({length: 9}, (_, i) => `${i + 1}. Writer${'ABCDEFGHI'[i]}, A. et al. Made-up reference on moss. J. Moss ${10 + i}, ${100 + i}-${120 + i} (20${10 + i}).`);
+  const {open} = await shelf({mode: 'read', leaves: {...LEAVES, PDFA: [['Mira Fenwick1 and Otto Brandel2,3', 'Institute of Moss, Northtown, Norland', 'Introduction', 'Mosses hold water for many weeks4 and their leaves close at noon5,6.', 'They open again when the rain is back, and nobody has counted them.'],
+    ['The walls were built of old stone, as others have shown7,8.', 'They stand in the rain.'], ['References', ...refs]]}});
+  await take(open, 'AAA');
+  await until(open, () => open.document.querySelector('#paper-article .art-sup'), 8);
+  assert.match(open.document.querySelector('#paper-article').textContent, /Mira Fenwick1 and Otto Brandel2,3/);
+  assert.deepEqual([...open.document.querySelectorAll('#paper-article .art-sup')].map(bit => bit.textContent), ['4', '5,6', '7,8']);
+});
+
+/* ---- one line down each side of a screen ---- */
+const WIDTHS = [320, 375, 390, 440, 568, 619, 620, 667, 744, 792, 793, 820, 844, 859, 860, 899, 900, 932, 1024, 1180, 1366, 1440, 1920];
+/* What a phone keeps free beside its screen: nothing, or a strip for its camera, on both sides or on the one that it is on. */
+const CAMERAS = [{}, {left: 47}, {left: 59, right: 0}, {left: 0, right: 59}];
+/* Every one of these windows of the page as it is now: where its line has to be, and how to ask for a thing and its ends. */
+function* everyWindow(open, widths = WIDTHS) {
+  const look = windowsOf(open);
+  for (const wide of widths) for (const camera of CAMERAS) {
+    const win = look({wide, ...camera}), free = Math.max(0, camera.left || 0, camera.right || 0), edge = Math.max(16, free), from = Math.max(edge, wide / 2 - 380);
+    const same = (names, line, how = 'inside') => {
+      for (const name of names) assert.deepEqual(win[how](open.document.querySelector(name)), line, `${name}, ${wide} wide, ${JSON.stringify(camera)}`);
+    };
+    const strips = name => { const node = open.document.querySelector(name), [a, b] = win.box(node), [c, d] = win.inside(node); return [b - a, c - a, b - d].map(n => Math.round(n * 10) / 10); };
+    yield {win, wide, free, edge, line: [from, wide - from], same, strips};
+  }
+}
+
+test('everything on a screen begins on one line and ends on one, in a window of any width and beside a camera', async () => {
+  const {open} = await shelf({mode: 'read'});
+  await take(open, 'AAA');
+  await until(open, () => open.document.querySelector('#paper-article .art-p'), 8);
+  for (const {win, wide, free, edge, line, same} of everyWindow(open)) {
+    same(['#main .title-row', '#main .top-row', '#main .filter-bar', '#scope', '#list', '#recent', '#settings .top', '#settings-body', '#collections .top', '#collections-body',
+      '#detail .top', '#detail-body', '#listen .top', '#listen-body', '#listen-sections', '#listen-seek', '#listen .player-meta', '#listen .deck', '#listen-rows',
+      '#paper .finder-row', '#paper-found', '#paper .jump-row', '#paper-msg', '#paper-bar .player-meta', '#paper-bar .player-row', '#paper-tr-head', '#paper-tr-body'], line);
+    // The navigator and a pinned figure stand under the reader's bar up to this width, and from there on beside the paper: then it is as wide as all of them.
+    same(['#paper .paper-row'], wide < 860 ? line : [edge, wide - edge]);
+    if (wide < 860) same(['#paper-nav .nav-head', '#paper-nav .nav-search', '#paper-nav-body'], line);
+    if (wide >= 620 && wide < 860) same(['#paper-pin-tabs', '#paper-pin .pin-head', '#paper-pin-cap'], line);
+    // A phone's own bar at the foot has always had less beside it. The bars are as wide as the window, whatever is on them.
+    if (wide >= 620) same(['#statusbar', '#pickbar'], line);
+    same(['#statusbar', '#pickbar', '#listen-bar', '#paper-bar', '#main .top', '#listen .top'], [0, wide], 'box');
+    // What hangs at the end of it: the way to the top, the letters down its edge, the menu under a button.
+    const right = name => win.box(open.document.querySelector(name))[1];
+    assert.deepEqual([right('#btn-top'), right('#rail'), right('#paper-menu')], [line[1], line[1] + 16, (wide < 860 ? line[1] : wide - edge) + 6], `${wide} wide`);
+    const [from, to] = win.box(on(open, 'pair'));
+    assert.deepEqual([from - line[0], to - from], [line[1] - to, Math.min(line[1] - line[0], wide < 620 ? wide : 520)], `the card of the home screen, ${wide} wide`);
+    // The text of a paper has a measure of its own, in the middle, and so has a figure that is looked at: they keep clear of the camera as well.
+    const [begins, ends] = win.inside(open.document.querySelector('#paper-article .art-inner'));
+    assert.deepEqual([begins, begins >= Math.max(20, free), ends - begins <= 640], [wide - ends, true, true], `the article, ${wide} wide`);
+    same(['#paper-lb'], [Math.max(10, free), wide - Math.max(10, free)]);
+    assert.equal(win.box(on(open, 'paper-bare-back'))[0], Math.max(12, free), `the way out with no bar over the paper, ${wide} wide`);
+    assert.deepEqual([win.box(on(open, 'paper-slider'))[0], win.last(on(open, 'paper-slider'), 'margin')], [line[0], '0'], 'a browser would put a little beside it');
+  }
+  // Folded to one line, the reader's bar keeps to it too.
+  on(open, 'paper-bar').classList.toggle('compact');
+  for (const {line, same} of everyWindow(open)) same(['#paper-bar'], line);
+  on(open, 'paper-bar').classList.toggle('compact');
+  for (const {line, same} of everyWindow(open)) same(['#paper-bar'], line);
+});
+
+test('what stands beside something else has its own edge on that side, and what the camera needs on the other', async () => {
+  const {open} = await shelf({mode: 'read'}), stage = on(open, 'paper-stage'), wideOnes = WIDTHS.filter(wide => wide >= 900);
+  open.window.innerWidth = 1180;
+  await press(open, '#list .row[data-key="AAA"]', 10);
+  assert.ok(open.document.body.classList.contains('split-detail'), 'the paper stands beside the library');
+  for (const {win, wide, edge, same} of everyWindow(open, wideOnes)) {
+    const [, middle] = win.box(on(open, 'main')), half = (wide - middle) / 2 - 394, there = [middle + Math.max(16, half), wide - Math.max(edge, half)];
+    assert.deepEqual([win.box(on(open, 'main'))[0], win.box(on(open, 'detail'))], [0, [middle, wide]], 'they share the window');
+    assert.equal(middle, 374 + edge, 'and the library is as wide as ever, whatever the camera takes');
+    same(['#main .title-row', '#main .top-row', '#main .filter-bar', '#list', '#statusbar', '#pickbar'], [edge, middle - 16]);
+    same(['#pair'], [edge, middle - 16], 'box');
+    assert.deepEqual(['btn-top', 'rail'].map(id => win.box(on(open, id))[1]), [middle - 16, middle]);
+    same(['#detail .top', '#detail-body'], there.map(at => Math.round(at * 10) / 10));
+  }
+  await press(open, '#detail .paper-start', 25);
+  for (const {wide, edge, strips} of everyWindow(open, wideOnes)) {
+    const beside = Math.min(340, wide * .32), pinned = Math.min(420, wide * .38), r = n => Math.round(n * 10) / 10;
+    for (const name of ['.nav-head', '.nav-search', '.nav-body']) assert.deepEqual(strips(`#paper-nav ${name}`), [r(beside + edge - 16), edge, 16], `${name}, ${wide} wide`);
+    for (const name of ['.pin-tabs', '.pin-head', '.pin-cap']) assert.deepEqual(strips(`#paper-pin ${name}`), [r(pinned + edge - 16), 16, edge], `${name}, ${wide} wide`);
+  }
+  // A translation under the paper has the navigator over it, on the one line again; beside the paper it begins where that ends.
+  stage.classList.add('tr-stack');
+  for (const {line, same} of everyWindow(open, wideOnes)) same(['#paper-nav .nav-head', '#paper-nav-body', '#paper-tr-head', '#paper-tr-body'], line);
+  stage.classList.replace('tr-stack', 'tr-side');
+  for (const {wide, edge, strips} of everyWindow(open)) {
+    if (wide < 620) for (const name of ['.pin-tabs', '.pin-head', '.pin-cap']) {
+      assert.deepEqual(strips(`#paper-pin ${name}`).slice(1), [edge, edge], `${name}, ${wide} wide`);
+    }
+    for (const name of ['#paper-tr-head', '#paper-tr-body']) assert.deepEqual(strips(name).slice(1), [16, edge], `${name}, ${wide} wide`);
+    if (wide <= 680) assert.deepEqual(strips('#paper-article .art-inner').slice(1), [edge, 16], `the article, ${wide} wide`);
+  }
+});
+
+test('the chosen filter is measured again when a paper opens beside the library, and when it is gone', async () => {
+  const {open} = await shelf(), track = on(open, 'filters'), chosen = track.querySelector('[aria-pressed="true"]'), beside = () => open.document.body.classList.contains('split-detail');
+  const pill = () => track.style.getPropertyValue('--ind-w');
+  track.getBoundingClientRect = () => ({left: 0, width: beside() ? 358 : 760});
+  chosen.getBoundingClientRect = () => ({left: 2, width: beside() ? 88 : 189});
+  open.window.innerWidth = 1180;
+  open.window.dispatchEvent(new open.window.Event('resize'));
+  assert.equal(pill(), '189px');
+  await press(open, '#list .row[data-key="AAA"]', 10);
+  assert.deepEqual([beside(), pill()], [true, '88px'], 'as wide as the choice is now, and not over the one beside it');
+  await press(open, '#back', 10);
+  assert.deepEqual([beside(), pill()], [false, '189px']);
+});
+
+/* ---- the two ends of what is read out ---- */
+test('at the very end of a paper a line of its last sentence is in sight, however little there is between the two bars', async () => {
+  const {open} = await openListening({fulltext: SEVEN}), body = on(open, 'listen-body'), bar = on(open, 'listen-bar'), told = name => on(open, 'listen').style.getPropertyValue(name);
+  const last = [...open.document.querySelectorAll('#listen .sent')].at(-1), sizes = [...open.document.querySelectorAll('#listen-size button')];
+  let high = 700, foot = 230;
+  Object.defineProperty(body, 'clientHeight', {configurable: true, get: () => high});
+  Object.defineProperty(bar, 'offsetHeight', {configurable: true, get: () => foot});
+  assert.ok(sizes.length >= 3);
+  for (const driving of [false, true]) {
+    [high, foot] = driving ? [700, 260] : [700, 230];
+    if (driving) await press(open, '#listen-drive', 5);
+    if (driving) assert.deepEqual([told('--bar'), told('--seen')], ['260px', '440px'], 'the bar is another height then, and the page is told at once');
+    for (const size of sizes) {
+      size.dispatchEvent(new open.window.Event('click', {bubbles: true}));
+      await open.settle(5);
+      const look = windowsOf(open);
+      for (const seen of [0, 39, 42, 60, 77, 94, 109, 130, 505]) {
+        high = foot + seen;
+        open.window.dispatchEvent(new open.window.Event('resize'));
+        const win = look({wide: 844, high}), px = (node, name) => win.px(node, win.last(node, name)), line = px(last, 'font-size') * Number(win.last(last, 'line-height'));
+        const blank = win.px(last, win.last(last, 'padding').split(' ')[0]), room = px(body, '--room') - foot, where = `${seen} to see, letters ${size.textContent}${driving ? ', driving' : ''}`;
+        assert.ok(room >= 0 && room <= 50, `${where}: ${room}`);
+        assert.ok(room === 0 || seen - room - blank >= line, `${where}: a line of ${line} in ${seen - room - blank}`);
+        if (seen >= 50 + blank + line + 3) assert.equal(room, 50, `${where}: room for the way back to the voice under it`);
+      }
+    }
+  }
+});
+
+test('what is said before the words come begins where they will', async () => {
+  const {open} = await openListening({fulltext: SEVEN}), widths = [320, 390, 568, 744, 844, 1180];
+  const begins = where => { const look = windowsOf(open), node = open.document.querySelector(where); return widths.map(wide => look({wide}).inside(node)); };
+  for (const driving of [false, true]) {
+    if (driving) await press(open, '#listen-drive', 5);
+    const words = begins('#listen .sent');
+    await press(open, '#listen-back', 5);
+    open.document.querySelector('#detail .listen-start').dispatchEvent(new open.window.Event('click'));
+    assert.match(open.document.querySelector('#listen-body > p').textContent, /본문을 가져오는 중/);
+    assert.deepEqual(begins('#listen-body > p'), words, driving ? 'driving' : 'at home');
+    await until(open, () => open.document.querySelector('#listen .sent'), 8);
+  }
+});
+/* ---- a request that is never answered: what waits for it does not wait for good ---- */
+/* A signal that swallows what the test says (`gone`): it has neither an answer nor an end, until the app lets go of it (`cut`) or
+   the test has the answer come after all (`come`, to so many of them). `there` says that Zotero had got it all the same, and `dead`
+   that such a request dies at once from now on. `out` is what was asked for. As in Chrome a question does not leave while the
+   same one is out, unless its answer is not to be kept. */
+function swallowing(server) {
+  const well = server.fetchImpl, held = [], on = new Set();
+  return Object.assign(server, {gone: null, there: false, dead: false, out: [], cut: [],
+    come(many = Infinity) { for (const go of held.splice(0, many)) go(); },
+    asked: so => server.out.filter(what => so.test(what)).length,
+    fetchImpl: async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      const what = `${init.method || 'GET'} ${url.pathname.replace(/^\/users\/\d+/, '')}${url.search}`;
+      if (on.has(what) && init.cache !== 'no-store') return new Promise(() => {});
+      server.out.push(what);
+      if (!server.gone || !server.gone.test(what)) return well(input, init);
+      if (server.dead) throw new TypeError('Load failed');
+      const answer = server.there ? await well(input, init) : null;
+      on.add(what);
+      return new Promise((resolve, reject) => {
+        let over = false;
+        const end = () => { const first = !over; over = true; on.delete(what); return first; };
+        held.push(async () => { if (end()) resolve(answer || await well(input, init)); });
+        if (init.signal) init.signal.addEventListener('abort', () => { if (end()) { server.cut.push(what); realAfter(() => reject(new DOMException('Fetch is aborted', 'AbortError')), 1); } });
+      });
+    }});
+}
+/* What Zotero has listed, a piece at a time as the test hands them out. */
+function inPieces(text, many) {
+  let push = null, over = null;
+  const bytes = new TextEncoder().encode(text), size = Math.ceil(bytes.length / many);
+  const body = new ReadableStream({start(c) { push = part => c.enqueue(part); over = how => (how ? c.error(how) : c.close()); }});
+  return {body, next: i => push(bytes.slice(i * size, (i + 1) * size)), end: how => over(how)};
+}
+const syncing = open => on(open, 'btn-sync').classList.contains('spinning');
+const syncSays = open => on(open, 'sync-state').textContent;
+/* A library the Mac has changed since: one paper is new here, one has another name, and one is gone. */
+async function changedSince() {
+  const server = swallowing(livingServer()), open = await boot({server});
+  await open.settle();
+  server.mac.edit('P2', {title: 'Renamed on the Mac'});
+  server.mac.add('N1', 'Added on the Mac');
+  server.mac.erase('P3');
+  server.out.length = 0;
+  return {open, server, to: ['Added on the Mac', 'Paper 1', 'Renamed on the Mac']};
+}
+const QUESTIONS = {collections: /^GET \/collections\?since/, papers: /^GET \/items\?since/, 'what was thrown away': /^GET \/deleted/};
+
+test('a question of the sync that is swallowed is asked again, and the sync comes to its end by itself', async () => {
+  for (const [what, so] of Object.entries(QUESTIONS)) {
+    const {open, server, to} = await changedSince(), pass = goingBy();
+    server.gone = so;
+    await syncNow(open, 15);
+    assert.deepEqual([server.asked(so), syncing(open)], [1, true], what);
+    pass(19);
+    await open.settle(5);
+    assert.equal(server.asked(so), 1, `${what}: slow is not lost`);
+    server.gone = null;                        // there is a signal again, and nothing says so
+    pass(1);
+    await open.settle(40);
+    assert.equal(server.asked(so), 2, `${what}: asked once more`);
+    assert.deepEqual([shownTitles(open).sort(), syncing(open)], [to, false], what);
+    assert.match(syncSays(open), /건 갱신|최신/, what);
+    assert.equal(open.storage.get('np.version'), String(server.version), `${what}: and it knows how far it has got`);
+    assert.equal(server.cut.length, 1, `${what}: the first is let go of, and is not in the way of the next one`);
+  }
+});
+
+test('a sync that nobody answers says so and is over, and the next one brings everything', async () => {
+  for (const [what, so] of Object.entries(QUESTIONS)) {
+    const {open, server, to} = await changedSince(), pass = goingBy(), from = open.storage.get('np.version');
+    server.gone = so;
+    await syncNow(open, 15);
+    await syncNow(open, 5);
+    assert.equal(server.asked(so), 1, `${what}: pressed again while it is on, nothing is asked twice`);
+    pass(20);
+    await open.settle(10);
+    assert.deepEqual([server.asked(so), syncing(open), syncSays(open)], [2, true, '신호를 기다리는 중…'], what);
+    pass(20);
+    await open.settle(10);
+    assert.deepEqual([syncing(open), syncSays(open)], [false, '오프라인'], what);
+    assert.equal(server.cut.length, 2, `${what}: and what was out is let go of`);
+    assert.equal(open.storage.get('np.version'), from, `${what}: what it did not hear it does not think it has`);
+    if (what === 'papers') { await pastPatience(); assert.equal(server.asked(so), 2, 'nor does it go on asking'); }
+    server.gone = null;
+    await syncNow(open);
+    assert.deepEqual([shownTitles(open).sort(), syncing(open)], [to, false], what);
+    assert.equal(open.storage.get('np.version'), String(server.version), what);
+  }
+});
+
+test('an answer that is slow is used whenever it comes, though it was asked for again meanwhile', async () => {
+  for (const [late, dies] of [[5], [25], [39], [25, true]]) {
+    const {open, server, to} = await changedSince(), pass = goingBy(), say = `${late} seconds${dies ? ', and there is no signal for the second' : ''}`;
+    server.gone = /^GET \/items\?since/;
+    await syncNow(open, 15);
+    for (let gone = 1; gone <= late; gone++) { if (dies && gone === 20) server.dead = true; pass(1); await open.settle(1); }
+    assert.deepEqual([server.asked(server.gone), syncing(open)], [late < 20 ? 1 : 2, true], say);
+    server.dead = false;
+    server.come(1);                            // the first of them
+    await open.settle(40);
+    assert.deepEqual([shownTitles(open).sort(), syncing(open)], [to, false], say);
+    assert.match(syncSays(open), /건 갱신/);
+    assert.equal(server.asked(/^GET \/items\?since/), late < 20 ? 1 : 2, 'and it is not asked for once more');
+    pass(20); pass(20);                        // nothing goes off after that
+    await open.settle(5);
+    assert.deepEqual([syncing(open), server.cut.length], [false, late < 20 || dies ? 0 : 1], `${say}: and the other is let go of`);
+  }
+});
+
+test('papers that come a little at a time are waited for as long as they come, and asked for again when they stop', async () => {
+  for (const how of ['slow', 'stops', 'breaks off']) {
+    const {open, server, to} = await changedSince(), pass = goingBy(), well = server.fetchImpl;
+    let parts = null, begin = null, first = true;
+    server.fetchImpl = async (input, init) => {
+      const answer = await well(input, init);
+      if (!first || !/\/items\?since/.test(String(input))) return answer;
+      first = false;
+      parts = inPieces(await answer.text(), 6);
+      await new Promise(go => { begin = go; });
+      return new Response(parts.body, {status: 200, headers: answer.headers});
+    };
+    open.window.fetch = globalThis.fetch = server.fetchImpl;
+    await syncNow(open, 15);
+    pass(15); begin(); await open.settle(3); pass(15);                             // that there is an answer is something heard as well
+    for (let i = 0; i < 4; i++) { parts.next(i); await open.settle(3); pass(15); await open.settle(1); }
+    assert.deepEqual([server.asked(/^GET \/items\?since/), syncing(open)], [1, true], how);
+    if (how === 'slow') { parts.next(4); parts.next(5); parts.end(); }
+    if (how === 'breaks off') parts.end(new TypeError('Load failed'));
+    if (how === 'stops') { pass(5); await open.settle(5); }
+    await until(open, () => !syncing(open), 8);
+    assert.deepEqual([shownTitles(open).sort(), syncing(open)], [to, false], how);
+    assert.equal(server.asked(/^GET \/items\?since/), how === 'slow' ? 1 : 2, how);
+    assert.equal(say(open) || '', '1건이 삭제되어 함께 지웠습니다', `${how}: and nothing is said of it`);
+  }
+});
+
+test('a library that is being taken in does not stop at a page that is swallowed', async () => {
+  const server = swallowing(livingServer(150)), open = await boot({server}), second = /^GET \/items\?includeTrashed=1&limit=100&start=100/;
+  await open.settle();
+  const here = open.window.indexedDB._stores.get('items');
+  assert.equal(here.size, 150);
+  for (const there of [true, false]) {
+    here.clear();
+    open.storage.delete('np.version');
+    const pass = goingBy();
+    server.out.length = 0;
+    server.gone = second;
+    await syncNow(open, 25);
+    assert.deepEqual([server.asked(second), here.size, syncing(open)], [1, 100, true]);
+    if (there) server.gone = null;
+    pass(20);
+    await open.settle(40);
+    if (there) assert.deepEqual([server.asked(second), here.size, syncing(open), open.storage.get('np.version')], [2, 150, false, String(server.version)]);
+    else {
+      pass(20);
+      await open.settle(20);
+      // What did come stays here, and the phone does not think that it is all there is.
+      assert.deepEqual([here.size, syncing(open), syncSays(open), open.storage.get('np.version') || ''], [100, false, '오프라인', '']);
+    }
+  }
+});
+
+test('the check of the whole library lets go as well, and is made another time', async () => {
+  for (const so of [/format=versions/, /itemKey=/]) {
+    const {open, server, to} = await changedSince();
+    // Jumped over once, as v55 did, so that it is only to be found by its name.
+    open.storage.set('np.version', String(server.version));
+    open.storage.delete('np.checked');
+    const pass = goingBy();
+    server.gone = so;
+    await syncNow(open, 25);
+    assert.deepEqual([server.asked(so), syncing(open)], [1, true], String(so));
+    pass(20);
+    await open.settle(5);
+    pass(20);
+    await open.settle(10);
+    assert.deepEqual([server.asked(so), syncing(open), open.storage.has('np.checked')], [2, false, false], String(so));
+    server.gone = null;
+    await syncNow(open);
+    assert.deepEqual([shownTitles(open).sort(), open.storage.has('np.checked')], [to, true], String(so));
+  }
+});
+
+test('once it is given up nothing more is said or asked, though it had been tried before', async () => {
+  const {open, server} = await changedSince(), pass = goingBy(), so = QUESTIONS.collections;
+  Object.assign(server, {gone: so, dead: true});               // the first dies on its way out, and the one after it is swallowed
+  await syncNow(open, 10);
+  server.dead = false;
+  await until(open, () => server.asked(so) === 2, 5);
+  pass(20); await open.settle(5); pass(20); await open.settle(10);
+  assert.deepEqual([server.asked(so), syncing(open), syncSays(open)], [3, false, '오프라인']);
+  await pastPatience();
+  assert.deepEqual([server.asked(so), syncSays(open)], [3, '오프라인']);
+});
+
+test('what is given up with the account it was of is not asked for once more under it', async () => {
+  const {open, first, use} = await twoAccounts(), server = swallowing(first), asked = () => [/^PATCH/, /^GET \/collections/].map(server.asked);
+  server.gone = /^PATCH|^GET \/collections/;
+  tap(open, '#detail .seg', '완료');
+  await syncNow(open, 15);
+  assert.deepEqual(asked(), [1, 1]);
+  await use(OTHERS);
+  assert.deepEqual([asked(), server.cut.length, shownTitles(open)], [[1, 1], 2, ['A paper of the other']]);
+  await pastPatience();
+  assert.deepEqual(asked(), [1, 1]);
+});
+
+test('a library that is to be taken in anew stays as it is until there is a signal for that', async () => {
+  const {open, server, to} = await changedSince(), pass = goingBy(), here = open.window.indexedDB._stores.get('items');
+  server.gone = QUESTIONS.collections;
+  await syncNow(open, 10);
+  await press(open, '#btn-settings-main', 10);
+  const go = label => [...open.document.querySelectorAll('#settings-body .set-go')].find(b => b.textContent === label).dispatchEvent(new open.window.Event('click'));
+  go('라이브러리 다시 받기');
+  go('처음부터 다시 받을까요? · 확인');
+  pass(20); await open.settle(5); pass(20); await open.settle(20);
+  assert.deepEqual([here.size, syncing(open), syncSays(open)], [3, false, '오프라인']);
+  assert.equal(server.asked(/^GET \/collections\?limit/), 0, 'it is not begun without one');
+  server.gone = null;
+  await syncNow(open);
+  await until(open, () => !syncing(open), 5);
+  assert.deepEqual([shownTitles(open).sort(), here.size, open.storage.get('np.version')], [to, 3, String(server.version)]);
+});
+
+test('a change that nobody answers does not keep the others, nor the sync, and is there once', async () => {
+  for (const there of [false, true]) {
+    const server = swallowing(badDay(livingServer(3))), open = await boot({server});
+    await open.settle();
+    server.busy = true;
+    for (const [key, text] of [['P1', '완료'], ['P2', '읽는 중']]) {
+      await press(open, `#list .row[data-key="${key}"]`, 20);
+      tap(open, '#detail .seg', text);
+      await open.settle(20);
+    }
+    assert.equal(waits(open), 2);
+    server.busy = false;
+    const pass = goingBy();
+    server.mac.add('N1', 'Added on the Mac');
+    Object.assign(server, {gone: /^PATCH \/items\/P1/, there});
+    server.out.length = 0;
+    await syncNow(open, 25);
+    assert.deepEqual([server.asked(/^PATCH/), chip(open), syncing(open)], [1, '보내는 중…', true]);
+    pass(20);
+    await open.settle(5);
+    assert.deepEqual([server.asked(/^PATCH/), chip(open)], [1, '보내는 중…'], 'a change is not asked for twice at once');
+    pass(20);
+    await open.settle(20);
+    assert.deepEqual([waits(open), on(open, 'held').disabled, syncing(open), server.cut.length], [2, false, false, 1]);
+    assert.ok(shownTitles(open).includes('Added on the Mac'), 'the sync itself is done');
+    await pastPatience();
+    assert.equal(server.asked(/^PATCH/), 1, 'and what was let go of is not sent once more by itself');
+    server.gone = null;
+    await sendNow(open, 40);
+    assert.deepEqual([statusTags(server.row('P1')), statusTags(server.row('P2')), waiting(open), chip(open)], [['/done'], ['/reading'], 0, '']);
+  }
+});
+
+test('a note that nobody answers is kept and said to be, wherever the reader is by then, and is there once', async () => {
+  for (const there of [false, true]) for (const moved of [false, true]) {
+    const {open, zotero} = await papersPage(), well = zotero.fetchImpl, server = swallowing(zotero);
+    let posted = null;
+    open.window.fetch = globalThis.fetch = (...asked) => { if ((asked[1] || {}).method === 'POST') posted ||= asked; return server.fetchImpl(...asked); };
+    const pass = goingBy();
+    Object.assign(server, {gone: /^POST/, there});
+    jot('a thought')(open);
+    await open.settle(15);
+    assert.deepEqual([server.asked(/^POST/), chip(open)], [1, ''], 'it is on its way');
+    if (moved) { await press(open, '#back', 8); await press(open, '#list .row[data-key="P2"]', 20); }
+    pass(20); await open.settle(5);
+    assert.deepEqual([server.asked(/^POST/), chip(open)], [1, '']);
+    pass(20); await open.settle(15);
+    assert.equal(chip(open), '보낼 변경 1건', `${there} ${moved}`);
+    assert.equal(say(open), '신호가 없어 메모를 저장해 두었습니다. 연결되면 보냅니다');
+    if (moved) assert.doesNotMatch(on(open, 'detail').textContent, /a thought/, 'and it is not put with the notes of the other paper');
+    server.gone = null;
+    if (moved && !there) await well(...posted);        // what gets to Zotero only now is not there twice either
+    await open.settle(10);
+    await sendNow(open, 40);
+    assert.deepEqual([notesIn(zotero), waiting(open), chip(open)], [['old words', 'a thought'], 0, ''], `${there} ${moved}`);
+  }
+});
+
+test('what the Mac has said while nobody answered here is the last word, where this had got there', async () => {
+  for (const there of [true, false]) {
+    const {open, zotero} = await papersPage(), server = swallowing(zotero);
+    open.window.fetch = globalThis.fetch = server.fetchImpl;
+    const pass = goingBy();
+    Object.assign(server, {gone: /^PATCH/, there});
+    tap(open, '#detail .seg', '완료');
+    await open.settle(15);
+    pass(20); await open.settle(5); pass(20); await open.settle(15);
+    assert.equal(chip(open), '보낼 변경 1건');
+    server.mac.edit('P1', {tags: [{tag: '/reading', type: 1}], ...macsAt(there ? 1 : -1)});
+    server.gone = null;
+    await sendNow(open, 40);
+    assert.deepEqual([statusTags(server.row('P1')), waiting(open)], [[there ? '/reading' : '/done'], 0]);
+    assert.equal(say(open), there ? '다른 곳에서 나중에 바꾼 것을 그대로 두었습니다' : '다른 곳에서 바꾼 것을 여기서 고른 것으로 바꿨습니다');
+  }
+});
+
+test('a long note is given the longer to go up, and is let go of all the same when nobody answers', async () => {
+  for (const comes of [true, false]) {
+    const {open, zotero} = await papersPage(), server = swallowing(zotero), words = 'word '.repeat(9000).trim();
+    open.window.fetch = globalThis.fetch = server.fetchImpl;
+    const pass = goingBy();
+    server.gone = /^POST/;
+    jot(words)(open);
+    await open.settle(15);
+    for (let i = 0; i < 3; i++) { pass(20); await open.settle(5); }
+    assert.deepEqual([server.asked(/^POST/), server.cut.length, chip(open)], [1, 0, ''], 'after a minute it is still on its way');
+    if (comes) server.come(); else pass(20);
+    await open.settle(20);
+    assert.deepEqual([server.cut.length, chip(open)], comes ? [0, ''] : [1, '보낼 변경 1건']);
+    server.gone = null;
+    if (!comes) await sendNow(open, 40);
+    assert.deepEqual([notesIn(zotero), waiting(open)], [['old words', words], 0]);
+  }
+});
+
+test('what a reader has opened is not given up with the rest, and is there whenever it comes', async () => {
+  for (const [what, slow, button, there] of [
+    ['its words', /PDFA\/fulltext/, '.listen-start', open => said(open).some(line => /Retrons guard the cell/.test(line))],
+    ['its file', /PDFA\/file/, '.paper-start', open => sheetsShown(open) === 3],
+    ['its file, to be kept', /PDFA\/file/, '.pdf-offline-btn', open => keptFiles(open).includes('PDFA')],
+    ['which files it has', /AAA\/children/, '.paper-start', open => sheetsShown(open) === 3]
+  ]) {
+    const {open, server} = await tunnel({slow: url => slow.test(url)}), pass = goingBy();
+    await take(open, 'AAA', {button, rounds: 15});
+    const asked = server.waiting.length;
+    assert.ok(asked, what);
+    for (let i = 0; i < 5; i++) { pass(20); await open.settle(3); }
+    assert.equal(server.waiting.length, asked, `${what}: it is not asked for again by itself`);
+    server.come();
+    await until(open, () => there(open), 5);
+    assert.ok(there(open), what);
+  }
+});
+
+test('a server that asks to be left alone is left alone, and is not asked once more meanwhile', async () => {
+  const {open, server, to} = await changedSince(), pass = goingBy(), well = server.fetchImpl;
+  let busy = true;
+  server.fetchImpl = async (input, init) => {
+    const answer = await well(input, init);
+    return busy && /\/collections/.test(String(input)) ? new Response('', {status: 503, headers: {'Retry-After': '20'}}) : answer;
+  };
+  open.window.fetch = globalThis.fetch = server.fetchImpl;
+  await syncNow(open, 15);
+  assert.match(syncSays(open), /서버가 바빠 20초 기다립니다/);
+  assert.equal(server.asked(/collections/), 1);
+  busy = false;
+  pass(20);
+  await open.settle(40);
+  assert.equal(server.asked(/collections/), 2, 'once, when the time it asked for was over');
+  assert.deepEqual([shownTitles(open).sort(), syncing(open)], [to, false]);
 });
 
 /* ---- what was left over: a voice that cannot be followed, a paper that would not open, what is hidden, and what is said of no signal ---- */
@@ -8482,7 +11969,7 @@ test('a bar that is longer than a narrow phone is wide moves under a finger, and
   const css = read('app.css').replace(/\/\*[\s\S]*?\*\//g, ''), rule = what => new RegExp(`(?:^|\\n)${what.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`).exec(css)?.[1] || '';
   for (const bar of ['.tr-head', '.paper-sub']) assert.match(rule(bar), /overflow-x:auto/, bar);
   assert.match(rule('.tr-head .icon-btn'), /position:sticky; inset-inline-end:0;/);
-  assert.match(rule('.tr-head .icon-btn::after'), /inset:0 calc\(-1 \* var\(--edge\)\)[^}]*background:/, 'and what moves goes under it, up to the edge');
+  assert.match(rule('.tr-head .icon-btn::after'), /inset:0 calc\(-1 \* var\(--right\)\)[^}]*background:/, 'and what moves goes under it, up to the edge');
   // With nothing to go under it, nothing is painted over the end of the button before it.
   assert.match(rule('.tr-head .icon-btn::after'), /opacity:0/);
   assert.match(rule('.tr-head.head-goes-on .icon-btn::after'), /opacity:1/);
@@ -9931,7 +13418,7 @@ test('v49 queue stability: stable Zotero-Write-Token replay, 412 dedup, refused 
   assert.ok(doneBtn && readBtn, 'detail sheet exposes status buttons');
   doneBtn.dispatchEvent(new open.window.Event('click'));
   // PATCH retries once after 700-950ms backoff before queuing offline.
-  for (let i = 0; i < 30 && open.window.indexedDB._stores.get('queue').size === 0; i++) {
+  for (let i = 0; i < 30 && !/저장해 두었습니다/.test(say(open)); i++) {
     await new Promise(r => realAfter(r, 60));
   }
   assert.equal(open.window.indexedDB._stores.get('queue').size, 1, 'offline status change queued');
@@ -9997,7 +13484,7 @@ test('v49 structural improvements: file_meta mirror, O(log N) scroll binary sear
       'np.user': '90000001', 'np.key': 'k'.repeat(24),
       'np.db.app': 'DBAPP', 'np.db.refresh': 'DBREF', 'np.db.access': 'DBACC', 'np.db.until': String(Date.now() + 1e7),
       'np.gd.client': 'GDCLI', 'np.gd.access': 'GDACC', 'np.gd.until': String(Date.now() + 1e7),
-      'np.at.AAA': '12', 'np.page.AAA': '3', 'np.recent': '["retron"]'
+      'np.at.AAA': '12', 'np.page.AAA': '3', 'np.art.at.AAA': '{"page":3}', 'np.recent': '["retron"]'
     }
   });
   await open.settle(20);
@@ -10102,6 +13589,7 @@ test('v49 structural improvements: file_meta mirror, O(log N) scroll binary sear
   assert.equal(open.storage.get('np.user'), '99999999');
   assert.equal(open.storage.has('np.at.AAA'), false, 'P2-9: cleared old per-paper listen progress');
   assert.equal(open.storage.has('np.page.AAA'), false, 'P2-9: cleared old per-paper page number');
+  assert.equal(open.storage.has('np.art.at.AAA'), false, 'and the words it was left at');
   assert.equal(open.storage.has('np.recent'), false, 'P2-9: cleared old recent searches');
   assert.equal(open.window.indexedDB._stores.get('files').size, 0, 'P2-9: cleared old cached PDFs');
   assert.deepEqual([waiting(open), open.storage.has('np.held'), base.sent.filter(r => r.path.startsWith('/users/99999999') && r.method !== 'GET')],
@@ -10466,5 +13954,320 @@ test('v54 iPad: Master-Detail split view, native Zotero ink posting & offline qu
     assert.ok(offline.queueId, 'assigned IndexedDB queueId for undo/sync');
   } finally {
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('a silent question about a queued translation releases sync and the writes behind it after forty seconds', async () => {
+  const {open, zotero} = await translatedAs([]);
+  await translateAll(open);
+  await withoutSignal(zotero, () => saveTranslation(open));
+  hold(open, {kind: 'status', key: 'BBB', value: 'done', at: Date.now() + 1000});
+  const pass = goingBy();
+  let asked = 0;
+  zotero.how = ({method, path}) => method === 'GET' && /AAA\/children/.test(path) ? (asked++, new Promise(() => {})) : null;
+  await syncNow(open, 50);
+  pass(20);
+  await open.settle(10);
+  pass(20);
+  await open.settle(40);
+  assert.deepEqual([asked, syncing(open), waiting(open)], [2, false, 2]);
+  zotero.how = null;
+  await sendNow(open, 60);
+  assert.deepEqual([waiting(open), statusTags(zotero.row('BBB'))], [0, ['/done']]);
+});
+
+test('a refused memo survives both another memo and removal of its mark', async () => {
+  const made = await living(), words = 'on the train';
+  const open = await bothAt(WAYS[1], made, memo(words), mac => mac.edit('MARKAAA', {annotationComment: 'Mac', ...macsAt(5)}),
+    next => /못 보낸/.test(chip(next)));
+  const left = () => queued(open).filter(row => row.refused).map(row => row.value.comment);
+  await memo('more')(open);
+  await until(open, () => made.mark().annotationComment === 'more', 5);
+  assert.deepEqual(left(), [words]);
+  await touch(open);
+  tap(open, '#paper-mark', '지우기');
+  await until(open, () => !made.zotero.row('MARKAAA'), 8);
+  await open.settle(20);
+  assert.deepEqual(left(), [words]);
+});
+
+test('a multiline draft stays over the article and PDF, survives Escape and a restart, and goes with the mark', async () => {
+  for (const view of ['read', 'pdf']) {
+    const first = await opening(), words = 'Part one\n\nsecond-\npart';
+    const edit = async ({open, come}) => {
+      lettered();
+      if (view === 'pdf') { come(); await open.settle(30); await turnTo(open, 'pdf'); }
+      await (view === 'pdf' ? holdOnPage : holdWords)(open, PIECE);
+      tap(open, '#paper-mark', '메모');
+      return open.document.querySelector('.mark-note-input');
+    };
+    const input = await edit(first), {open, zotero} = first;
+    assert.equal(input.tagName, 'TEXTAREA');
+    input.value = words;
+    input.dispatchEvent(new open.window.Event('input'));
+    on(open, view === 'pdf' ? 'paper-view' : 'paper-article').dispatchEvent(new open.window.Event('click'));
+    first.come();
+    await open.settle(30);
+    assert.equal(open.document.querySelector('.mark-note-input')?.value, words);
+    input.dispatchEvent(Object.assign(new open.window.Event('keydown', {bubbles: true}), {key: 'Escape'}));
+    assert.ok(on(open, 'paper-mark').hidden && !on(open, 'paper').hidden);
+    const other = await opening({start: ({zotero, ...args}) => shelf({...args,
+      stored: {'np.user': OTHERS.user, 'np.key': OTHERS.key,
+        ...Object.fromEntries([...open.storage].filter(([key]) => key.startsWith('np.markDraft.')))},
+      zotero: {sent: zotero.sent, fetchImpl: (url, options) =>
+        zotero.fetchImpl(String(url).replace(OTHERS.user, '90000001'), options)}
+    })});
+    assert.equal((await edit(other)).value, '', 'another account cannot read this draft');
+    other.come();
+    const back = await opening({zotero, start: anew(open)});
+    const restored = await edit(back);
+    assert.equal(restored.value, words);
+    restored.value = '';
+    restored.dispatchEvent(new back.open.window.Event('input'));
+    assert.ok(![...back.open.storage.values()].includes(words));
+    restored.value = words;
+    restored.dispatchEvent(new back.open.window.Event('input'));
+    tap(back.open, '#paper-mark', '메모 저장');
+    back.come();
+    await until(back.open, () => lineIn(zotero).length, 8);
+    await back.open.settle(20);
+    assert.equal(lineIn(zotero)[0][1], words);
+    assert.ok(![...back.open.storage.values()].includes(words));
+  }
+});
+
+test('editing a multiline Mac memo preserves its blank lines', async () => {
+  const words = 'first\n\nsecond', {open, mark} = await living({before: z => z.mac.edit('MARKAAA', {annotationComment: words})});
+  await touch(open);
+  tap(open, '#paper-mark', '메모');
+  const input = open.document.querySelector('.mark-note-input');
+  assert.equal(input.value, words);
+  input.value += '.';
+  tap(open, '#paper-mark', '메모 저장');
+  await open.settle(40);
+  assert.equal(mark().annotationComment, words + '.');
+});
+
+test('a v58 colour change need not make the memo on the same mark a conflict', async () => {
+  for (const changed of [false, true]) {
+    const {open, mark, zotero} = await living({before: z => z.mac.edit('MARKAAA', {annotationComment: 'old memo'})});
+    const version = zotero.row('MARKAAA').version, key = 'MARKAAA';
+    hold(open, {kind: 'recolour', key, value: {key, version, colour: '#2ea8e5'}},
+      {kind: 'comment', key, value: {key, version, comment: 'corrected'}});
+    if (changed) zotero.mac.edit(key, {annotationComment: 'Mac'});
+    await sendNow(open, 60);
+    assert.deepEqual([mark().annotationColor, mark().annotationComment, waiting(open)], ['#2ea8e5', changed ? 'Mac' : 'corrected', Number(changed)]);
+  }
+});
+
+test('sync leaves the pieces of a Mac voice that is still coming in', async () => {
+  const {open, idb, big} = await longVoice(11, {stops: 9, how: 'hangs'});
+  await until(open, () => piecesOf(idb).length === 2, 10);
+  await syncNow(open, 60);
+  assert.equal(piecesOf(idb).length, 2);
+  big.stops = Infinity;
+  big.go();
+  await until(open, () => isKept(idb), 10);
+  assert.deepEqual([piecesOf(idb).length, big.asked], [3, 1]);
+});
+
+async function lostMarkWithMemo() {
+  const {open, zotero} = await living({mode: 'read'});
+  lose(zotero, 'POST');
+  await asksFor(open, PIECE, 'check this');
+  await until(open, () => waits(open), 6);
+  assert.equal(marksIn(zotero, 'highlight').length, 1);
+  tap(open, '#paper-mode', 'PDF');
+  await open.settle(20);
+  open.document.querySelector('#paper-view .pdf-page').getBoundingClientRect = () => ({left: 0, top: 0, right: 612, bottom: 792, width: 612, height: 792});
+  const [[l, b, r, t]] = JSON.parse(queued(open)[0].value.annotationPosition).rects;
+  on(open, 'paper-view').dispatchEvent(Object.assign(new open.window.Event('click', {bubbles: true}), {clientX: (l + r) / 2, clientY: 792 - (b + t) / 2}));
+  await open.settle(5);
+  return {open, zotero};
+}
+
+test('rubbing out a mark offline after a lost answer carries its memo through the next flush', async () => {
+  const {open, zotero} = await lostMarkWithMemo();
+  await withoutSignal(zotero, async () => {
+    tap(open, '#paper-mark', '지우기');
+    await until(open, () => queued(open).some(row => row.kind === 'unmark') && waits(open), 10);
+  });
+  assert.deepEqual(queued(open).find(row => row.kind === 'unmark').known, ['check this']);
+  await sendNow(open, 60);
+  assert.deepEqual([waiting(open), marksIn(zotero, 'highlight')], [0, []]);
+});
+
+test('a mark rubbed out after a lost answer knows its own memo', async () => {
+  const {open, zotero} = await lostMarkWithMemo();
+  tap(open, '#paper-mark', '지우기');
+  await until(open, () => !waiting(open), 6);
+  await open.settle(20);
+  assert.deepEqual(marksIn(zotero, 'highlight'), []);
+});
+
+test('a refused comment explains what Send again does, including a refusal from an older build', async () => {
+  const {open} = await living();
+  hold(open, {kind: 'comment', key: 'MARKAAA', value: {comment: 'here'}, refused: 412, why: 'Refresh'});
+  await listOf(open);
+  await choose(open, menuSays(open).find(row => /^주석 메모/.test(row)));
+  assert.match(menuSays(open)[0], /다시 보내기.*아래에 이어/);
+});
+
+test('a read-only switch reports unsent changes and lets the reader clear only those after confirmation', async () => {
+  const {open, use} = await twoAccounts({write: false});
+  hold(open, {kind: 'note', key: 'P1', value: 'private words', refused: 413});
+  await use(OTHERS);
+  assert.match(say(open), /쓰기 권한.*앞 계정/);
+  const row = () => open.document.querySelector('#settings .previous-writes');
+  assert.match(row().textContent, /앞 계정.*1건.*지우기/);
+  assert.ok(!row().textContent.includes('private words'));
+  hold(open, {kind: 'note', key: 'Q1', value: 'still here', refused: 413});
+  row().click();
+  tap(open, '#settings .set-confirm-row', '취소');
+  assert.equal(parked(open).length, 1);
+  row().click();
+  tap(open, '#settings .set-confirm-row', '앞 계정 변경 지우기');
+  await open.settle(30);
+  assert.deepEqual([parked(open), queued(open).map(r => r.value), !!row()], [[], ['still here'], false]);
+});
+
+test('each English phone voice warning fits the short landscape strip', async () => {
+  const {default: en} = await import('../en.js');
+  const warnings = Object.entries(en).filter(([key]) => key.startsWith('폰 음성 ·'));
+  assert.equal(warnings.length, 4);
+  for (const [, message] of warnings) assert.ok(message.length <= 78, message);
+});
+
+test('online and foreground events do not storm the Mac folder between retries', async () => {
+  const cloud = voicesIn(), open = await boot({server: train({dropbox: cloud}), stored: CONNECTED});
+  await until(open, () => voiced(open).length);
+  const clock = skipping(), lists = () => cloud.asked.filter(what => /list_folder/.test(what)).length;
+  cloud.wrong = /list_folder/;
+  await syncNow(open);
+  const was = lists();
+  for (let i = 0; i < 8; i++) {
+    open.window.dispatchEvent(new open.window.Event('online'));
+    open.document.dispatchEvent(new open.window.Event('visibilitychange'));
+    await open.settle(5);
+  }
+  assert.ok(lists() <= was + 1);
+  const next = lists();
+  clock.pass(clock.next());
+  await open.settle(20);
+  assert.equal(lists(), next + 1);
+});
+
+test('an older refused note deletion can be queued again offline', async () => {
+  const {open, server} = await papersPage();
+  if (!open.document.querySelector('#detail .note-item')) await press(open, '#list .row[data-key="P1"]', 20);
+  hold(open, {kind: 'noteDelete', key: 'NOTE', value: {key: 'NOTE', version: server.row('NOTE').version}, refused: 403});
+  await withoutSignal(server, async () => {
+    tap(open, '#detail .note-item', '삭제');
+    await open.settle(3);
+    tap(open, '#detail .note-item', '정말 삭제');
+    await open.settle(70);
+  });
+  assert.deepEqual(queued(open).map(row => [row.kind, !!row.refused]), [['noteDelete', false]]);
+  assert.doesNotMatch(say(open), /저장 공간/);
+});
+
+test('the English badge and notifications name the same refused list', async () => {
+  const {default: en} = await import('../en.js');
+  const labels = Object.entries(en).filter(([k]) => /못 보낸 변경|못 보낸 \{1\}건|Zotero가 받지 않은 변경|따로 두었습니다$/.test(k) && !/새 메모/.test(k));
+  assert.ok(labels.length >= 6);
+  for (const [, message] of labels) assert.ok(message.includes('Not taken by Zotero'), message);
+});
+
+test('pausing after tapping a sentence while the Mac voice is returning stays paused', async () => {
+  const cloud = voicesIn(), {open} = await heardWith(cloud, {played: true}), audio = open.audios.at(-1);
+  audio.to(41);
+  await open.settle(5);
+  Object.assign(cloud, {wrong: /./, how: 'late'});
+  audio.fire('error');
+  await open.settle(5);
+  assert.match(on(open, 'listen-where').textContent, /다시 받는 중/);
+  await press(open, '#listen .sent', 3);
+  await press(open, '#listen-play', 3);
+  assert.ok(!goingOn(open));
+  cloud.wrong = null;
+  cloud.come();
+  await until(open, () => open.audios.at(-1) !== audio, 5);
+  await open.settle(10);
+  assert.deepEqual([goingOn(open), plays(open), speaks(open)], [false, false, false]);
+});
+
+test('opening a different PDF leaves the other file’s pick untouched', async () => {
+  const {open, zotero, come} = await opening();
+  hold(open, {kind: 'pick', key: 'PDFB', value: {parentItem: 'PDFB', annotationType: 'highlight', annotationText: PIECE,
+    annotationColor: '#ffd400', annotationComment: 'mine', find: {pageHint: 1}}});
+  come();
+  await open.settle(60);
+  assert.deepEqual(queued(open).map(r => [r.kind, r.value.parentItem, !!r.refused]), [['pick', 'PDFB', false]]);
+  assert.deepEqual(zotero.tried, []);
+});
+
+test('driving releases the screen after five unanswered requests for the next paper', async () => {
+  const lock = screenLock(), {open, ends, sees, clock} = await onTheRoad(['words', 'far'], {nav: lock.nav});
+  await ends();
+  await until(open, sees, 5);
+  for (const seconds of [5, 15, 45, 120, 300]) {
+    assert.equal(lock.out.size, 1);
+    clock.pass(seconds);
+    await open.settle(15);
+  }
+  assert.equal(lock.out.size, 0);
+});
+
+test('a Mac memo matching a refused edit still belongs to the Mac', async () => {
+  for (const refused of [412, 0]) {
+    const {open, zotero, mark} = await living();
+    hold(open, {kind: 'comment', key: 'MARKAAA', value: {comment: 'shared words'}, refused});
+    if (!refused) {
+      zotero.how = onWrites(() => no(400));
+      await sendNow(open, 40);
+      assert.equal(queued(open)[0].refused, 400);
+      zotero.how = null;
+    }
+    zotero.mac.edit('MARKAAA', {annotationComment: 'shared words'});
+    await memo('new edit')(open);
+    await open.settle(40);
+    assert.equal(mark().annotationComment, 'shared words');
+    assert.equal(queued(open).filter(row => row.refused).length, 2);
+  }
+});
+
+test('tapping a figure leaves a memo in progress alone but still opens the figure for a blank field', async () => {
+  const {open, art} = await atlas();
+  await opened(open, art);
+  await holdWords(open, art.host.querySelector('.art-p').textContent.slice(0, 30));
+  tap(open, '#paper-mark', '메모');
+  const input = open.document.querySelector('.mark-note-input');
+  input.value = 'work in progress';
+  art.figures()[0].click();
+  assert.ok(on(open, 'paper-lb').hidden);
+  assert.equal(open.document.querySelector('.mark-note-input').value, 'work in progress');
+  input.value = '';
+  art.figures()[0].click();
+  assert.ok(!on(open, 'paper-lb').hidden);
+});
+
+test('a pick owns its draft before the PDF opens and gives it back if saving fails', async () => {
+  const words = 'check this\n\nsecond line';
+  for (const status of [200, 400, 403, 'full']) {
+    const {open, zotero, come} = await opening();
+    const drafts = () => [...open.storage].filter(([k]) => k.startsWith('np.markDraft.')).map(([,v]) => v);
+    if (status === 'full') {
+      open.window.indexedDB.full = true;
+      const {localStorage} = open.window, {setItem} = localStorage;
+      localStorage.setItem = (k, v) => { if (k === 'np.held') throw new Error('full'); setItem(k, v); };
+    }
+    if (status !== 200) zotero.how = onWrites(() => no(status === 'full' ? 400 : status));
+    await asksFor(open, PIECE, words);
+    await open.settle(20);
+    const before = [queued(open).map(row => row.kind), drafts()];
+    come();
+    await open.settle(60);
+    assert.deepEqual(before, status === 'full' ? [[], [words]] : [['pick'], []], String(status));
+    assert.deepEqual([waiting(open), drafts()], [0, status === 200 ? [] : [words]], String(status));
   }
 });

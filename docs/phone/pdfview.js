@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* The PDF on the screen.
 
    pdf.js does the decoding; this file decides what is drawn and when. A phone cannot hold a
@@ -11,7 +11,7 @@
 
 import {toPdfRects, tidyRects, markText, offsetIn, markAt, pageHeightOf,
         toPdfPath, simplifyStroke, inkBounds, DEFAULT_INK_WIDTH} from './marks.js';
-import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, orderPageItems, orderPageLines, findLineNumberBoxes} from './figures.js';
+import {normalizeRun, rawOffset, mentionSpans, matchMention, citationSpans, expandNumericList, isSafeSupContext, inSentence, orderPageItems, orderPageLines, findLineNumberBoxes} from './figures.js';
 
 export const MAX_PIXELS = 4e6;   // one page's canvas, about an A4 at 200dpi: iOS gives up well above this
 export const ZOOMS = [1, 1.25, 1.5, 2, 3];
@@ -536,10 +536,6 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
     root.textContent = '';
     frames = [];
     measure();
-    // What a page is NUMBERED, which is not what it is counted as: the sidebar on the Mac shows
-    // the printed number, and a paper that opens on page 41 says 41 there.
-    labels = await doc.getPageLabels().catch(() => null) || [];
-    if (dead) return;
     for (let start = 1; start <= doc.numPages; start += 8) {
       const batch = [];
       for (let n = start; n < Math.min(doc.numPages + 1, start + 8); n++) {
@@ -752,6 +748,22 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       const maxNum = refs.reduce((m, r) => Math.max(m, r.num || 0), 0);
       if (maxNum > 0) {
         const spans = [...slot.textLayer.querySelectorAll('span:not(.markedContent)')];
+        /* On the first page a number can be an author's or an address's. The gap before it tells the two apart as well, and is measured between
+           the letters: a space can be a piece of no width, or the end of the piece before. */
+        const prose = slot.n === 1 && guide.prose, before = piece => raw.slice(0, (nodes.find(entry => entry.node.parentNode === piece) || {}).start);
+        const inked = piece => {
+          const box = piece.getBoundingClientRect(), text = piece.textContent || '', node = piece.firstChild;
+          if (text === text.trim() || !node || node.nodeType !== 3) return box;
+          try {
+            const range = owner.createRange();
+            range.setStart(node, text.length - text.trimStart().length);
+            range.setEnd(node, text.trimEnd().length);
+            const ink = range.getBoundingClientRect();
+            return ink.width > 0 ? ink : box;
+          } catch (_) { return box; }
+        };
+        const beside = (left, right) => !!left && !!right && inked(right).left - inked(left).right < inked(left).height * 0.15;
+        const written = (i, step) => { while (spans[i += step]) if ((spans[i].textContent || '').trim()) return spans[i]; return null; };
         for (let i = 0; i < spans.length; i++) {
           const sp = spans[i];
           const text = normalizeRun(sp.textContent || '').text.trim();
@@ -777,6 +789,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
           if (!isSup) continue;
           const nextText = spans[i + 1] ? normalizeRun(spans[i + 1].textContent || '').text : '';
           if (!isSafeSupContext(text, prevText, maxNum, nextText)) continue;
+          if (prose) {
+            const next = written(i, 1);
+            if (!inSentence(prose, before(sp), {apart: !beside(written(i, -1), sp), joined: beside(sp, next) && /^\s*\p{L}/u.test(next.textContent)})) continue;
+          }
           const nums = expandNumericList(text, maxNum).filter(n => byNum.has(n));
           if (!nums.length) continue;
           const box = {
@@ -1303,7 +1319,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       onStatus({type: 'loading'});
       const task = pdfjs.getDocument({data: bytes, ...docOptions});
       doc = await task.promise;
-      if (dead) { letGo(); return 0; }      // closed while it was opening
+      // What a page is NUMBERED, which is not what it is counted as: the sidebar on the Mac shows
+      // the printed number, and a paper that opens on page 41 says 41 there.
+      labels = await doc.getPageLabels().catch(() => null) || [];
+      if (dead) { if (!finding) letGo(); return 0; }      // closed while it was opening
       await layout();
       if (dead) return 0;
       page = 1;
@@ -1312,10 +1331,10 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       if (!deferDraw || (root.hidden === false && (root.clientWidth || 0) > 0)) { measure(); look(); sizeFrames(); centerCrop(); }
       return doc.numPages;
     },
-    goto(n) {
+    goto(n, {smooth = true} = {}) {
       const slot = frames[Math.max(1, Math.min(frames.length, Math.round(Number(n) || 1))) - 1];
       if (!slot) return page;
-      try { slot.frame.scrollIntoView({block: 'start', behavior: 'smooth'}); }
+      try { slot.frame.scrollIntoView({block: 'start', behavior: smooth ? 'smooth' : 'auto'}); }
       catch (_) { root.scrollTop = slot.frame.offsetTop; }
       look();
       return page;
@@ -1454,7 +1473,7 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
        so highlights and underlines created in Article mode become native Zotero PDF annotations. */
     async findTextRects(query, {pageHint = 1, contextBefore = '', contextAfter = ''} = {}) {
       const words = markText(query);
-      if (!words || !doc || dead) return null;
+      if (!words || !doc) return null;
       const total = doc.numPages || frames.length || 0;
       if (!total) return null;
       const clampPage = n => Math.max(1, Math.min(total, Math.round(Number(n) || 1)));
@@ -1639,12 +1658,13 @@ export function createViewer({root, pdfjs, onPage = () => {}, onStatus = () => {
       frames = []; root.textContent = '';
     }
   };
-  /* A line is asked for by its words, and on a long paper they take a while to find. The paper closed
-     meanwhile is held on to until they are: the line is still to be sent. */
-  const find = api.findTextRects;
+  /* A line is asked for by its words, and these are looked for once the PDF is open (`opened`); on a long paper they
+     take a while to find. The paper closed meanwhile is held on to until they are: the line is still to be sent. */
+  const {open, findTextRects: find} = api;
+  api.open = (...asked) => (api.opened = open(...asked));
   api.findTextRects = async (...asked) => {
     finding++;
-    try { return await find(...asked); } finally { if (!--finding && dead) letGo(); }
+    try { await api.opened; return await find(...asked); } finally { if (!--finding && dead) letGo(); }
   };
   return api;
 }

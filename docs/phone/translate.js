@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* Paper translation for the phone: zero-setup free translation, optional Gemini/OpenAI key,
    and instant reuse of saved Zotero translation notes.
 
@@ -261,7 +261,8 @@ export function matchSavedTranslation(blocks, pairs) {
 }
 
 const escapeHtml = s => String(s ?? '').replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'})[c]);
-const sameWords = (a, b) => String(a || '').replace(/\s+/g, ' ').trim() === String(b || '').replace(/\s+/g, ' ').trim();
+const inOneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
+const sameWords = (a, b) => inOneLine(a) === inOneLine(b);
 const letters = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 const sameHeading = (a, b) => letters(a) === letters(b);
 
@@ -334,6 +335,12 @@ export function addToNote(html, blocks, map, lang) {
     from = stop;
   }
   return out + source.slice(from);
+}
+
+/* Of how many of these paragraphs the note does not have the translation made here: it keeps the one it had. */
+export function keptOther(html, blocks, map) {
+  const has = new Set(parseNotePairs(html).pairs.map(pair => inOneLine(pair.translation)));
+  return blocks.filter(({hash}) => map.get(hash) && !has.has(inOneLine(map.get(hash)))).length;
 }
 
 /* The note for a paper that has none in this language yet; '' while nothing is translated. */

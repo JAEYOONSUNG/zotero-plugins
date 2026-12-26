@@ -5,7 +5,7 @@ import {
   normalizeRun, repairLigatures, rawOffset, mentionSpans, matchMention,
   parseCaptionText, parseCaptionRuns, cleanRecoveredCaption, continueCaption, extractPaperGuide, citationSpans,
   isSafeSupContext, expandNumericList, stepTo, shortFigLabel,
-  orderPageItems, buildArticle, tokenizeParagraph,
+  orderPageItems, buildArticle, tokenizeParagraph, placeWords, findPlace, proseOfPage, inSentence,
   extractAffiliationsFromText, parseOpenAlexAffiliations,
   classifyMajorSection, majorSectionsOf,
   cleanPaperTitle, titleLooksPolluted, normalizeDoi, extractDoiFromText, confirmRemoteMetadata
@@ -557,4 +557,94 @@ test('phone: equation outline lines are dropped and margin line numbers are foun
   for (let i = 1; i <= 30; i++) { const s = String(i), w = s.length === 1 ? 6 : 12; p1.push(it(s, 54 - w, 755 - (i - 1) * 22, w, 11)); }
   p1.push(it('1', 81.5, 517, 3.6, 6.5), it('4', 83.3, 406, 3.6, 6.5));
   assert.equal(findLineNumberBoxes(p1, [0, 0, 595.22, 842]).length, 30);
+});
+
+/* A first page as the app lays it out: made-up names, addresses and moss. A raised number stands at the end of the word before it. */
+const MOSS = 'A made-up study of moss on stone';
+const TEXT = 'Mosses hold water for many weeks4. Their leaves close at noon5–7 and open again.\nRoots are missing in every species (Bryum)8,9. Nobody has counted those of Norland10,\nand they are eaten by nobody we know of.';
+const mossPaper = first => new Map([[1, `${MOSS}\n\n${first}`], [2, 'Introduction\n\nStone walls are old and mosses cover their stones11. Others have shown it in Westtown12,13.'],
+  [3, `References\n${Array.from({length: 14}, (_, i) => `${i + 1}. Writer${'ABCDEFGHIJKLMN'[i]}, A. et al. Made-up reference on moss. J. Moss ${10 + i}, ${100 + i}-${120 + i} (20${10 + i}).`).join('\n')}`]]);
+/* What the reader is told of it: how often each reference is cited, and the numbers that can be pressed in the paragraphs of the first page. */
+const citedIn = pages => {
+  const guide = extractPaperGuide(pages), article = buildArticle(pages, {title: MOSS, guide});
+  const paragraphs = [{text: article.abstract, page: 1}, ...article.sections.flatMap(s => s.blocks)].filter(b => b.page === 1);
+  return {times: guide.references.map(r => r.citeCount).join(' '), pressed: paragraphs.flatMap(b => tokenizeParagraph(b.text, guide, b.page)).filter(t => t.type === 'cite').map(t => t.text).join(' ')};
+};
+
+test('the numbers of the authors and of their addresses are no citations, and those of the text on the same page are', () => {
+  const places = '1Institute of Moss, Northtown, Norland. 2School of Ferns, Southtown, Sudland.\n3Fern College, Westtown.';
+  const all = '0 0 0 1 1 1 1 1 1 1 1 1 1 0', pressed = '4 5–7 8,9 10';
+  for (const names of ['Mira Fenwick1,2, Otto Brandel2 & Ines Calloway3', 'Mira Fenwick1 and Otto Brandel2,3', 'Mira Fenwick1', 'M. Fenwick1, O. T. Brandel2,3 and I. Calloway3, on behalf of the Moss Society1',
+    'Jan van der Berg1 and Ana de la Cruz2,3', 'Gu-rong Bax1, To-ping Tal2,3,\nOttoline van Bergenfeld1, Mi-young Lim2 & Ina della Fonte1,3', 'Li Wu1, Xi Chen2 and Yu Ma3']) {
+    for (const [how, first] of [['apart', `${names}\n\n${places}\n\n${TEXT}`], ['the addresses under the text', `${names}\n\n${TEXT}\n\n${places}`], ['in one with the text', `${names}\n${TEXT}`]]) {
+      const {times, pressed: can} = citedIn(mossPaper(first));
+      assert.deepEqual([times, can], [all, pressed], `${names} — ${how}`);
+    }
+  }
+});
+
+test('a number behind a word of prose is a citation though the page was read in another order, and one behind a name is not', () => {
+  const nothing = proseOfPage('');
+  for (const [before, is] of [['the old walls hold moss', true], ['(as others found)', true], ['이끼는 자란다.', true], ['Otto Brandel', false], ['Mi-young', false], ['홍이끼', false], ['the walls of Norland', false], ['', false]]) assert.equal(inSentence(nothing, before), is, before);
+  assert.equal(inSentence(nothing, 'the old walls hold moss', {apart: true}), false, 'and with a gap before it nobody can say');
+});
+
+test('a text of many capitals, one that names its authors and one that goes on overleaf keep their citations on the first page', () => {
+  const on = first => { const {times, pressed} = citedIn(mossPaper(first)); return [times.split(' ').slice(0, 10).join(' '), pressed]; };
+  assert.deepEqual(on(`Mira Fenwick1 & Otto Brandel2\n\nDie Moose halten das Wasser viele Wochen in ihren Blättern4 und wachsen auf altem Stein5.`), ['0 0 0 1 1 0 0 0 0 0', '4 5']);
+  assert.deepEqual(on(`Mira Fenwick1 & Otto Brandel2\n\nMoss was counted by the World Council of Ferns, the Northern Office for Research on Moss\n(NORM) and by Fenwick and Brandel4,5. We follow them here and count what is left of it.`), ['0 0 0 1 1 0 0 0 0 0', '4,5']);
+  // A line of nearly nothing but capitals that goes on in small letters, one that ends in a word of the text, and the first words of a paragraph.
+  assert.deepEqual(on(`Mira Fenwick1 & Otto Brandel2\n\nThe Stone Garden3 is old. It was the World Council of Ferns4 and the Northern Moss Office of Norland\nwhich counted the moss on every stone there, and nobody has done it since.\nMoss House, Stone Yard, Fern Hall, Old Mill and Reed Barn hold mosses5.\nNobody has seen them there in the last hundred years, and nobody will.`), ['0 0 1 1 1 0 0 0 0 0', '3 4 5']);
+  const pages = mossPaper(`Mira Fenwick1 & Otto Brandel2\n\n${TEXT}\n\nThe oldest of the walls in the north were built when the stones of the`);
+  pages.set(2, `old mill were given away by the Stone Garden11,12 to all who asked for them.`);
+  assert.equal(citedIn(pages).pressed, '4 5–7 8,9 10 11,12');
+});
+
+test('where a reader is, in the words: found again however the text is broken, and the nearer of two that are alike', () => {
+  const one = 'The cells that carried the operon outlived every phage they were given in the assay.', two = 'Nobody could say what let them go on growing while the others were lost within the hour.';
+  const three = 'Under a warm light the colonies stayed small, and the older plates kept none of them at all.';
+  const near = (found, i, share) => { assert.equal(found.at, i); assert.ok(Math.abs(found.share - share) < 0.02, `${found.share} for ${share}`); };
+  const both = `${one} ${two}`, half = placeWords(both, 0.75);
+  assert.deepEqual([half.words.length, /^[a-z]+$/.test(half.words)], [60, true]);
+  // The same paragraph, to the letter; and the same words in paragraphs of their own, where three quarters of the two is the middle of the second.
+  near(findPlace([{text: three, page: 1}, {text: both, page: 2}], {...half, page: 2}), 1, 0.75);
+  near(findPlace([{text: one, page: 2}, {text: two, page: 2}, {text: three, page: 2}], {...half, page: 2}), 1, 0.507);
+  // Citations, ligatures and hyphens are the one's and not the other's.
+  near(findPlace([{text: both.replace('growing', 'growing3,4').replace('while', 'while [12]').replace('others', 'oth-\ners').replace('lost', 'lost5'), page: 2}], {...half, page: 2}), 0, 0.75);
+  const fine = placeWords('The \uFB01rst of the \uFB02asks was e\uFB03cient and the second of them was not, as it was seen later on.', 0);
+  near(findPlace([{text: 'The first of the flasks was effi- cient and the second of them was not, as it was seen later on.', page: 1}], fine), 0, 0);
+  // From one paragraph into the next, when there is not enough of it left, and from before it at the very end.
+  const next = [two, three], end = placeWords(one, 0.95, () => next.shift());
+  assert.ok(end.words.includes('nobodycouldsay') && end.words.length === 60, end.words);
+  near(findPlace([{text: one, page: 1}, {text: two, page: 1}], end), 0, 0.95);
+  const last = placeWords(two, 0.9);
+  assert.deepEqual([last.words.length, last.past > 40], [60, true]);
+  near(findPlace([{text: one, page: 1}, {text: two, page: 1}], last), 1, 0.9);
+  // A legend in between in this one: half of the words will do, but not far away, where half of them are somebody else's.
+  const across = placeWords(one, 0.4, () => two), legend = {text: 'Figure 2. The plates of that week.', page: 3};
+  near(findPlace([{text: three, page: 3}, {text: one, page: 3}, legend, {text: two, page: 3}], {...across, page: 3}), 1, 0.4);
+  // By the second half of them as well, and then no further off than that legend is long.
+  assert.equal(findPlace([{text: three, page: 3}, {text: one, page: 3}, legend, {text: two, page: 3}], {...placeWords(one, 0.7, () => two), page: 3}).at, 2);
+  assert.equal(findPlace([{text: one, page: 9}, legend, {text: two, page: 9}], {...across, page: 3}), null);
+  assert.equal(findPlace([{text: one, page: 9}, {text: two, page: 9}], {...across, page: 3}).at, 0, 'all of them are the place wherever that is now');
+  // Twice in the paper: the one nearest the page it was on.
+  const twice = [{text: one, page: 2}, {text: three, page: 5}, {text: one, page: 8}], start = placeWords(one, 0, () => '');
+  assert.deepEqual([3, 7].map(page => findPlace(twice, {...start, page}).at), [0, 2]);
+  // Not there, nothing there, nothing asked.
+  for (const [texts, place] of [[[{text: three, page: 1}], half], [[], half], [[{text: one, page: 1}], {}], [[{text: one, page: 1}], {page: 4, pct: 0.4}]]) assert.equal(findPlace(texts, place), null);
+  // A paper that is not in Latin letters, and one of a few words.
+  const ours = '균주를 하룻밤 길러 이튿날 아침에 같은 양을 접종하고 네 시간 뒤에 세었다. 그 값은 지난번과 다르지 않았고, 다른 배지에서도 마찬가지였으며, 파지를 넣은 쪽만 늦게 자랐다.';
+  near(findPlace([{text: ours, page: 1}], placeWords(ours, 0.3)), 0, 0.3);
+  near(findPlace([{text: 'A note.', page: 1}], placeWords('A note.', 0.5)), 0, 0.5);
+});
+
+test('short first-page sentences with many capitals keep their citations below the author list', () => {
+  for (const [text, links] of [
+    ['Defence systems include CRISPR–Cas1,2, CBASS3, Thoeris4, Gabija5 and Retron Eco1.', '1,2 3 4 5'],
+    ['Die Moose der Mauern halten Wasser4. Das zeigte der Botaniker Brandel5 in seinem Buch über Steine6.', '4 5 6'],
+    ['Retrons are found in\n\nEscherichia coli1 and\n\nSalmonella Typhimurium2.\n\nThey encode an RT3\n\nThe Septu System4 of Escherichia Coli5', '2 4'],
+    ["Editor's Summary\nDoron, Gao, Millman, Tesson and Rousset4 found Zorya, Thoeris, Druantia, Gabija and Septu5.", '4 5']
+  ]) {
+    assert.equal(citedIn(mossPaper('Mira Fenwick1 & Otto Brandel2\n\n' + text)).pressed, links, text);
+  }
 });

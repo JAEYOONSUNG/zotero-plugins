@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* Getting the PDF itself onto the phone.
 
    Where a paper's file actually lives decides this. Zotero's API serves the bytes only for the
@@ -158,6 +158,26 @@ export const DROPBOX_KEYS = {
 /* Default folder inside Dropbox when the reader has not set a custom folder yet. */
 export const DEFAULT_BASE = '/Zotero';
 
+/* A place in Dropbox as Dropbox writes it: a slash before it and none after, and the whole of it has no name. */
+const placeOf = value => {
+  const bare = String(value || '').trim().replace(/\/+$/, '');
+  return bare && !bare.startsWith('/') ? `/${bare}` : bare;
+};
+/* An answer is waited for so long and no longer: one that never comes would keep everybody waiting who wants the same. */
+const HUNG = 20_000;
+const lost = () => Object.assign(new Error('신호가 없습니다.'), {offline: true});
+function given(asked) {
+  let clock = 0;
+  const late = new Promise((_, giveUp) => { clock = setTimeout(() => giveUp(lost()), HUNG); });
+  return Promise.race([asked, late]).finally(() => clearTimeout(clock));
+}
+/* Whether a connection has been taken back, which is the only thing to forget it for. A 401 by itself is not that: a key
+   that was typed wrongly gives one too, and it can be put right. */
+const takenBack = (status, answer) => (status === 400 || status === 401)
+  && /invalid_grant|expired|revoked|invalid_token/i.test(String((answer && (answer.error || answer.error_description || answer.error_summary)) || ''));
+/* Whether it is for the reader to put right (`need`), or only a cloud that is not well at the moment. */
+const forReader = status => status >= 400 && status < 500 && status !== 429;
+
 export function createDropbox({
   store = localStorage,
   fetchImpl = (...args) => fetch(...args),
@@ -167,12 +187,6 @@ export function createDropbox({
 } = {}) {
   const get = key => store.getItem(key) || '';
   const set = (key, value) => (value ? store.setItem(key, value) : store.removeItem(key));
-  const isRevoked = (status, answer) => {
-    if (status === 401) return true;
-    if (status !== 400) return false;
-    const code = String((answer && (answer.error || answer.error_description || answer.error_summary)) || '');
-    return /invalid_grant|expired|revoked|invalid_token/i.test(code);
-  };
   let refreshing = null;
   // Retry once with a freshly refreshed access token on 401 so clock skew or early token expiry
   // never wipes a permanent refresh_token.
@@ -191,10 +205,7 @@ export function createDropbox({
     get appKey() { return get(DROPBOX_KEYS.app); },
     set appKey(value) { set(DROPBOX_KEYS.app, String(value || '').trim()); },
     get base() { return get(DROPBOX_KEYS.base) || DEFAULT_BASE; },
-    set base(value) {
-      const folder = String(value || '').trim().replace(/\/+$/, '');
-      set(DROPBOX_KEYS.base, folder && !folder.startsWith('/') ? '/' + folder : folder);
-    },
+    set base(value) { set(DROPBOX_KEYS.base, placeOf(value)); },
     get linked() { return !!(get(DROPBOX_KEYS.app) && get(DROPBOX_KEYS.refresh)); },
 
     /* Step one: the address to send the phone to. The verifier is kept here and never sent,
@@ -240,36 +251,37 @@ export function createDropbox({
       if (refreshing) return refreshing;
       const refresh = get(DROPBOX_KEYS.refresh);
       if (!refresh) throw Object.assign(new Error('Dropbox가 연결되어 있지 않습니다.'), {need: 'dropbox'});
-      refreshing = (async () => {
+      refreshing = given((async () => {
         const body = new URLSearchParams({grant_type: 'refresh_token', refresh_token: refresh, client_id: self.appKey});
         const response = await fetchImpl(DROPBOX.token, {
           method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: String(body)
         });
         const answer = await response.json().catch(() => ({}));
         if (!response.ok || !answer.access_token) {
-          if (isRevoked(response.status, answer)) self.forget();
+          if (takenBack(response.status, answer)) self.forget();
           else { set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, ''); }
-          throw Object.assign(new Error(dropboxWhy(answer, response.status)), {need: 'dropbox'});
+          throw Object.assign(new Error(dropboxWhy(answer, response.status)), forReader(response.status) ? {need: 'dropbox'} : {});
         }
         set(DROPBOX_KEYS.access, answer.access_token);
         set(DROPBOX_KEYS.until, String(now() + Number(answer.expires_in || 14400) * 1000));
         return answer.access_token;
-      })();
+      })());
       try { return await refreshing; }
       finally { refreshing = null; }
     },
 
     /* The bytes. A path that is not found is looked for by name once: a file renamed or moved
        inside the folder is still the one the paper means. */
-    async download(path, onPart = null) {
+    async download(path, onPart = null, onPiece = null) {
+      path = placeOf(path);
       const response = await authedPost(DROPBOX.download, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Dropbox-API-Arg': headerArg({path})}
       }));
-      if (response.ok) return await wholeOf(response, onPart);
+      if (response.ok) return await wholeOf(response, onPart, onPiece);
       const text = await response.text().catch(() => '');
       if (response.status === 409 && /not_found/.test(text)) {
         const found = await self.find(path);
-        if (found && found !== path) return await self.download(found, onPart);
+        if (found && found !== path) return await self.download(found, onPart, onPiece);
         throw Object.assign(new Error('Dropbox에 이 파일이 없습니다. 맥에서 Dropbox 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
       if (response.status === 401) {
@@ -289,18 +301,18 @@ export function createDropbox({
     async list(folder) {
       const out = [];
       let where = DROPBOX.list;
-      let body = JSON.stringify({path: String(folder || ''), recursive: false, limit: 500});
+      let body = JSON.stringify({path: placeOf(folder), recursive: false, limit: 500});
       for (let page = 0; page < 40; page++) {
         const response = await authedPost(where, token => ({
           method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'}, body
         }));
-        if (response.status === 409) return out;
+        if (response.status === 409 && !page) return out;
         if (response.status === 401) {
           set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
           throw Object.assign(new Error('Dropbox 연결이 만료되었습니다. 다시 연결해 주세요.'), {need: 'dropbox'});
         }
         if (!response.ok) throw new Error(`Dropbox 오류 (${response.status})`);
-        const answer = await response.json().catch(() => ({}));
+        const answer = await response.json();      // one that died on its way is no list, and not an empty one either
         for (const e of answer.entries || []) {
           if (!e || e['.tag'] !== 'file' || !e.name) continue;
           out.push({name: e.name, path: e.path_display || `${folder}/${e.name}`,
@@ -319,7 +331,7 @@ export function createDropbox({
     async link(path) {
       const response = await authedPost(DROPBOX.link, token => ({
         method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
-        body: JSON.stringify({path: String(path || '')})
+        body: JSON.stringify({path: placeOf(path)})
       }));
       if (response.status === 401) {
         set(DROPBOX_KEYS.access, ''); set(DROPBOX_KEYS.until, '');
@@ -330,38 +342,35 @@ export function createDropbox({
       return String(answer.link || '');
     },
 
-    /* The same file name under the library folder, falling back to an unambiguous exact-name hit
-       anywhere in Dropbox if the configured base folder (e.g. default /Zotero) differs or moved. */
+    /* The file of exactly that name: in the library's folder, or failing that anywhere in the Dropbox, for the folder may
+       be another one or have moved. A search goes by the words of a name and gives others like it as well, and those are
+       other papers': taken for this one's, they were kept as this one's too. Of two of one name nobody can say which it is. */
     async find(path) {
-      const name = String(path).split('/').pop();
+      const name = String(path).split('/').pop().normalize('NFC');
       if (!name) return '';
-      const searchIn = async scope => {
-        const opts = scope ? {path: scope, max_results: 20, filename_only: true} : {max_results: 20, filename_only: true};
+      for (const scope of [{path: self.base}, {}]) {
         const response = await authedPost(DROPBOX.search, token => ({
           method: 'POST', headers: {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
-          body: JSON.stringify({query: name, options: opts})
+          body: JSON.stringify({query: name, options: {...scope, max_results: 20, filename_only: true}})
         }));
-        if (!response.ok) return [];
-        const answer = await response.json().catch(() => ({}));
-        return (answer.matches || []).map(m => m.metadata?.metadata).filter(m => m && m.path_display);
-      };
-      const scoped = await searchIn(self.base);
-      if (scoped.length) {
-        const exact = scoped.find(m => m.name === name) || scoped[0];
-        return exact ? exact.path_display : '';
+        if (response.status === 409) continue;          // no such folder to look in
+        if (!response.ok) throw new Error(`Dropbox 오류 (${response.status})`);
+        const answer = await response.json();
+        const hits = (answer.matches || []).map(m => m.metadata?.metadata)
+          .filter(m => m && m.path_display && String(m.name || '').normalize('NFC').toLowerCase() === name.toLowerCase());
+        if (hits.length > 1) {
+          throw Object.assign(new Error('Dropbox에 이름이 같은 파일이 여러 개라 어느 것이 이 논문의 것인지 알 수 없습니다. 맥의 Zotero에서 이 PDF를 열어 위치를 다시 지정해 주세요.'), {missing: true});
+        }
+        if (hits.length) return hits[0].path_display;
       }
-      if (!self.base) return '';
-      const want = name.normalize('NFC');
-      const rootExact = (await searchIn('')).filter(m => String(m.name || '').normalize('NFC') === want);
-      return rootExact.length === 1 ? rootExact[0].path_display : '';
+      return '';
     },
 
     /* Lightweight folder & token health check for Settings diagnostics:
        distinguishes unlinked, auth expired, missing scope, offline, missing path (+ suggestions),
        empty folder, and healthy folder with PDF/audio/subfolder counts. */
     async probe(folder = self.base) {
-      const raw = String(folder || '').trim().replace(/\/+$/, '');
-      const path = raw && raw !== '/' ? (raw.startsWith('/') ? raw : '/' + raw) : '';
+      const path = placeOf(folder);
       if (!self.linked) return {state: 'unlinked', path: path || '/'};
       try {
         const response = await authedPost(DROPBOX.list, token => ({
@@ -517,14 +526,8 @@ export function createGoogleDrive({
   const set = (key, value) => (value ? store.setItem(key, value) : store.removeItem(key));
   const folderIds = new Map();
   let refreshing = null;
-  const isRevoked = (status, answer) => {
-    if (status === 401) return true;
-    if (status !== 400) return false;
-    const code = String((answer && (answer.error || answer.error_description)) || '');
-    return /invalid_grant|expired|revoked|invalid_token/i.test(code);
-  };
 
-  async function apiGet(url, params, {retry = true, binary = false, onPart = null} = {}) {
+  async function apiGet(url, params, {retry = true, binary = false, onPart = null, onPiece = null} = {}) {
     const token = await self.access();
     const qs = params ? `?${new URLSearchParams(params)}` : '';
     const response = await fetchImpl(`${url}${qs}`, {
@@ -532,10 +535,10 @@ export function createGoogleDrive({
       headers: {Authorization: `Bearer ${token}`}
     });
     if (response.status === 401) {
-      if (retry && self.hasRefresh) {
-        set(GDRIVE_KEYS.access, '');
-        set(GDRIVE_KEYS.until, '');
-        return apiGet(url, params, {retry: false, binary, onPart});
+      // Once more before it is believed: with a token fetched anew where one can be, and with the same one where it cannot.
+      if (retry) {
+        if (self.hasRefresh) { set(GDRIVE_KEYS.access, ''); set(GDRIVE_KEYS.until, ''); }
+        return apiGet(url, params, {retry: false, binary, onPart, onPiece});
       }
       set(GDRIVE_KEYS.access, '');
       set(GDRIVE_KEYS.until, '');
@@ -544,9 +547,9 @@ export function createGoogleDrive({
     }
     if (!response.ok) {
       const answer = await response.json().catch(() => ({}));
-      throw new Error(gdriveWhy(answer, response.status));
+      throw Object.assign(new Error(gdriveWhy(answer, response.status)), {status: response.status});
     }
-    return binary ? wholeOf(response, onPart) : response.json().catch(() => ({}));
+    return binary ? wholeOf(response, onPart, onPiece) : response.json();
   }
 
   async function resolveSharedDrive(driveName) {
@@ -556,7 +559,7 @@ export function createGoogleDrive({
       q: driveNameClause(driveName),
       fields: 'drives(id,name)',
       pageSize: '5'
-    }).catch(() => ({}));
+    }).catch(error => { if (error.status === 403 || error.status === 404) return {}; throw error; });
     const hit = (answer.drives || [])[0];
     if (!hit || !hit.id) return '';
     folderIds.set(key, hit.id);
@@ -766,7 +769,7 @@ export function createGoogleDrive({
       if (!refresh) {
         throw Object.assign(new Error('Google Drive 인증이 만료되었습니다. 다시 연결해 주세요.'), {need: 'gdrive', expired: true});
       }
-      refreshing = (async () => {
+      refreshing = given((async () => {
         const body = new URLSearchParams({
           grant_type: 'refresh_token',
           refresh_token: refresh,
@@ -780,7 +783,7 @@ export function createGoogleDrive({
         });
         const answer = await response.json().catch(() => ({}));
         if (!response.ok || !answer.access_token) {
-          if (isRevoked(response.status, answer)) {
+          if (takenBack(response.status, answer)) {
             folderIds.clear();
             set(GDRIVE_KEYS.refresh, '');
             set(GDRIVE_KEYS.access, '');
@@ -790,18 +793,18 @@ export function createGoogleDrive({
           }
           set(GDRIVE_KEYS.access, '');
           set(GDRIVE_KEYS.until, '');
-          throw Object.assign(new Error(gdriveWhy(answer, response.status)), {need: 'gdrive'});
+          throw Object.assign(new Error(gdriveWhy(answer, response.status)), forReader(response.status) ? {need: 'gdrive'} : {});
         }
         set(GDRIVE_KEYS.expired, '');
         set(GDRIVE_KEYS.access, answer.access_token);
         set(GDRIVE_KEYS.until, String(now() + Number(answer.expires_in || 3600) * 1000));
         return answer.access_token;
-      })();
+      })());
       try { return await refreshing; }
       finally { refreshing = null; }
     },
 
-    async download(path, onPart = null) {
+    async download(path, onPart = null, onPiece = null) {
       let hit = await resolveFile(path);
       if (!hit) {
         const name = String(path || '').split('/').pop();
@@ -810,7 +813,7 @@ export function createGoogleDrive({
       if (!hit || !hit.id) {
         throw Object.assign(new Error('Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.'), {missing: true});
       }
-      return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true, onPart});
+      return await apiGet(`${GDRIVE.files}/${encodeURIComponent(hit.id)}`, {alt: 'media', supportsAllDrives: 'true'}, {binary: true, onPart, onPiece});
     },
 
     async list(folder) {
@@ -921,20 +924,30 @@ export function createGoogleDrive({
 
 /* ---------- one paper's file ---------- */
 /* The whole of an answer, with word of it (`onPart`) as each part of it comes: on a slow signal a paper of thirty
-   megabytes is minutes on its way, and one that is coming is not one that is not. Told `false`, it lets go of the rest. */
-export async function wholeOf(response, onPart = null) {
-  const reader = onPart && response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
+   megabytes is minutes on its way, and one that is coming is not one that is not. Told `false`, it lets go of the rest.
+
+   What is too long to be held in hand is handed on a PIECE at a time (`onPiece`), and no more of it is taken before that has
+   been put away: a phone closes a page that holds eighty megabytes of a voice. What comes back is then the end of it alone. */
+export const PIECE = 4 * 1024 * 1024;
+export async function wholeOf(response, onPart = null, onPiece = null) {
+  const reader = (onPart || onPiece) && response.body && typeof response.body.getReader === 'function' ? response.body.getReader() : null;
   if (!reader) return response.arrayBuffer();
   const parts = [];
-  let size = 0;
-  for (let part = await reader.read(); !part.done; part = await reader.read()) {
-    parts.push(part.value);
-    size += part.value.byteLength;
-    if (onPart(size) === false) { reader.cancel().catch(() => {}); throw new Error('not wanted any more'); }
-  }
-  const whole = new Uint8Array(size);
-  for (let at = 0; parts.length;) { const part = parts.shift(); whole.set(part, at); at += part.byteLength; }
-  return whole.buffer;
+  let size = 0, held = 0;
+  const joined = () => {
+    const whole = new Uint8Array(held);
+    for (let at = held = 0; parts.length;) { const part = parts.shift(); whole.set(part, at); at += part.byteLength; }
+    return whole.buffer;
+  };
+  try {
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      parts.push(part.value);
+      size += part.value.byteLength; held += part.value.byteLength;
+      if (onPart && onPart(size) === false) throw new Error('not wanted any more');
+      if (onPiece && held >= PIECE) await onPiece(joined());
+    }
+  } catch (error) { reader.cancel().catch(() => {}); throw error; }
+  return joined();
 }
 /* From this phone first, then from wherever it lives. Kept apart from the app so the order, the
    errors and what is asked of each service are checked without a phone. */
@@ -1026,27 +1039,34 @@ export function bakedPaths(title, folder = AUDIO_BASE, copies = 4) {
 /* What the Mac has baked. One listing answers for every paper, so it is kept — but not for the
    whole life of the app: the Mac bakes while the phone is open, and a listing taken this morning
    says a paper finished at noon was never baked. It is taken again when it is older than a few
-   minutes, and the pull to refresh throws it away outright. */
+   minutes, and a pull to refresh takes it again at once.
+
+   Not to have been able to take it (`error`) is not the same as its being empty: the one there was
+   is still what is known, and the next to look asks again. */
 export const INDEX_FRESH = 180000;
 export function bakedIndex({dropbox, folder = AUDIO_BASE, fresh = INDEX_FRESH, now = () => Date.now()} = {}) {
-  let held = null, at = 0, asking = null, lastError = null;
+  let held = null, at = 0, lastError = null;
+  let asks = 0, heard = 0, asking = null;       // the questions put, the last of them that is answered, and who waits
+  const tell = () => { const one = asking; asking = null; if (one) { clearTimeout(one.clock); one.told(); } };
+  function ask() {
+    const mine = ++asks;
+    const fail = error => { if (mine === asks && mine > heard) { lastError = error || new Error('list failed'); tell(); } };
+    asking = {clock: setTimeout(() => fail(lost()), HUNG)};
+    asking.over = new Promise(told => { asking.told = told; });
+    // Whichever answer is here first is the list, a slow one that was no longer waited for as well.
+    dropbox.list(folder).then(list => {
+      if (mine < heard) return;
+      held = list; at = now(); lastError = null; heard = asks;
+      tell();
+    }, fail);
+  }
   return {
     async names({refresh = false} = {}) {
-      if (held && !refresh && now() - at < fresh) return held;
+      if (held && !refresh && !lastError && now() - at < fresh) return held;
       if (!dropbox || !dropbox.linked) { held = []; at = now(); lastError = null; return held; }
-      // Two papers opened at once ask one question between them.
-      if (!asking) asking = dropbox.list(folder).then(list => {
-        lastError = null;
-        return list;
-      }).catch(err => {
-        lastError = err || new Error('list failed');
-        return null;
-      }).then(list => {
-        asking = null;
-        if (list) { held = list; at = now(); }
-        return held || [];
-      });
-      return await asking;
+      if (!asking) ask();                       // two papers opened at once ask one question between them
+      await asking.over;
+      return held || [];
     },
     /* Whether this one name is there, without a fresh listing when one was just taken. */
     async has(name) {
@@ -1059,8 +1079,9 @@ export function bakedIndex({dropbox, folder = AUDIO_BASE, fresh = INDEX_FRESH, n
   };
 }
 
+/* `whole`: not from a link, but all of it here first -- for a voice that has broken off on its way already. */
 export async function bakedAudio({title, folder = AUDIO_BASE, dropbox, cache = null, index = null,
-                                  stream = true, refresh = false, onStep = () => {}} = {}) {
+                                  stream = true, whole = false, refresh = false, onStep = () => {}} = {}) {
   const paths = bakedPaths(title, folder);
   /* Looked for on this phone before anything is asked of the cloud it came from: a file that is here
      plays with no signal, and after the connection has been lost or taken off. */
@@ -1083,23 +1104,31 @@ export async function bakedAudio({title, folder = AUDIO_BASE, dropbox, cache = n
   /* Played from a link rather than fetched whole. A baked paper is 10–30 MB: waiting for all of it
      before the voice was even offered meant that on a phone away from wifi the Mac's voice simply
      never appeared, which looked exactly like nothing having been baked. */
-  if (stream) {
-    for (const path of want) {
-      let url = '';
-      try { url = await dropbox.link(path); } catch (_) { url = ''; }
-      if (url) return {path, url, fromCache: false};
-    }
+  const linked = async path => { try { return await dropbox.link(path); } catch (_) { return ''; } };
+  for (const path of stream && !whole ? want : []) {
+    const url = await linked(path);
+    if (url) return {path, url, fromCache: false};
   }
   for (const path of want) {
     let bytes = null;
-    try { bytes = await dropbox.download(path); }
-    catch (error) { if (error && error.missing) continue; throw error; }
+    try {
+      // Put away as it comes, and played from there. With no room for it here there is only the hand to hold it in.
+      if (await putAway(path, dropbox, cache)) bytes = await cache.get(path).catch(() => null);
+      if (bytes) return {path, bytes, fromCache: false, kept: true};
+      const url = whole ? await linked(path) : '';
+      if (url) return {path, url, fromCache: false};
+      bytes = await dropbox.download(path);
+    } catch (error) { if (error && error.missing) continue; throw error; }
     if (!bytes) continue;
-    if (cache) await cache.put(path, bytes).catch(() => {});
+    if (cache && !cache.fill) await cache.put(path, bytes).catch(() => {});
     return {path, bytes, fromCache: false};
   }
   return null;
 }
+/* A voice put away on this phone as it comes, a piece at a time, where what keeps the files here can take it so (`fill`).
+   Whether it is here then: there may be no room for it. */
+const putAway = async (path, dropbox, cache) =>
+  !!(cache && cache.fill) && cache.fill(path, (onPart, onPiece) => dropbox.download(path, onPart, onPiece));
 
 /* The times the baker leaves beside a voice, under the same name. */
 const timesOf = path => String(path || '').replace(/\.m4b$/, '.json');
@@ -1121,7 +1150,10 @@ export async function keepBaked({path, dropbox, cache, marks = null}) {
   }
   if (held) return true;
   let bytes = null;
-  try { bytes = await dropbox.download(path); } catch (_) { return false; }
+  try {
+    if (cache.fill) return await putAway(path, dropbox, cache);
+    bytes = await dropbox.download(path);
+  } catch (_) { return false; }
   if (!bytes) return false;
   return (await cache.put(path, bytes).catch(() => false)) !== false;
 }
@@ -1131,8 +1163,9 @@ export async function keepBaked({path, dropbox, cache, marks = null}) {
 
    A voice kept on this phone (`kept`) is followed by the times kept with it. The Mac may have baked
    the paper again since, and those times belong to that voice, not to this one. A voice put away
-   before its times were kept too gets them here, the first time there is signal to ask with. */
-export async function bakedMarks({path, dropbox = null, cache = null, kept = false}) {
+   before its times were kept too gets them here, the first time there is signal to ask with, and so
+   does one that has only now been put away (`keep`). */
+export async function bakedMarks({path, dropbox = null, cache = null, kept = false, keep = false}) {
   if (!path) return null;
   const times = timesOf(path);
   const read = bytes => (bytes ? JSON.parse(new TextDecoder().decode(bytes)) : null);
@@ -1142,7 +1175,7 @@ export async function bakedMarks({path, dropbox = null, cache = null, kept = fal
   try {
     const bytes = await dropbox.download(times);
     const marks = read(bytes);
-    if (kept && cache && marks) await cache.put(times, bytes).catch(() => {});
+    if ((kept || keep) && cache && marks) await cache.put(times, bytes).catch(() => {});
     return marks;
   } catch (_) { return kept ? null : here(); }
 }
@@ -1155,11 +1188,11 @@ export async function bakedMarks({path, dropbox = null, cache = null, kept = fal
    it: once per session, from the folder the phone is already listing. */
 export const FACTS_FILE = 'library.json';
 
-export async function libraryFacts({folder = AUDIO_BASE, dropbox, index = null} = {}) {
+export async function libraryFacts({folder = AUDIO_BASE, dropbox, index = null, refresh = false} = {}) {
   if (!dropbox || !dropbox.linked) return null;
   const where = `${String(folder || AUDIO_BASE).replace(/\/+$/, '')}/${FACTS_FILE}`;
   if (index) {
-    const listing = await index.names();
+    const listing = await index.names({refresh});
     if (!listing.some(entry => entry.name === FACTS_FILE)) return null;
   }
   let bytes = null;

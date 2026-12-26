@@ -2,6 +2,8 @@
    canvas; the arithmetic that decides it does not, and that is what goes wrong. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {parseHTML} from '../../../zotero-style-custom/node_modules/linkedom/esm/index.js';
+import {extractPaperGuide, orderPageItems} from '../figures.js';
 import {fitScale, nearestPage, nearby, pinchZoom, fingerGap, isDoubleTap, clampZoom, afterZoom,
         markRects, markPlace, inkSvgPaths, linkAt, trimCanvasBounds, findRectsInItems, createViewer,
         MAX_PIXELS, ZOOMS, ZOOM_MIN, ZOOM_MAX} from '../pdfview.js';
@@ -317,6 +319,70 @@ test('a paper closed while it was opening is let go of, and one closed while wor
     assert.equal(gone, 1, 'and let go of when they have been');
     assert.equal(await viewer.findTextRects('provided effective protection', {pageHint: 1}), null);
   } finally { globalThis.document = was; }
+});
+
+/* A page as pdf.js lays it out: [text, left, top, width, height] a piece, null where a line ends. Names, places and moss are made up.
+   A range over a part of a piece is as wide as its share of the letters. */
+const MOSS = Array.from({length: 12}, (_, i) => `${i + 1}. Writer${'ABCDEFGHIJKL'[i]}, A. et al. Made-up reference on moss. J. Moss ${10 + i}, ${100 + i}-${120 + i} (20${10 + i}).`);
+const measured = () => { let node = null, from = 0, to = 0; return {setStart(n, at) { node = n; from = at; }, setEnd(n, at) { to = at; }, getClientRects() { return [this.getBoundingClientRect()]; },
+  getBoundingClientRect() { const box = node.parentNode.getBoundingClientRect(), one = box.width / node.data.length; return {...box, left: box.left + from * one, right: box.left + to * one, width: (to - from) * one}; }}; };
+/* The numbers of that page that can be pressed, as they stand in it; the same page is there a second time, as page 2. */
+async function numbersOn(rows, n = 1) {
+  const {window, document} = parseHTML('<div id="root"></div>'), root = document.getElementById('root'), were = [globalThis.document, globalThis.window];
+  Object.assign(globalThis, {document, window});
+  document.createRange = measured;
+  const pieces = rows.filter(Boolean), items = pieces.map(([str, left, top, width, height]) => ({str, width, height, transform: [height, 0, 0, height, left, 800 - top - height]}));
+  const page = {getViewport: ({scale = 1} = {}) => ({width: 600 * scale, height: 800 * scale, viewBox: [0, 0, 600, 800]}), getTextContent: async () => ({items}), streamTextContent: () => null,
+    render: () => ({promise: Promise.resolve(), cancel() {}})};
+  const viewer = createViewer({root, pdfjs: {getDocument: () => ({promise: Promise.resolve({numPages: 2, getPageLabels: async () => null, getPage: async () => page, destroy() {}})}),
+    TextLayer: class { constructor({container}) { this.at = container; this.textContentItemsStr = items.map(item => item.str); }
+      async render() { for (const row of rows) { const bit = document.createElement(row ? 'span' : 'br'); if (row) { const [text, left, top, width, height] = row; bit.textContent = text; bit.getBoundingClientRect = () => ({left, top, right: left + width, bottom: top + height, width, height}); } this.at.append(bit); } } cancel() {} }}});
+  try {
+    await viewer.open(new Uint8Array([1]), {deferDraw: true});
+    for (const frame of root.children) frame.getBoundingClientRect = () => ({left: 0, top: 0, right: 600, bottom: 800, width: 600, height: 800});
+    viewer.goto(n);
+    for (let i = 0; i < 40; i++) await new Promise(r => setImmediate(r));
+    const first = orderPageItems(items, 600);
+    viewer.setGuide(extractPaperGuide(new Map([[1, first], [2, first], [3, `References\n${MOSS.join('\n')}`]])));
+    const at = [...root.children[n - 1].querySelectorAll('.pdf-link.ref')].map(box => parseFloat(box.style.left) * 6);
+    return at.map(left => pieces.find(([text, x]) => Math.abs(x - left) < 0.1 && /\d/.test(text))[0].trim());
+  } finally { viewer.destroy(); Object.assign(globalThis, {document: were[0], window: were[1]}); }
+}
+/* The texts of one line side by side: a number is small and raised, everything else of the size of the text. */
+const line = (top, ...texts) => { let left = 60; return texts.map(text => { const small = /^\s*\d/.test(text), width = Math.max(2, text.length * (small ? 4 : 6)), row = [text, left, top, width, small ? 8 : 12]; left += width; return row; }); };
+const NAMES = [...line(100, 'Mira Fenwick', '1,2', ', Otto Brandel', '2', ' & Ines Calloway', '3'), null];
+const PLACES = [...line(740, '1', 'Institute of Moss, Northtown, Norland. ', '2', 'School of Ferns, Southtown. ', '3', 'Fern College, Westtown.'), null];
+
+test('on the first page a number after a name or before an address is no link, and one in the text is', async () => {
+  const page = [...NAMES, ...line(300, 'Mosses hold water for weeks', '4', '. Their leaves close at noon', '5–7', ' and open.'), null,
+    ...line(320, 'Roots are missing in every species (Bryum)', '8,9', ' of the Stone Garden', '10', '.'), null, ...PLACES];
+  assert.deepEqual(await numbersOn(page), ['4', '5–7', '8,9', '10']);
+  assert.ok((await numbersOn(page, 2)).length > 4, 'the rule is for the first page alone: any other is read as before');
+});
+test('the rule of the first page holds for the names, the gaps and the letters that papers really have', async () => {
+  const at = (left, text, small) => [text, left, 300, text.length * (small ? 4 : 6), small ? 8 : 12], empty = left => [' ', left, 300, 0, 12];
+  for (const [what, rows, can] of [
+    ['a number can stand in the right column above the heading of the left one', [...NAMES, ['Moss grows on stone', 60, 300, 120, 12], ['1', 181, 300, 5, 8], ['.', 187, 300, 3, 12], ['Introduction', 60, 500, 80, 14], null,
+      ['Stone walls are old', 60, 520, 110, 12], ['2', 171, 520, 5, 8], ['.', 177, 520, 3, 12], ['and shade keeps them wet', 320, 300, 130, 12], ['3', 451, 300, 5, 8], ['.', 457, 300, 3, 12], ...PLACES], ['1', '2', '3']],
+    ['names with a hyphen, and with small words in them', [...line(100, 'Gu-rong Bax', '1', ', To-ping Tal', '2', ', Mi-young Lim', '3', ' & Ina della Fonte', '4'), null, ...line(120, 'Ottoline van Bergenfeld', '5'), null,
+      ...line(300, 'Mosses dry out in summer', '7', '.')], ['7']],
+    ['the text names its authors too', [...NAMES, ...line(300, 'Mosses dry out in summer', '4', '. These authors contributed equally to the work on moss: Mira Fenwick, Otto Brandel & Ines Calloway.'), null, ...PLACES], ['4']],
+    ['an address between two lines of the text', [...line(300, 'When mosses dry they fold', '3', ' and'), null, ...line(316, 'Institute of Moss, Northtown, Norland. ', '2', 'School of Ferns, Southtown, Sudland.', ' ', '4 ', 'Fern College, Westtown.'), null,
+      ...line(332, 'their leaves until the rain comes back to the stone wall.'), null], ['3']],
+    ['after a space it is one only behind a word of the text, with no word joined to it', [...line(300, 'Moss was counted by its DNA (ref. ', '7', '). It grew in our earlier work', ' ', '8', '.'), null,
+      ...line(320, 'We fed it with heavy ', '11', 'B and then'), null, ...line(340, 'we asked Ines Calloway ', '9', '.')], ['7', '8']],
+    ['the gap can be on both sides', [at(60, 'small wet moss (SWM).'), at(192, '4,5', true), at(210, 'However'), at(300, 'of heavy moss water (HMW)'), at(456, '7', true), at(460, 'Li')], ['4,5']],
+    ['a font that reads "actions" as another letter', line(300, 'We studied the ac', '\u019F', 'ons of the Sun', '4', '.'), ['4']],
+    ['the end of a name can be the end of a sentence too', [...line(60, 'Wu', '1'), null, ...line(100, 'Otto Steinwallmoss', '2'), null, ...line(300, 'Wuthering winds bend the old wall moss', '3', '.')], ['3']],
+    ['a text of many capitals', [...line(300, 'Die Moose halten das Wasser viele Wochen in ihren Bl\u00e4ttern', '2', ' und wachsen auf altem Stein', '3', '.'), null,
+      ...line(320, 'Moss is a plant by the World Council of Ferns, Northern Office for Research on Moss (NORM)', '4', '.')], ['2', '3', '4']],
+    ['pieces of no width between the words', [['Mosses', 60, 300, 36, 12], empty(96), ['sleep.', 99, 300, 36, 12], empty(135), ['4', 135, 300, 4, 8], empty(139), ['Rain', 142, 300, 24, 12], empty(166), ['wakes', 169, 300, 30, 12], empty(199),
+      ['them,', 202, 300, 30, 12], empty(232), ['5,6', 232, 300, 12, 8], empty(244), ['and', 247, 300, 18, 12], null, ...line(740, 'Institute of Moss, Northtown, Norland.', ' 2', 'School of Ferns, Southtown.')], ['4', '5,6']],
+    ['the names run into the text', [...line(100, 'Mira Fenwick', '1', ', Otto Brandel', '2', ', Inesalda Alexandrine Calloway', '3'), null, ...line(114, 'Mosses hold rain for weeks', '4', ' in the Stone Garden', '5', ' and'), null,
+      ...line(128, 'wake when it comes back to the walls that were built for them.')], ['4', '5']],
+    ['Korean has no capitals', [['홍이끼', 60, 100, 40, 14], ['1', 101, 100, 5, 9], ['와 고사리', 107, 100, 60, 14], ['2', 168, 100, 5, 9], null, ...line(300, '이끼는 물을 오래 머금는다고 알려져 있다', '2,3', '. 고사리는 그늘진 돌담에서 천천히 자란다.', '4', ' 비가 오면 다시 푸르러진다.')], ['2,3', '4']],
+    ['many dots before the number', line(300, 'Moss grows in the Stone Garden', ...Array(40).fill('.'), '4', ' and on walls.'), ['4']]
+  ]) assert.deepEqual(await numbersOn(rows), can, what);
 });
 
 test('Zotero ink annotations parse via markPlace, project cleanly to SVG paths, and render/draw with palm rejection & trackpad pinch', async () => {

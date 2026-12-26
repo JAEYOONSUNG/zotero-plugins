@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* Talking to Zotero over a phone's signal.
 
    Three things go wrong on a train that never go wrong on a desk: the server asks to be left
@@ -86,26 +86,38 @@ export const wasNotMade = error => Boolean(error && error.notMade)
 /* What a change the reader made is, kept so it can be sent later. Not the fields to write — the
    intention — because by the time there is signal again the paper may have moved on, and
    "mark it done" still means the same thing while a list of tags would not. */
-export function queueKey(write) { return `${write.kind}:${write.key}`; }
+export function queueKey(write) {
+  // Before Zotero tells us the key, several different deletions may name the same PDF.
+  const mark = write.kind === 'unmark' && write.value?.mark;
+  return `${write.kind}:${write.key}` + (mark ? ':' + JSON.stringify(mark) : '');
+}
 
 /* One change per kind per paper: marking a paper read and then unread leaves one change, not two
    fighting each other. Some are different — every note written is its own, and so is every mark
-   drawn on a page: two highlights on one paper are two highlights, not one that won. */
-export const EACH_ITS_OWN = new Set(['note', 'mark', 'tagAdd', 'tagRemove', 'colAdd', 'colRemove', 'noteDelete']);
+   drawn on a page: two highlights on one paper are two highlights, not one that won. `pick` is a mark
+   on words whose place in the file is not known yet. */
+export const EACH_ITS_OWN = new Set(['note', 'mark', 'pick', 'tagAdd', 'tagRemove', 'colAdd', 'colRemove', 'noteDelete']);
 const OPPOSITE_KIND = {tagAdd: 'tagRemove', tagRemove: 'tagAdd', colAdd: 'colRemove', colRemove: 'colAdd'};
 const alike = (write, held, kind) => held.kind === kind && held.key === write.key && held.value === write.value;
+/* A mark drawn just as one was that had been rubbed out before anybody knew what Zotero calls it (`mark`: how it looks). */
+const drawnAgain = (write, held) => write.kind === 'mark' && held.kind === 'unmark' && held.key === write.key
+  && JSON.stringify((held.value || {}).mark) === JSON.stringify(write.value);
 /* Whether a change is the very opposite of one that waits. */
-export const undoes = (write, held) => alike(write, held, OPPOSITE_KIND[write.kind]);
+export const undoes = (write, held) => alike(write, held, OPPOSITE_KIND[write.kind]) || drawnAgain(write, held);
+// A refusal with words of its own stays in the inspector until its owner deals with it.
+const carriesWords = new Set(['note', 'noteEdit', 'comment', 'translation', 'mark', 'pick']);
+export const setAside = row => row.refused && carriesWords.has(row.kind);
 export function mergeQueue(queue, write) {
-  let out = queue.filter(held => EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
+  let out = queue.filter(held => setAside(held) || EACH_ITS_OWN.has(held.kind) || queueKey(held) !== queueKey(write));
   if (write.kind === 'noteDelete') {
-    out = out.filter(held => !((held.kind === 'noteEdit' || held.kind === 'noteDelete') && held.key === write.key));
+    out = out.filter(held => setAside(held) || !((held.kind === 'noteEdit' || held.kind === 'noteDelete') && held.key === write.key));
   }
   if (OPPOSITE_KIND[write.kind]) {
     /* In place of the same thing asked for before, and of its opposite. The two do not cancel out: the one that
        waits may have gone in, with only its answer lost, and then nothing would take it back. */
     out = out.filter(held => !(undoes(write, held) || alike(write, held, write.kind)));
   }
+  if (write.kind === 'mark') out = out.filter(held => !drawnAgain(write, held));
   out.push(write);
   return out;
 }

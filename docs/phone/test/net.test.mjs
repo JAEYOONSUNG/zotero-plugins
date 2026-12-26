@@ -138,3 +138,24 @@ test('a tag taken off again has still to be taken off, for the putting on may ha
   assert.deepEqual(left(said('tagAdd'), said('tagAdd', 'operon'), said('tagAdd', 'phage', 'B'), said('tagRemove')),
     ['tagAdd:A=operon', 'tagAdd:B=phage', 'tagRemove:A=phage'], 'nothing else is touched by it');
 });
+
+test('a refusal keeps the reader’s words even when a new change replaces a waiting one', () => {
+  for (const [kind, value] of Object.entries({
+    note: 'words', noteEdit: {text: 'words'}, comment: {comment: 'words'}, translation: {map: {a: 'words'}},
+    mark: {annotationComment: 'words'}, pick: {annotationComment: 'words'}
+  })) {
+    const old = {kind, value, key: 'A', refused: 413};
+    for (const next of [kind, kind === 'noteEdit' ? 'noteDelete' : 'unmark']) {
+      const change = {kind: next, key: 'A', value: {}};
+      assert.deepEqual(mergeQueue([old], change), [old, change], kind);
+    }
+  }
+});
+
+test('two unnamed deletions from one file keep their own marks', () => {
+  const off = type => ({kind: 'unmark', key: 'PDF', value: {key: '', mark: {annotationType: type}}});
+  const a = off('highlight'), b = off('underline');
+  assert.deepEqual(mergeQueue([a], b), [a, b]);
+  const named = {kind: 'unmark', key: 'MARK', value: {key: 'MARK'}};
+  assert.deepEqual(mergeQueue([named], named), [named]);
+});

@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* Reading the paper out loud on the phone.
 
    The player is a small state machine over the sentences read.js prepared. It never touches the
@@ -220,6 +220,8 @@ export const WATCH_EVERY = 2500;
 /* How many sentences' worth of silence a queue that claims to be speaking is given, and how
    many times one sentence may be started again before the paper goes on without it. */
 export const STUCK = 3, GIVE_UP = 2;
+/* How long a file may say that it is playing with its clock standing still. A signal comes and goes; this long is silence. */
+export const DRY = 7_500;
 
 export function createPlayer({
   engine, onChange = () => {}, rate = 1, lang = 'en', voiceURI = '', volume = 1,
@@ -252,9 +254,11 @@ export function createPlayer({
      it is speaking when the app comes back, and a watchdog that believed it would wait for ever.
      So it buys time (STUCK sentences' worth) and no more. A file is the exception — an audio
      element that says it is playing is playing, and interrupting it would be the only thing in
-     this function a listener could hear. */
+     this function a listener could hear. Unless its clock stands still: then it has run dry on its
+     way here, and that is told ('dry') to whoever may have another voice. */
   function watchdog() {
     if (status !== 'playing') return;
+    if (engine.still && engine.still(now()) >= DRY) { emit('dry'); return; }
     const due = spokenSeconds(sayable(list[index]), speakRate) * 1000 + 6000;
     const quiet = now() - heard;
     if (quiet < due) return;
@@ -456,6 +460,7 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
      moment the current one starts. Without a queue here, each of those would move the element and
      the file would jump to the end. */
   let queue = [], playing = null, epoch = 0, watching = false, mutedForSeek = false, pumping = false;
+  let stood = {};
   const listeners = [];
   const history = [];
   const note = (ev, extra = {}) => {
@@ -578,7 +583,10 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
               if (!audio.seeking && !landed(cur)) {
                 try { audio.currentTime = playing.begin; } catch (_) {}
               }
-            }).catch(error => { if (mine === epoch) finish('error', String(error && error.name || 'audio-failed')); });
+            }).catch(error => {
+              // Paused before it had begun to sound: that is what was asked for.
+              if (mine === epoch && !(error && error.name === 'AbortError')) finish('error', String(error && error.name || 'audio-failed'));
+            });
           }
         }
         item.onstart && item.onstart();
@@ -725,6 +733,14 @@ export function bakedVoice({audio, marks = [], name = 'baked'} = {}) {
        asking. An element that iOS paused while the app was away says so here, and the sentence
        is started again from its mark. */
     speaking() { try { return !!playing && !audio.paused && !audio.ended; } catch (_) { return false; } },
+    /* For how long its clock has stood still while it says that it plays. It is asked every few seconds, and a page that was put
+       away asks nothing meanwhile: what it finds when it is back is looked at from then on. */
+    still(now) {
+      const at = Number(audio.currentTime) || 0;
+      if (!this.speaking() || at !== stood.at || now - stood.seen > DRY) stood = {at, since: now};
+      stood.seen = now;
+      return now - stood.since;
+    },
     cancel() { epoch++; queue = []; playing = null; muteSeek(false); try { audio.pause(); } catch (_) {} },
     pause() { muteSeek(false); try { audio.pause(); } catch (_) {} },
     dispose() {

@@ -6,7 +6,7 @@
    by whichever came first, the site or this phone, so a release that was just arriving, or a signal that lasted for
    half of it, could put a new app.js beside an old files.js. One name the old file does not have is enough for no
    part of the app to start: a blank page, on a home screen that has no button to load it again. */
-const CACHE = 'nonmun-v58';
+const CACHE = 'nonmun-v59';
 const SHELL = ['index.html', 'app.css', 'app.js',
                'read.js', 'play.js', 'files.js', 'pdfview.js', 'marks.js', 'figures.js', 'list.js', 'net.js', 'translate.js', 'i18n.js', 'en.js',
                'manifest.webmanifest', 'icon-192.png?v=4', 'icon-512.png?v=4', 'icon-180.png?v=4'];

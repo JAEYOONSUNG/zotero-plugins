@@ -1,4 +1,4 @@
-/* nonmun-v58 */
+/* nonmun-v59 */
 /* English for the Korean this app is written in. The Korean sentence is the key — see i18n.js for
    why — so a line with no entry here still reads correctly in Korean rather than as a blank.
 
@@ -74,6 +74,9 @@ export default {
   '초록': 'Abstract',
   '메모': 'Memo',
   '새 메모': 'New memo',
+  '메모 초안을 이 폰에 저장했습니다': 'Memo draft saved on this phone',
+  '이 폰에 저장한 메모 초안을 불러왔습니다': 'Restored the draft from this phone',
+  '메모 초안을 저장하지 못했습니다. 저장 공간을 확인하세요': 'Could not save the draft. Check storage on this phone.',
   '메모 저장': 'Save the memo',
   '메모가 없습니다.': 'There is no memo.',
   '메모를 저장했습니다': 'The memo was saved',
@@ -111,6 +114,8 @@ export default {
   '표시할 글을 먼저 선택하세요': 'Select the words to mark first',
   '이 논문에는 PDF 첨부가 없어 표시할 수 없습니다': 'This paper has no PDF to mark',
   '원본 PDF에서 선택한 위치를 찾지 못했습니다': 'Could not find the selected text in the PDF',
+  '원본 PDF에서 선택한 위치를 찾지 못했습니다. 여기서 쓴 글은 ‘못 보낸 변경’에 두었습니다': 'Could not find the selected text in the PDF. Your text is in “Not taken by Zotero”',
+  '저장해 두었습니다. PDF가 열리면 보냅니다': 'Held on this phone, and sent once the PDF is open',
   '이 쪽에 걸친 부분만 표시했습니다': 'Only the part on this page was marked',
   '표시를 저장하지 못했습니다 — {0}': 'The mark could not be saved — {0}',
   '표시를 지웠습니다': 'The mark was cleared',
@@ -196,6 +201,8 @@ export default {
     'This PDF is in a cloud folder. Connect Dropbox or Google Drive.',
   '이 PDF는 Google Drive 폴더에 있습니다. Google Drive를 연결해 주세요.':
     'This PDF is in a Google Drive folder. Connect Google Drive.',
+  'Dropbox에 이름이 같은 파일이 여러 개라 어느 것이 이 논문의 것인지 알 수 없습니다. 맥의 Zotero에서 이 PDF를 열어 위치를 다시 지정해 주세요.':
+    'Dropbox has several files of this name, and there is no telling which is this paper’s. Open the PDF in Zotero on the Mac and locate it again.',
   'Dropbox에 이 파일이 없습니다. 맥에서 Dropbox 동기화가 끝났는지 확인하세요.':
     'Dropbox does not have this file. See whether Dropbox has finished syncing on the Mac.',
   'Google Drive에 이 파일이 없습니다. 폴더 경로나 동기화가 끝났는지 확인하세요.':
@@ -348,9 +355,15 @@ export default {
   '맥이 다 구웠습니다 · 맥 음성으로 이어서 읽습니다':
     'The Mac has finished baking it · carrying on in the Mac’s voice',
   '폰 음성 · 화면을 끄면 멈춥니다. 맥 음성은 안 멈춥니다.':
-    'Phone voice · stops when the screen does. The Mac’s voice does not.',
+    'Phone voice stops with the screen off. The Mac voice keeps playing.',
   '폰 음성 · 화면을 끄면 멈춥니다. 맥이 아직 이 논문을 굽지 않았습니다.':
-    'Phone voice · stops when the screen does. The Mac has not baked this paper yet.',
+    'Phone voice stops with the screen off. No Mac voice yet.',
+  '폰 음성 · 화면을 끄면 멈춥니다. 맥 음성이 있는지 아직 알아보는 중입니다.':
+    'Phone voice stops with the screen off. Checking for a Mac voice.',
+  '폰 음성 · 화면을 끄면 멈춥니다. 맥 음성을 아직 받지 못해 계속 다시 받아 봅니다.':
+    'Phone voice stops with the screen off. Retrying the Mac voice.',
+  '맥 음성은 있지만 아직 받지 못했습니다. 계속 다시 받아 봅니다.':
+    'The Mac has a voice for it that has not come through yet. It is asked for again.',
   '홈 화면에 추가하면 키를 다시 넣어야 합니다.':
     'Adding it to the Home Screen starts it fresh, so the key has to go in again.',
   '복사했습니다. 홈 화면 앱 첫 화면에서 붙여넣기를 누르세요':
@@ -420,6 +433,10 @@ export default {
   '{0}분 뒤에 멈춥니다': 'It stops in {0} minutes',
   '{0}이(가) 끝나면 멈춥니다': 'It stops at the end of {0}',
   '다음 논문 · {0}': 'Next paper · {0}',
+  '읽을 본문이 없는 논문 {0}편을 건너뛰었습니다': 'Skipped {0} papers with no text to read',
+  '읽을 본문이 없는 논문이 {0}편 이어져 멈췄습니다': 'Stopped after {0} papers in a row with no text to read',
+  '읽을 본문이 없는 논문 {0}편을 건너뛰고 목록이 끝났습니다': 'Skipped {0} papers with no text to read, and the list is finished',
+  '받는 대로 이어서 읽습니다.': 'Reading goes on as soon as it is here.',
   '해당하는 논문이 없습니다': 'No paper matches',
   '선택': 'Pick',
   '{0}의 임팩트 팩터': 'Impact factor of {0}',
@@ -431,6 +448,9 @@ export default {
   '맥 음성 있음': 'The Mac has read this one',
   '폰 음성': 'This phone\u2019s voice',
   '맥 음성을 받지 못해 폰 목소리로 읽습니다': 'The baked file could not be fetched; reading in the phone\u2019s voice',
+  '맥 음성을 저절로 켜지 못해 폰 목소리로 읽습니다. ‘맥 음성’을 누르면 그것으로 읽습니다.':
+    'The Mac voice could not start by itself, so this phone reads. Press Mac voice to hear it.',
+  '맥 음성이 끊겨 다시 받는 중…': 'The Mac voice broke off. Fetching it again…',
   '맥에서 구운 음성으로 읽습니다': 'Reading in the voice the Mac baked',
   '{0}건 갱신': '{0} changes',
   '홈 화면에 추가하면 키를 다시 넣어야 합니다. <b>키까지 함께 담기</b>를 누른 뒤 공유 → 홈 화면에 추가를 하세요.':
@@ -665,6 +685,9 @@ export default {
   '현재 문장을 메모에 저장했습니다': 'Saved sentence as a note',
   '저장할 번역이 없습니다': 'No translation to save yet',
   'Zotero 번역 노트로 저장했습니다': 'Saved as Zotero translation note',
+  'Zotero 번역 노트로 저장했습니다. 노트에 다른 번역이 있던 문단 {0}개는 그대로 두었습니다': 'Saved as Zotero translation note. Paragraphs that had another translation there were left as they are: {0}',
+  '노트에 이미 다른 번역이 있어 그대로 두었습니다': 'The note already has another translation, and was left as it is',
+  '다른 곳에서 지운 번역 노트라 새 노트로 저장했습니다': 'That translation note had been deleted somewhere else, so this was saved as a new one',
   '보낼 변경이 없습니다': 'No pending changes',
   '대기 중인 변경을 취소했습니다': 'Cancelled pending change',
   '진단 정보를 복사했습니다': 'Copied diagnostics',
@@ -771,12 +794,15 @@ export default {
   'Zotero 서버 오류 ({0})': 'Zotero server error ({0})',
   '메모를 저장하지 못했습니다': 'The memo could not be saved',
   '메모를 지웠습니다': 'Deleted the note',
-  'Zotero가 받지 않은 변경 {0}건을 따로 두었습니다': 'Zotero would not take {0} changes. Kept here for you to look at',
+  'Zotero가 받지 않은 변경 {0}건을 따로 두었습니다': 'Saved {0} changes in “Not taken by Zotero”',
   '못 보낸 변경': 'Not taken by Zotero',
-  '못 보낸 변경 {0}건': '{0} changes not taken',
-  '보낼 변경 {0}건 · 못 보낸 {1}건': '{0} pending · {1} not taken',
+  '못 보낸 변경 {0}건': 'Not taken by Zotero · {0}',
+  '보낼 변경 {0}건 · 못 보낸 {1}건': '{0} pending · Not taken by Zotero · {1}',
   'Zotero에서 지워진 항목입니다': 'It has been deleted from Zotero',
   'Zotero가 받기에 너무 깁니다': 'It is too long for Zotero',
+  '앞 계정 변경 지우기': 'Clear previous changes',
+  '앞 계정의 보내지 못한 변경 {0}건': 'Previous accounts · {0} unsent',
+  '다른 곳에서 먼저 바뀌었습니다. ‘다시 보내기’를 누르면 맥의 메모 아래에 이어 적습니다': 'The memo changed elsewhere. “Send again” adds your text below the Mac memo.',
   '다시 보내기': 'Send again',
   '모두 다시 보내기': 'Send all again',
   '내용 복사': 'Copy the text',
@@ -793,6 +819,20 @@ export default {
   '주석 삭제': 'Delete annotation',
   '주석 색 변경': 'Recolour annotation',
   '주석 메모': 'Annotation memo',
+  '번역 노트': 'Translation note',
+  '다른 곳에서 지운 메모라, 여기서 쓴 글은 새 메모로 넣었습니다': 'That note had been deleted somewhere else, so what you wrote here is a new one',
+  '다른 곳에서도 고친 메모라, 여기서 쓴 글은 새 메모로 따로 두었습니다': 'That note was changed somewhere else as well, so what you wrote here is a note of its own',
+  '다른 곳에서 고친 메모라 지우지 않았습니다': 'That note was changed somewhere else, so it was not deleted',
+  '다른 곳에서 메모를 적은 표시라 지우지 않았습니다': 'A memo was written on that mark somewhere else, so it was not deleted',
+  '다른 곳에서 먼저 바꾼 색을 그대로 두었습니다': 'The colour had been changed somewhere else first, and was left as it is',
+  '다른 곳에서 쓴 메모 아래에 이어 적었습니다': 'Added below the memo written somewhere else',
+  '다른 곳에서 먼저 바뀌었습니다. 여기서 쓴 글은 ‘못 보낸 변경’에 두었습니다': 'It was changed somewhere else first. Your text is in “Not taken by Zotero”',
+  '다른 곳에서 먼저 바뀐 메모 {0}건은 덮지 않고 따로 두었습니다': 'Saved {0} conflicting memos in “Not taken by Zotero”',
+  '다른 곳에서 나중에 바꾼 것을 그대로 두었습니다': 'What was changed somewhere else later was left as it is',
+  '다른 곳에서 바꾼 것을 여기서 고른 것으로 바꿨습니다': 'What was changed somewhere else is now what you chose here',
+  '다른 곳에서도 바뀐 것이 {0}건 있어 맞췄습니다. 쓴 글은 모두 남아 있습니다': '{0} things had been changed somewhere else as well. Everything that was written is still there',
+  '앞 계정에서 보내지 못한 변경 {0}건은 이 폰에 두었습니다. 그 계정으로 돌아가면 확인할 수 있습니다':
+    'Kept {0} unsent changes on this phone. Switch back to the previous account to review them.',
   '보내지도, 이 폰에 저장하지도 못했습니다. 저장 공간을 확인하고 다시 시도하세요.':
     'It could not be sent, or saved on this phone. Check the phone’s storage and try again.',
   '이 폰의 저장소를 쓸 수 없습니다. 앱을 닫았다가 다시 여세요.':
